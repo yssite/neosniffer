@@ -1,6 +1,8 @@
 // NeoSniffer.Mcp — stdio JSON-RPC 2.0 server exposing disk-usage analysis to AI agents.
 // Read-only: no tool deletes or modifies files.
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <cstdio>
 #include <cstdlib>
@@ -731,7 +733,7 @@ static std::string Dispatch(const std::string& method, const json::Value& params
     if (method == "initialize")
     {
         return "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},"
-               "\"serverInfo\":{\"name\":\"NeoSniffer\",\"version\":\"1.1.0\"}}";
+               "\"serverInfo\":{\"name\":\"NeoSniffer\",\"version\":\"1.1.1\"}}";
     }
     if (method == "tools/list")
     {

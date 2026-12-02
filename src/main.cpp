@@ -24,8 +24,6 @@
 #include <initializer_list>
 #include <utility>
 
-#pragma comment(lib, "comctl32.lib")
-
 using namespace ss;
 
 // ---------------------------------------------------------------- constants
@@ -138,12 +136,34 @@ struct Palette
 static Palette g_pal;
 static AppConfig g_cfg;
 static bool g_treemapDirect2D = true;
-static HFONT g_fontUI = nullptr, g_fontUIBold = nullptr, g_fontMono = nullptr, g_fontSmall = nullptr, g_fontSeg = nullptr;
+static HFONT g_fontUI = nullptr, g_fontUIBold = nullptr, g_fontMono = nullptr, g_fontSmall = nullptr;
 static HBRUSH g_editBrush = nullptr;
 static COLORREF g_editBrushColor = CLR_INVALID;
 static HBRUSH g_viewerBrush = nullptr;
 static COLORREF g_viewerBrushColor = CLR_INVALID;
 static int g_dpi = 96;
+
+static bool QuerySystemDarkMode()
+{
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS)
+    {
+        DWORD val = 0, cb = sizeof(val), type = 0;
+        LSTATUS st = RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type,
+                                      reinterpret_cast<BYTE*>(&val), &cb);
+        RegCloseKey(key);
+        if (st == ERROR_SUCCESS && type == REG_DWORD)
+            return val == 0;
+    }
+    return true;
+}
+
+static bool EffectiveDarkMode()
+{
+    return g_cfg.followSystemTheme ? QuerySystemDarkMode() : g_cfg.darkMode;
+}
 
 static HBRUSH GetEditBrush(COLORREF color)
 {
@@ -174,7 +194,6 @@ static void CleanupGlobalGdi()
     delObj(g_fontUIBold);
     delObj(g_fontMono);
     delObj(g_fontSmall);
-    delObj(g_fontSeg);
     delObj(g_fontIcon);
     delObj(g_editBrush);
     g_editBrushColor = CLR_INVALID;
@@ -227,12 +246,10 @@ static void RebuildFonts()
     if (g_fontUIBold) DeleteObject(g_fontUIBold);
     if (g_fontMono) DeleteObject(g_fontMono);
     if (g_fontSmall) DeleteObject(g_fontSmall);
-    if (g_fontSeg) { DeleteObject(g_fontSeg); g_fontSeg = nullptr; }
     g_fontUI = mk(9, false, L"Segoe UI");
     g_fontUIBold = mk(9, true, L"Segoe UI");
     g_fontMono = mk(10, false, L"Consolas");
     g_fontSmall = mk(8, false, L"Segoe UI");
-    g_fontSeg = mk(13, false, L"Segoe UI");
     if (g_fontIcon) { DeleteObject(g_fontIcon); g_fontIcon = nullptr; }
     if (g_hasIconFont)
     {
@@ -318,6 +335,14 @@ struct ScanJob
     bool ok = false;
 };
 
+struct CrumbHit
+{
+    uint32_t node = Node::kNone;
+    RECT rect{};
+    std::wstring text;
+    bool clickable = false;
+};
+
 struct ViewState
 {
     HWND hwnd = nullptr;
@@ -331,6 +356,10 @@ struct ViewState
     Tree tree;
     Tree filtered;
     bool usingFiltered = false;
+    bool isSnapshot = false;
+    bool scanCancelled = false;
+    bool scanFailed = false;
+    std::wstring scanError;
     uint32_t focus = 0;
     uint32_t selected = Node::kNone;
     uint32_t hover = Node::kNone;
@@ -344,10 +373,24 @@ struct ViewState
     std::unique_ptr<ScanJob> scanJob;
     ScanProgress progress;
     int64_t lastReportedFiles = -1;
-    int scrollY = 0;
+    int64_t lastReportedDirs = 0;
+    int64_t lastReportedBytes = 0;
+    uint64_t scanStartTick = 0;
     int lastW = -1, lastH = -1;
     bool filterVisible = false;
+    bool filterFocused = false;
     std::wstring filterText;
+    RECT rcFilterEditBox{};
+    RECT rcFilterApply{};
+    RECT rcFilterClear{};
+    RECT rcFilterPillClear{};
+    int filterHoverBtn = 0;      // 1=apply, 2=clear, 3=pillClear
+    int filterPressBtn = 0;
+    std::vector<CrumbHit> crumbHits;
+    int crumbHoverIdx = -1;
+    RECT rcStateAction{};
+    bool stateActionHover = false;
+    bool stateActionPressed = false;
 
     ~ViewState()
     {
@@ -369,8 +412,15 @@ static int  g_menuHover = -1;     // hovered menu-bar item (edge-triggered repai
 static bool g_menuTracking = false;
 static HWND g_menuBar = nullptr;
 static int  g_toolHoverId = 0;
+static int  g_toolPressId = 0;
+static int  g_tabHoverIdx = -1;
+static bool g_tabHoverClose = false;
+static int  g_tabPressIdx = -1;
+static bool g_tabPressClose = false;
 static bool g_mainTrackMouse = false;
 static bool g_startTrackMouse = false;
+static std::wstring g_statusNotice;
+static uint64_t g_statusNoticeUntil = 0;
 static IContextMenu2* g_shellCm2 = nullptr;
 static IContextMenu3* g_shellCm3 = nullptr;
 
@@ -381,7 +431,7 @@ static int g_lastClientW = -1, g_lastClientH = -1;
 struct TabHit { int index; bool close; RECT rect; };
 static std::vector<TabHit> g_tabHits;
 
-struct ToolHit { int id; RECT rect; std::wstring text; };
+struct ToolHit { int id; RECT rect; std::wstring text; bool enabled; };
 static std::vector<ToolHit> g_toolHits;
 
 enum
@@ -390,11 +440,13 @@ enum
     CMD_BACK, CMD_FWD, CMD_UP, CMD_HOME, CMD_REFRESH, CMD_DETAIL_MINUS, CMD_DETAIL_PLUS,
     CMD_STYLE, CMD_FREE, CMD_UNKNOWN, CMD_DARK, CMD_LOG, CMD_HELP_FILTER, CMD_HELP_TAG,
     CMD_HELP_CLI, CMD_HELP_MCP, CMD_ABOUT, CMD_TAG1, CMD_TAG2, CMD_TAG3, CMD_TAG4, CMD_TAG0, CMD_STOP,
-    CMD_FILTERBAR
+    CMD_FILTERBAR, CMD_OPEN_FOLDER, CMD_OPEN_SNAPSHOT, CMD_CLOSE_TAB, CMD_COPY_PATH
 };
 
 static void LogLine(const std::wstring& s);
+static void ShowStatusNotice(const std::wstring& s, uint64_t durationMs = 3500);
 static void ApplyFilter(ViewState* v);
+static void ClearFilter(ViewState* v);
 static void RelayoutView(ViewState* v);
 static void UpdateViewStatus(ViewState* v);
 static void RefreshMain();
@@ -402,11 +454,28 @@ static void DoCommand(int cmd);
 static void ShowShellContextMenu(HWND owner, const std::wstring& path, POINT screenPt);
 static void OpenScanView(const std::wstring& path, const std::wstring& filter);
 static void OpenSnapshotView(const std::wstring& file);
+static void BrowseOpenSnapshot(HWND owner);
+static void StartBrowseForFolder(HWND owner);
 static void ResetStartAdminHintState();
 static bool RelaunchElevated(HWND owner, DWORD* outErr = nullptr);
 static void SyncShellIntegration(bool enable, bool logSuccess);
 static void ApplyThemeToEditWindow(HWND hwnd, HWND edit);
 static void RefreshAuxWindows(bool updateText);
+static void ApplyEffectiveTheme();
+static void ApplyEffectiveTheme()
+{
+    InitTheme(EffectiveDarkMode());
+    RebuildFonts();
+    ApplyDwmChrome(g_main);
+    if (g_menuBar) InvalidateRect(g_menuBar, nullptr, TRUE);
+    if (g_start) InvalidateRect(g_start, nullptr, TRUE);
+    for (auto& vp : g_views)
+        if (vp->hwnd) InvalidateRect(vp->hwnd, nullptr, TRUE);
+    if (g_main)
+        RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
+    RefreshAuxWindows(false);
+}
+
 static void ShowConfigDlg(HWND owner)
 {
     bool prevShell = g_cfg.shellIntegration;
@@ -415,7 +484,7 @@ static void ShowConfigDlg(HWND owner)
         g_cfg.Save();
         ss::i18n::Init(g_cfg.language);
         g_isElevated = IsProcessElevated();
-        InitTheme(g_cfg.darkMode);
+        InitTheme(EffectiveDarkMode());
         RebuildFonts();
         ApplyDwmChrome(g_main);
         if (g_main) SetWindowTextW(g_main, AppTitle());
@@ -443,7 +512,9 @@ static void ShowConfigDlg(HWND owner)
         }
         RefreshAuxWindows(true);
         LogLine(std::wstring(ss::i18n::T(L"log.cfg_saved")) + g_cfg.path);
-        SyncShellIntegration(g_cfg.shellIntegration, g_cfg.shellIntegration || prevShell);
+        ShowStatusNotice(std::wstring(ss::i18n::T(L"log.cfg_saved")) + g_cfg.path);
+        if (g_cfg.shellIntegration != prevShell || g_cfg.shellIntegration)
+            SyncShellIntegration(g_cfg.shellIntegration, g_cfg.shellIntegration || prevShell);
         if (g_main)
             RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
         RefreshMain();
@@ -470,9 +541,14 @@ static ViewState* CurrentView()
     return g_views[g_activeView].get();
 }
 
-static Tree& ActiveTree(ViewState* v) { return (v->usingFiltered && v->filtered.Valid(v->filtered.root)) ? v->filtered : v->tree; }
+static Tree& ActiveTree(ViewState* v) { return v->usingFiltered ? v->filtered : v->tree; }
 
-static int ViewCanvasTop(const ViewState* v) { return v->filterVisible ? S(64) : S(30); }
+static int ViewCanvasTop(const ViewState* v) { return v->filterVisible ? S(68) : S(30); }
+
+static bool ViewHasTreemapContent(const ViewState* v)
+{
+    return v && !v->scanning && !v->scanFailed && !v->scanCancelled && !v->boxes.empty();
+}
 
 static double AnimationTimeMs()
 {
@@ -501,7 +577,7 @@ static void SyncCanvas(ViewState* v, const RECT& rc)
 {
     if (!v->canvas) return;
     int top = ViewCanvasTop(v);
-    if (v->scanning || rc.right <= 0 || rc.bottom <= top) {
+    if (!ViewHasTreemapContent(v) || rc.right <= 0 || rc.bottom <= top) {
         ShowWindow(v->canvas, SW_HIDE);
         v->renderer.Reset();
         return;
@@ -516,6 +592,17 @@ static RECT ComputeViewLayoutArea(ViewState* v, const RECT& clientRc)
     return RECT{ pad, ViewCanvasTop(v), clientRc.right - pad, clientRc.bottom - pad };
 }
 
+static void PositionFilterEdit(ViewState* v, int clientW)
+{
+    if (!v || !v->editFilter) return;
+    int boxL = S(58);
+    int boxR = std::max(boxL + S(80), clientW - S(124));
+    int editH = S(18);
+    int editY = S(7) + (S(26) - editH) / 2;
+    SetWindowPos(v->editFilter, nullptr, boxL + S(6), editY,
+                 std::max(S(40), boxR - boxL - S(12)), editH, SWP_NOZORDER);
+}
+
 static void RelayoutView(ViewState* v)
 {
     if (!v) return;
@@ -524,36 +611,33 @@ static void RelayoutView(ViewState* v)
     if (!v->hwnd) return;
     RECT rc;
     GetClientRect(v->hwnd, &rc);
-    SyncCanvas(v, rc);
     v->lastW = rc.right;
     v->lastH = rc.bottom;
+    PositionFilterEdit(v, rc.right);
     RECT lay = ComputeViewLayoutArea(v, rc);
     double w = lay.right - lay.left;
     double h = lay.bottom - lay.top;
-    if (w <= 0 || h <= 0) return;
+    if (w > 0 && h > 0 && !v->scanning && !v->scanFailed && !v->scanCancelled)
+    {
+        Tree& t = ActiveTree(v);
+        if (t.Valid(v->focus))
+        {
+            ss::ui::TreemapLayoutOptions opt;
+            opt.minElementSizePx = (double)std::max(1, S(std::clamp(g_cfg.minElementSizePx, 3, 64)));
+            opt.detailLevel      = std::clamp(g_cfg.initialDetailLevel, 1, 15);
+            opt.autoDrill        = true;
+            opt.maxDepth         = 9;
+            opt.maxBoxes         = 9000;
+            opt.sortBySize       = g_cfg.useSorting;
+            opt.showFree         = g_cfg.showFreeSpace;
+            opt.showUnknown      = g_cfg.showUnknownSpace;
+            opt.proportions      = g_cfg.proportions;
+            opt.dpi              = g_dpi;
 
-    int propClamped = std::clamp(g_cfg.proportions, -60, 60);
-    double warp = std::pow(2.0, propClamped / 100.0);
-    double cx = lay.left + w / 2.0, cy = lay.top + h / 2.0;
-    double ax = cx - w * warp / 2.0, ay = cy - h / warp / 2.0;
-    double aw = w * warp, ah = h / warp;
-
-    if (v->scanning) return;
-    Tree& t = ActiveTree(v);
-    if (!t.Valid(v->focus)) return;
-
-    ss::ui::TreemapLayoutOptions opt;
-    opt.minElementSizePx = (double)std::max(1, S(std::clamp(g_cfg.minElementSizePx, 3, 64)));
-    opt.detailLevel      = std::clamp(g_cfg.initialDetailLevel, 1, 15);
-    opt.autoDrill        = true;
-    opt.maxDepth         = 9;
-    opt.maxBoxes         = 9000;
-    opt.sortBySize       = g_cfg.useSorting;
-    opt.showFree         = g_cfg.showFreeSpace;
-    opt.showUnknown      = g_cfg.showUnknownSpace;
-    opt.dpi              = g_dpi;
-
-    ss::ui::LayoutTreemap(t, v->focus, ax, ay, aw, ah, opt, v->boxes);
+            ss::ui::LayoutTreemap(t, v->focus, lay.left, lay.top, w, h, opt, v->boxes);
+        }
+    }
+    SyncCanvas(v, rc);
 }
 
 static void NavigateFocus(ViewState* v, uint32_t newFocus)
@@ -575,13 +659,14 @@ static void NavigateFocus(ViewState* v, uint32_t newFocus)
     v->focus = newFocus;
     v->selected = Node::kNone;
     v->hover = Node::kNone;
+    v->crumbHoverIdx = -1;
     RelayoutView(v);
 
     if (v->hwnd)
     {
         int animMs = (!g_cfg.useDynaSmooth || g_cfg.zoomTimeMs <= 0)
             ? 0
-            : (g_cfg.zoomTimeMs == 250 ? 180 : std::clamp(g_cfg.zoomTimeMs, 50, 1000));
+            : std::clamp(g_cfg.zoomTimeMs, 30, 1000);
         if (v->canvas && animMs > 0 && !oldBoxes.empty() && !v->boxes.empty())
         {
             RECT rc{};
@@ -618,12 +703,63 @@ static ss::ui::TreemapStyle ViewTreemapStyle()
 
 static ss::ui::TreemapOverlay ViewTreemapOverlay(const ViewState* v)
 {
-    return { v->hover, v->selected, v->mouseX, v->mouseY, g_cfg.showTooltipDate, g_cfg.showTooltipAge };
+    int64_t totalDisk = 0;
+    if (v && !v->scanning)
+    {
+        const Tree& t = v->usingFiltered ? v->filtered : v->tree;
+        if (t.Valid(v->focus)) totalDisk = t.nodes[v->focus].disk;
+    }
+    return { v->hover, v->selected, v->mouseX, v->mouseY, g_cfg.showTooltipDate, g_cfg.showTooltipAge, totalDisk };
+}
+
+static int MeasureStrW(HDC dc, HFONT font, const std::wstring& s)
+{
+    if (s.empty()) return 0;
+    HGDIOBJ old = SelectObject(dc, font);
+    SIZE sz{};
+    GetTextExtentPoint32W(dc, s.c_str(), (int)s.size(), &sz);
+    SelectObject(dc, old);
+    return (int)sz.cx;
+}
+
+static void DrawViewButton(HDC dc, const RECT& r, const std::wstring& label,
+                           bool primary, bool hover, bool pressed, bool danger = false)
+{
+    COLORREF bg, border, fg;
+    if (danger)
+    {
+        bg = pressed ? (g_pal.dark ? RGB(0x7F, 0x1D, 0x1D) : RGB(0xB9, 0x1C, 0x1C))
+           : hover   ? (g_pal.dark ? RGB(0xB9, 0x1C, 0x1C) : RGB(0xDC, 0x26, 0x26))
+                     : (g_pal.dark ? RGB(0x4C, 0x1D, 0x24) : RGB(0xFD, 0xE8, 0xE8));
+        border = g_pal.dark ? RGB(0xEF, 0x44, 0x44) : RGB(0xDC, 0x26, 0x26);
+        fg = (hover || pressed) ? RGB(255, 255, 255)
+           : (g_pal.dark ? RGB(0xFC, 0xA5, 0xA5) : RGB(0xB9, 0x1C, 0x1C));
+    }
+    else if (primary)
+    {
+        bg = pressed ? (g_pal.dark ? RGB(0x30, 0x74, 0xD6) : RGB(0x14, 0x52, 0xB8))
+           : hover   ? (g_pal.dark ? RGB(0x66, 0xAA, 0xFF) : RGB(0x17, 0x5C, 0xC7))
+                     : g_pal.accent;
+        border = hover ? g_pal.text : bg;
+        fg = RGB(255, 255, 255);
+    }
+    else
+    {
+        bg = pressed ? (g_pal.dark ? RGB(0x28, 0x28, 0x2D) : RGB(0xD8, 0xDC, 0xE4))
+           : hover   ? g_pal.panelAlt
+                     : g_pal.panel;
+        border = hover ? g_pal.accent : g_pal.border;
+        fg = hover ? g_pal.text : g_pal.textDim;
+    }
+    FillRoundRect(dc, r, S(3), bg, border, true);
+    TextAt(dc, label, r, fg, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
 static void DrawView(ViewState* v, HDC target, RECT rc)
 {
-    if (v->canvas && !v->scanning)
+    using ss::i18n::T;
+    bool hasCanvas = ViewHasTreemapContent(v) && v->canvas != nullptr;
+    if (hasCanvas)
         rc.bottom = std::min<int>(rc.bottom, ViewCanvasTop(v));
     int W = rc.right, H = rc.bottom;
     if (W <= 0 || H <= 0) return;
@@ -638,58 +774,255 @@ static void DrawView(ViewState* v, HDC target, RECT rc)
     HGDIOBJ old = SelectObject(mem, bmp);
 
     Fill(mem, rc, g_pal.bg);
+    v->rcFilterEditBox = {};
+    v->rcFilterApply = {};
+    v->rcFilterClear = {};
+    v->rcFilterPillClear = {};
+    v->crumbHits.clear();
+    v->rcStateAction = {};
 
-    // ---- filter row (hidden by default; toggled from the toolbar / Ctrl+L)
+    // ---- filter row (hidden by default; toggled from toolbar / Ctrl+L)
     if (v->filterVisible)
     {
-        TextAt(mem, ss::i18n::T(L"view.filter_label"), RECT{ S(8), S(10), S(8) + S(50), S(38) }, g_pal.textDim, g_fontUI,
+        RECT barBg{ 0, 0, W, S(38) };
+        Fill(mem, barBg, g_pal.panel);
+        Fill(mem, RECT{ 0, S(37), W, S(38) }, g_pal.border);
+
+        TextAt(mem, T(L"view.filter_label"), RECT{ S(10), S(6), S(52), S(32) }, g_pal.textDim, g_fontUI,
                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        RECT editBox{ S(78), S(12), W - S(196), S(38) };
-        Frame(mem, editBox, g_pal.border);
-        RECT btnFilter{ W - S(188), S(12), W - S(104), S(38) };
-        Fill(mem, btnFilter, g_pal.accent);
-        TextAt(mem, ss::i18n::T(L"view.filter_btn"), btnFilter, RGB(255, 255, 255), g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        RECT btnClear{ W - S(96), S(12), W - S(64), S(38) };
-        Frame(mem, btnClear, g_pal.border);
-        TextAt(mem, L"×", btnClear, g_pal.textDim, g_fontUIBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        if (!v->status.empty())
-            TextAt(mem, v->status, RECT{ W - S(560), S(10), W - S(196), S(38) }, g_pal.textDim, g_fontSmall,
-                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        int boxL = S(58);
+        int boxR = std::max(boxL + S(80), W - S(124));
+        v->rcFilterEditBox = RECT{ boxL, S(6), boxR, S(32) };
+        COLORREF editBg = g_pal.dark ? RGB(0x2D, 0x2D, 0x32) : RGB(0xFF, 0xFF, 0xFF);
+        FillRoundRect(mem, v->rcFilterEditBox, S(3), editBg,
+                      v->filterFocused ? g_pal.accent : g_pal.border, true);
+
+        v->rcFilterApply = RECT{ boxR + S(6), S(6), boxR + S(74), S(32) };
+        DrawViewButton(mem, v->rcFilterApply, T(L"view.filter_btn"), true,
+                       v->filterHoverBtn == 1, v->filterPressBtn == 1);
+
+        v->rcFilterClear = RECT{ boxR + S(80), S(6), std::min(W - S(8), boxR + S(112)), S(32) };
+        DrawViewButton(mem, v->rcFilterClear, L"×", false,
+                       v->filterHoverBtn == 2, v->filterPressBtn == 2);
     }
 
-    // ---- scanning placeholder
-    if (v->scanning)
-    {
-        std::wstring msg = std::wstring(ss::i18n::T(L"view.scanning_prefix")) + v->path + ss::i18n::T(L"view.scanning_ellipsis");
-        if (!v->status.empty()) msg += L"  (" + v->status + L")";
-        TextAt(mem, msg, RECT{ S(20), S(120), W - S(20), S(160) },
-               g_pal.textDim, g_fontUI, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
-        BitBlt(target, 0, 0, W, H, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bmp);
-        DeleteDC(mem);
-        return;
-    }
+    // ---- breadcrumb + focus size + active filter pill
+    int crumbTop = v->filterVisible ? S(39) : S(2);
+    int crumbBot = crumbTop + S(26);
+    int rightEdge = W - S(10);
 
-    Tree& t = ActiveTree(v);
-    std::wstring crumb = t.Valid(v->focus) ? t.Path(v->focus) : v->path;
-    if (t.Valid(v->focus))
-        crumb += L"    [" + FmtSize(t.nodes[v->focus].disk) + L" / " + FmtSize(t.nodes[v->focus].size) + L"]";
+    if (!v->scanning)
     {
-        int cy = v->filterVisible ? S(40) : S(4);
-        int right = W - S(10);
-        if (!v->filterVisible && !v->status.empty())
+        Tree& t = ActiveTree(v);
+        // Right side: clear labeled disk/logical size of current focus
+        if (t.Valid(v->focus))
         {
-            TextAt(mem, v->status, RECT{ right - S(320), cy, right, cy + S(20) }, g_pal.textDim,
-                   g_fontSmall, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            right -= S(330);
+            const Node& fn = t.nodes[v->focus];
+            std::wstring szLabel = std::wstring(T(L"view.size_disk")) + FmtSize(fn.disk) +
+                                   T(L"view.size_logical") + FmtSize(fn.size);
+            int szW = MeasureStrW(mem, g_fontSmall, szLabel) + S(6);
+            if (rightEdge - szW > S(140))
+            {
+                RECT szRc{ rightEdge - szW, crumbTop, rightEdge, crumbBot };
+                TextAt(mem, szLabel, szRc, g_pal.textDim, g_fontSmall,
+                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                rightEdge = szRc.left - S(10);
+            }
         }
-        TextAt(mem, crumb, RECT{ S(10), cy, right, cy + S(20) }, g_pal.textDim, g_fontSmall);
+
+        // Optional active filter pill when filter is active (gives clear visual cue even when bar is hidden)
+        if (v->usingFiltered && !v->filterText.empty())
+        {
+            std::wstring expr = v->filterText;
+            if (expr.size() > 26) expr = expr.substr(0, 25) + L"…";
+            std::wstring pillTxt = std::wstring(T(L"view.filter_active_prefix")) + expr;
+            int pillTextW = MeasureStrW(mem, g_fontSmall, pillTxt);
+            int closeW = S(18);
+            int pillW = pillTextW + S(12) + closeW;
+            if (rightEdge - pillW > S(140))
+            {
+                RECT pillRc{ rightEdge - pillW, crumbTop + S(3), rightEdge, crumbBot - S(3) };
+                COLORREF pillBg = g_pal.dark ? RGB(0x1E, 0x33, 0x4D) : RGB(0xDE, 0xEB, 0xFC);
+                COLORREF pillBd = g_pal.dark ? RGB(0x2F, 0x5E, 0x99) : RGB(0x88, 0xB5, 0xF2);
+                FillRoundRect(mem, pillRc, S(3), pillBg, pillBd, true);
+                RECT pTxtRc{ pillRc.left + S(6), pillRc.top, pillRc.right - closeW, pillRc.bottom };
+                TextAt(mem, pillTxt, pTxtRc, g_pal.accent, g_fontSmall,
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                v->rcFilterPillClear = RECT{ pillRc.right - closeW, pillRc.top, pillRc.right, pillRc.bottom };
+                COLORREF xCol = (v->filterHoverBtn == 3) ? g_pal.text : g_pal.accent;
+                TextAt(mem, L"×", v->rcFilterPillClear, xCol, g_fontSmall,
+                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                rightEdge = pillRc.left - S(10);
+            }
+        }
+
+        // Left side: interactive ancestor breadcrumb chain
+        if (t.Valid(v->focus))
+        {
+            std::vector<uint32_t> chain;
+            uint32_t cur = v->focus;
+            for (int g = 0; g < 128 && t.Valid(cur); ++g)
+            {
+                chain.push_back(cur);
+                cur = t.nodes[cur].parent;
+            }
+            std::reverse(chain.begin(), chain.end());
+
+            struct Seg { uint32_t node; std::wstring text; bool clickable; int w; };
+            std::vector<Seg> segs;
+            segs.reserve(chain.size());
+            for (size_t i = 0; i < chain.size(); ++i)
+            {
+                std::wstring nm = (i == 0) ? t.Path(chain[i]) : t.Name(chain[i]);
+                if (nm.empty()) nm = v->path;
+                bool isLast = (i + 1 == chain.size());
+                int sw = MeasureStrW(mem, isLast ? g_fontUIBold : g_fontSmall, nm) + S(8);
+                segs.push_back({ chain[i], std::move(nm), !isLast, sw });
+            }
+
+            int sepW = MeasureStrW(mem, g_fontSmall, L"›") + S(4);
+            int avail = std::max(S(40), rightEdge - S(10));
+            // Collapse middle segments if the chain exceeds available width
+            auto totalWidth = [&](const std::vector<Seg>& s)
+            {
+                int sum = 0;
+                for (size_t i = 0; i < s.size(); ++i)
+                    sum += s[i].w + (i ? sepW : 0);
+                return sum;
+            };
+            while (segs.size() > 3 && totalWidth(segs) > avail)
+            {
+                if (segs[1].node != Node::kNone)
+                {
+                    segs[1].node = Node::kNone;
+                    segs[1].text = L"…";
+                    segs[1].clickable = false;
+                    segs[1].w = MeasureStrW(mem, g_fontSmall, L"…") + S(6);
+                }
+                else
+                {
+                    segs.erase(segs.begin() + 2);
+                }
+            }
+
+            int x = S(8);
+            for (size_t i = 0; i < segs.size(); ++i)
+            {
+                if (i > 0)
+                {
+                    RECT sr{ x, crumbTop, std::min(rightEdge, x + sepW), crumbBot };
+                    if (sr.right > sr.left)
+                        TextAt(mem, L"›", sr, g_pal.textDim, g_fontSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    x += sepW;
+                }
+                if (x >= rightEdge) break;
+                int segRight = std::min(rightEdge, x + segs[i].w);
+                RECT r{ x, crumbTop + S(2), segRight, crumbBot - S(2) };
+                int hitIdx = (int)v->crumbHits.size();
+                bool isLast = (i + 1 == segs.size());
+                bool hot = segs[i].clickable && (hitIdx == v->crumbHoverIdx);
+                if (hot)
+                    FillRoundRect(mem, r, S(3), g_pal.panelAlt, g_pal.border, false);
+                COLORREF fg = isLast ? g_pal.text : (hot ? g_pal.accent : g_pal.textDim);
+                HFONT f = isLast ? g_fontUIBold : g_fontSmall;
+                RECT tr{ r.left + S(4), r.top, std::max(r.left + S(4), r.right - S(4)), r.bottom };
+                TextAt(mem, segs[i].text, tr, fg, f, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                v->crumbHits.push_back({ segs[i].node, r, segs[i].text, segs[i].clickable });
+                x = segRight;
+            }
+        }
+        else
+        {
+            TextAt(mem, v->path, RECT{ S(10), crumbTop, rightEdge, crumbBot }, g_pal.textDim, g_fontSmall,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
     }
 
-    if (!v->canvas)
+    // ---- non-treemap centered states (scanning / empty filter / failed / cancelled / empty folder)
+    if (!hasCanvas)
+    {
+        int areaTop = ViewCanvasTop(v);
+        RECT area{ S(8), areaTop, W - S(8), H - S(8) };
+        if (area.right > area.left && area.bottom > area.top)
+        {
+            Fill(mem, area, g_pal.canvas);
+            Frame(mem, area, g_pal.border);
+            int cx = (area.left + area.right) / 2;
+            int cy = (area.top + area.bottom) / 2;
+            int boxW = std::min(S(460), std::max(S(200), (int)(area.right - area.left) - S(40)));
+            int bx = cx - boxW / 2;
+
+            if (v->scanning)
+            {
+                std::wstring title = std::wstring(T(L"view.scanning_prefix")) + v->path;
+                TextAt(mem, title, RECT{ bx, cy - S(58), bx + boxW, cy - S(34) },
+                       g_pal.text, g_fontUIBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
+
+                std::wstring stats = FmtCount(std::max<int64_t>(0, v->lastReportedFiles)) + T(L"view.status.files") +
+                                     FmtCount(std::max<int64_t>(0, v->lastReportedDirs)) + T(L"view.status.dirs") +
+                                     FmtSize(std::max<int64_t>(0, v->lastReportedBytes));
+                TextAt(mem, stats, RECT{ bx, cy - S(30), bx + boxW, cy - S(10) },
+                       g_pal.textDim, g_fontSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                // Indeterminate animated progress bar
+                int barW = std::min(S(320), boxW);
+                RECT track{ cx - barW / 2, cy, cx + barW / 2, cy + S(4) };
+                Fill(mem, track, g_pal.panelAlt);
+                uint64_t elapsed = GetTickCount64() - v->scanStartTick;
+                double phase = (double)(elapsed % 1200) / 1200.0;
+                int segW = std::max(S(40), barW / 3);
+                int segL = track.left + (int)((barW + segW) * phase) - segW;
+                RECT seg{ std::max((int)track.left, segL), track.top,
+                          std::min((int)track.right, segL + segW), track.bottom };
+                if (seg.right > seg.left) Fill(mem, seg, g_pal.accent);
+
+                int btnW = S(108), btnH = S(28);
+                v->rcStateAction = RECT{ cx - btnW / 2, cy + S(20), cx + btnW / 2, cy + S(20) + btnH };
+                DrawViewButton(mem, v->rcStateAction, T(L"view.stop_btn"), false,
+                               v->stateActionHover, v->stateActionPressed, true);
+            }
+            else if (v->scanCancelled || v->scanFailed)
+            {
+                const wchar_t* heading = v->scanCancelled ? T(L"view.scan_cancelled_title") : T(L"view.scan_failed_title");
+                TextAt(mem, heading, RECT{ bx, cy - S(48), bx + boxW, cy - S(24) },
+                       g_pal.text, g_fontUIBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                std::wstring sub = v->scanError.empty() ? v->path : v->scanError;
+                TextAt(mem, sub, RECT{ bx, cy - S(20), bx + boxW, cy + S(2) },
+                       g_pal.textDim, g_fontSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
+                if (!v->isSnapshot)
+                {
+                    int btnW = S(108), btnH = S(28);
+                    v->rcStateAction = RECT{ cx - btnW / 2, cy + S(14), cx + btnW / 2, cy + S(14) + btnH };
+                    DrawViewButton(mem, v->rcStateAction, T(L"view.retry_btn"), true,
+                                   v->stateActionHover, v->stateActionPressed);
+                }
+            }
+            else if (v->usingFiltered && !v->filterText.empty())
+            {
+                TextAt(mem, T(L"view.no_match_title"), RECT{ bx, cy - S(48), bx + boxW, cy - S(24) },
+                       g_pal.text, g_fontUIBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                std::wstring expr = std::wstring(T(L"view.filter_active_prefix")) + v->filterText;
+                TextAt(mem, expr, RECT{ bx, cy - S(20), bx + boxW, cy + S(2) },
+                       g_pal.textDim, g_fontMono, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                int btnW = S(116), btnH = S(28);
+                v->rcStateAction = RECT{ cx - btnW / 2, cy + S(14), cx + btnW / 2, cy + S(14) + btnH };
+                DrawViewButton(mem, v->rcStateAction, T(L"view.no_match_btn"), true,
+                               v->stateActionHover, v->stateActionPressed);
+            }
+            else
+            {
+                TextAt(mem, T(L"view.empty_folder"), RECT{ bx, cy - S(16), bx + boxW, cy + S(16) },
+                       g_pal.textDim, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+        }
+    }
+    else if (!v->canvas)
+    {
+        Tree& t = ActiveTree(v);
         ss::ui::DrawTreemapFrame(mem, v->hwnd, RECT{ 0, ViewCanvasTop(v), W, H },
                                  t, v->boxes, ViewTreemapStyle(), ViewTreemapOverlay(v));
+    }
 
     BitBlt(target, 0, 0, W, H, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
@@ -713,8 +1046,16 @@ static uint32_t HitTest(ViewState* v, int x, int y)
 
 static void UpdateViewStatus(ViewState* v)
 {
+    using ss::i18n::T;
     Tree& t = ActiveTree(v);
-    if (!t.Valid(t.root)) { v->status = L""; return; }
+    if (!t.Valid(t.root))
+    {
+        if (v->usingFiltered && !v->filterText.empty())
+            v->status = std::wstring(T(L"status.filtered_prefix")) + L"0" + T(L"view.status.files") + L"0" + T(L"view.status.dirs") + FmtSize(0);
+        else
+            v->status = L"";
+        return;
+    }
     int64_t files = 0, dirs = 0;
     for (uint32_t n = t.root; t.Valid(n); )
     {
@@ -729,8 +1070,10 @@ static void UpdateViewStatus(ViewState* v)
         if (n == t.root) break;
         n = t.nodes[n].nextSibling;
     }
-    std::wstring mode = v->usedMft ? ss::i18n::T(L"view.mode.mft") : ss::i18n::T(L"view.mode.enum");
-    v->status = FmtCount(files) + ss::i18n::T(L"view.status.files") + FmtCount(dirs) + ss::i18n::T(L"view.status.dirs") +
+    std::wstring mode = v->isSnapshot ? T(L"view.mode.snap")
+                      : (v->usedMft ? T(L"view.mode.mft") : T(L"view.mode.enum"));
+    std::wstring prefix = (v->usingFiltered && !v->filterText.empty()) ? T(L"status.filtered_prefix") : L"";
+    v->status = prefix + FmtCount(files) + T(L"view.status.files") + FmtCount(dirs) + T(L"view.status.dirs") +
                 FmtSize(t.nodes[t.root].disk) + L" · " + mode;
 }
 
@@ -746,6 +1089,10 @@ static void StartScan(ViewState* v, const std::wstring& path)
     v->tree.Clear();
     v->filtered.Clear();
     v->usingFiltered = false;
+    v->isSnapshot = false;
+    v->scanCancelled = false;
+    v->scanFailed = false;
+    v->scanError.clear();
     v->back.clear();
     v->forward.clear();
     v->scanning = true;
@@ -755,6 +1102,14 @@ static void StartScan(ViewState* v, const std::wstring& path)
     v->focus = 0;
     v->selected = Node::kNone;
     v->hover = Node::kNone;
+    v->crumbHoverIdx = -1;
+    v->stateActionHover = false;
+    v->stateActionPressed = false;
+    v->scanStartTick = GetTickCount64();
+    v->boxes.clear();
+    v->lastReportedFiles = 0;
+    v->lastReportedDirs = 0;
+    v->lastReportedBytes = 0;
     if (v->hwnd)
     {
         CancelViewAnimation(v);
@@ -763,8 +1118,6 @@ static void StartScan(ViewState* v, const std::wstring& path)
         SyncCanvas(v, rc);
         InvalidateRect(v->hwnd, nullptr, FALSE);
     }
-    v->boxes.clear();
-    v->lastReportedFiles = -1;
 
     InterlockedExchange64(&v->progress.files, 0);
     InterlockedExchange64(&v->progress.dirs, 0);
@@ -790,7 +1143,8 @@ static void StartScan(ViewState* v, const std::wstring& path)
         LONG finalState = ok ? 1 : (InterlockedCompareExchange(&prog->state, 0, 0) == 2 ? 2 : 3);
         InterlockedExchange(&prog->state, finalState);
     });
-    if (v->hwnd) SetTimer(v->hwnd, 1, 80, nullptr);
+    if (v->hwnd) SetTimer(v->hwnd, 1, 60, nullptr);
+    RefreshMain();
 }
 
 static void FinishScan(ViewState* v)
@@ -800,6 +1154,7 @@ static void FinishScan(ViewState* v)
     if (v->hwnd) KillTimer(v->hwnd, 1);
     if (v->worker.joinable()) v->worker.join();
 
+    LONG finalSt = InterlockedCompareExchange(&v->progress.state, 0, 0);
     bool ok = false;
     if (v->scanJob)
     {
@@ -813,6 +1168,8 @@ static void FinishScan(ViewState* v)
 
     if (ok && v->tree.Valid(v->tree.root))
     {
+        v->scanCancelled = false;
+        v->scanFailed = false;
         v->tree.ApplyGroups(g_cfg.classes);
         v->focus = v->tree.root;
         v->title = v->tree.Path(v->tree.root);
@@ -826,7 +1183,11 @@ static void FinishScan(ViewState* v)
     }
     else
     {
-        v->status = ss::i18n::T(L"view.status.scan_failed");
+        v->scanCancelled = (finalSt == 2);
+        v->scanFailed = !v->scanCancelled;
+        v->scanError = v->progress.message;
+        v->title = v->path;
+        v->status = ss::i18n::T(v->scanCancelled ? L"view.status.scan_cancelled" : L"view.status.scan_failed");
         LogLine(std::wstring(ss::i18n::T(L"log.scan_failed")) + v->path);
     }
     RelayoutView(v);
@@ -914,6 +1275,58 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// ---------------------------------------------------------------- filter edit subclass
+static LRESULT CALLBACK FilterEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                               UINT_PTR, DWORD_PTR refData)
+{
+    auto* v = reinterpret_cast<ViewState*>(refData);
+    switch (msg)
+    {
+        case WM_KEYDOWN:
+            if (wp == VK_RETURN && v)
+            {
+                ApplyFilter(v);
+                return 0;
+            }
+            if (wp == VK_ESCAPE && v)
+            {
+                if (v->filterText.empty() && GetWindowTextLengthW(hwnd) == 0)
+                {
+                    v->filterVisible = false;
+                    ShowWindow(hwnd, SW_HIDE);
+                    RelayoutView(v);
+                    RefreshMain();
+                }
+                if (v->hwnd) SetFocus(v->hwnd);
+                return 0;
+            }
+            if (wp == 'L' && (GetKeyState(VK_CONTROL) & 0x8000))
+            {
+                DoCommand(CMD_FILTERBAR);
+                return 0;
+            }
+            break;
+        case WM_CHAR:
+            if (wp == VK_RETURN || wp == VK_ESCAPE) return 0; // suppress beep
+            break;
+        case WM_SETFOCUS:
+            if (v)
+            {
+                v->filterFocused = true;
+                if (v->hwnd) InvalidateRect(v->hwnd, nullptr, FALSE);
+            }
+            break;
+        case WM_KILLFOCUS:
+            if (v)
+            {
+                v->filterFocused = false;
+                if (v->hwnd) InvalidateRect(v->hwnd, nullptr, FALSE);
+            }
+            break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
 // ---------------------------------------------------------------- view window proc
 static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -928,10 +1341,11 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             v->hwnd = hwnd;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)v);
             v->editFilter = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                            S(80), S(14), 100, S(22), hwnd, (HMENU)1,
+                                            S(64), S(10), 100, S(18), hwnd, (HMENU)1,
                                             GetModuleHandleW(nullptr), nullptr);
             SendMessageW(v->editFilter, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
             SendMessageW(v->editFilter, EM_SETCUEBANNER, TRUE, (LPARAM)L"*.iso;>1gb;>2weeks;:red");
+            SetWindowSubclass(v->editFilter, FilterEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(v));
             ShowWindow(v->editFilter, SW_HIDE);
             v->canvas = CreateWindowExW(0, kCanvasClass, L"", WS_CHILD, 0, 0, 0, 0,
                                         hwnd, nullptr, cs->hInstance, v);
@@ -939,13 +1353,11 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         case WM_SIZE:
         {
-            if (v && v->editFilter)
+            if (v)
             {
-                int w = LOWORD(lp);
-                SetWindowPos(v->editFilter, nullptr, S(80), S(14), std::max(50, w - S(200) - S(80)), S(22),
-                             SWP_NOZORDER);
+                RelayoutView(v);
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
-            if (v) { RelayoutView(v); InvalidateRect(hwnd, nullptr, FALSE); }
             return 0;
         }
         case WM_PAINT:
@@ -960,7 +1372,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 DrawView(v, dc, rc);
             }
             EndPaint(hwnd, &ps);
-            if (v && v->canvas && !v->scanning) InvalidateRect(v->canvas, nullptr, FALSE);
+            if (v && v->canvas && ViewHasTreemapContent(v)) InvalidateRect(v->canvas, nullptr, FALSE);
             return 0;
         }
         case WM_ERASEBKGND: return 1;
@@ -971,16 +1383,46 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             break;
         case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+            return SendMessageW(GetParent(hwnd), msg, wp, lp);
+
+        case WM_XBUTTONUP:
             return SendMessageW(GetParent(hwnd), msg, wp, lp);
 
         case WM_CTLCOLOREDIT:
         {
             HDC dc = (HDC)wp;
-            COLORREF bg = g_pal.dark ? RGB(0x33, 0x33, 0x36) : RGB(0xFF, 0xFF, 0xFF);
+            COLORREF bg = g_pal.dark ? RGB(0x2D, 0x2D, 0x32) : RGB(0xFF, 0xFF, 0xFF);
             SetTextColor(dc, g_pal.text);
             SetBkColor(dc, bg);
             return (LRESULT)GetEditBrush(bg);
         }
+
+        case WM_SETCURSOR:
+            if (v && LOWORD(lp) == HTCLIENT)
+            {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                bool hand = false;
+                if (v->filterVisible && (PtInRect(&v->rcFilterApply, pt) || PtInRect(&v->rcFilterClear, pt)))
+                    hand = true;
+                else if (v->rcFilterPillClear.right > v->rcFilterPillClear.left && PtInRect(&v->rcFilterPillClear, pt))
+                    hand = true;
+                else if (v->rcStateAction.right > v->rcStateAction.left && PtInRect(&v->rcStateAction, pt))
+                    hand = true;
+                else
+                {
+                    for (const auto& c : v->crumbHits)
+                        if (c.clickable && PtInRect(&c.rect, pt)) { hand = true; break; }
+                }
+                if (hand)
+                {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+            }
+            break;
 
         case WM_MOUSEMOVE:
         {
@@ -991,8 +1433,41 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 TrackMouseEvent(&tme);
                 v->trackingMouse = true;
             }
-            if (v->scanning) return 0;
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+            POINT pt{ x, y };
+
+            // Header / filter / breadcrumb / state-button hover tracking
+            int nextFilterHover = 0;
+            if (v->filterVisible && PtInRect(&v->rcFilterApply, pt)) nextFilterHover = 1;
+            else if (v->filterVisible && PtInRect(&v->rcFilterClear, pt)) nextFilterHover = 2;
+            else if (v->rcFilterPillClear.right > v->rcFilterPillClear.left && PtInRect(&v->rcFilterPillClear, pt)) nextFilterHover = 3;
+
+            int nextCrumbHover = -1;
+            for (size_t i = 0; i < v->crumbHits.size(); ++i)
+                if (v->crumbHits[i].clickable && PtInRect(&v->crumbHits[i].rect, pt)) { nextCrumbHover = (int)i; break; }
+
+            bool nextActionHover = (v->rcStateAction.right > v->rcStateAction.left) && (PtInRect(&v->rcStateAction, pt) != 0);
+
+            if (nextFilterHover != v->filterHoverBtn || nextCrumbHover != v->crumbHoverIdx || nextActionHover != v->stateActionHover)
+            {
+                v->filterHoverBtn = nextFilterHover;
+                v->crumbHoverIdx = nextCrumbHover;
+                v->stateActionHover = nextActionHover;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+
+            if (!ViewHasTreemapContent(v)) return 0;
+            int canvasTop = ViewCanvasTop(v);
+            if (y < canvasTop)
+            {
+                if (v->hover != Node::kNone || v->mouseX != -1)
+                {
+                    v->hover = Node::kNone;
+                    v->mouseX = -1;
+                    InvalidateRect(v->canvas ? v->canvas : hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
             bool moved = (x != v->mouseX || y != v->mouseY);
             v->mouseX = x; v->mouseY = y;
             uint32_t hit = HitTest(v, x, y);
@@ -1006,11 +1481,16 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (v)
             {
                 v->trackingMouse = false;
+                bool headerDirty = (v->filterHoverBtn != 0 || v->crumbHoverIdx != -1 || v->stateActionHover);
+                v->filterHoverBtn = 0;
+                v->crumbHoverIdx = -1;
+                v->stateActionHover = false;
+                if (headerDirty) InvalidateRect(hwnd, nullptr, FALSE);
                 if (v->hover != Node::kNone || v->mouseX != -1)
                 {
                     v->hover = Node::kNone;
                     v->mouseX = -1;
-                    InvalidateRect(hwnd, nullptr, FALSE);
+                    InvalidateRect(v->canvas ? v->canvas : hwnd, nullptr, FALSE);
                 }
             }
             return 0;
@@ -1018,33 +1498,124 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_LBUTTONDOWN:
         {
             if (!v) return 0;
-            SetFocus(hwnd);
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            if (v->filterVisible && y >= S(12) && y <= S(38))
+            POINT pt{ x, y };
+
+            // Click inside filter edit border focuses the edit control
+            if (v->filterVisible && PtInRect(&v->rcFilterEditBox, pt) && v->editFilter)
             {
-                if (x >= rc.right - S(188) && x <= rc.right - S(104)) { ApplyFilter(v); return 0; }
-                if (x >= rc.right - S(96) && x <= rc.right - S(64))
+                SetFocus(v->editFilter);
+                return 0;
+            }
+            SetFocus(hwnd);
+
+            if (v->filterVisible && PtInRect(&v->rcFilterApply, pt))
+            {
+                v->filterPressBtn = 1;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (v->filterVisible && PtInRect(&v->rcFilterClear, pt))
+            {
+                v->filterPressBtn = 2;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (v->rcFilterPillClear.right > v->rcFilterPillClear.left && PtInRect(&v->rcFilterPillClear, pt))
+            {
+                v->filterPressBtn = 3;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (v->rcStateAction.right > v->rcStateAction.left && PtInRect(&v->rcStateAction, pt))
+            {
+                v->stateActionPressed = true;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+
+            // Clickable breadcrumb ancestor
+            for (const auto& c : v->crumbHits)
+            {
+                if (c.clickable && PtInRect(&c.rect, pt))
                 {
-                    if (v->editFilter) SetWindowTextW(v->editFilter, L"");
-                    v->filterText.clear();
-                    ApplyFilter(v);
+                    Tree& t = ActiveTree(v);
+                    if (t.Valid(c.node) && c.node != v->focus)
+                    {
+                        v->back.push_back(v->focus);
+                        v->forward.clear();
+                        NavigateFocus(v, c.node);
+                        RefreshMain();
+                    }
                     return 0;
                 }
             }
-            int canvasTop = v->filterVisible ? S(64) : S(30);
-            if (v->scanning || y < canvasTop) return 0;
-            v->selected = HitTest(v, x, y);
-            InvalidateRect(hwnd, nullptr, FALSE);
+
+            int canvasTop = ViewCanvasTop(v);
+            if (!ViewHasTreemapContent(v) || y < canvasTop) return 0;
+            uint32_t nextSel = HitTest(v, x, y);
+            if (nextSel != v->selected)
+            {
+                v->selected = nextSel;
+                InvalidateRect(v->canvas ? v->canvas : hwnd, nullptr, FALSE);
+            }
             return 0;
         }
+        case WM_LBUTTONUP:
+        {
+            if (!v) return 0;
+            POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            if (v->filterPressBtn != 0)
+            {
+                int pressed = v->filterPressBtn;
+                v->filterPressBtn = 0;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                if (pressed == 1 && PtInRect(&v->rcFilterApply, pt))
+                    ApplyFilter(v);
+                else if (pressed == 2 && PtInRect(&v->rcFilterClear, pt))
+                    ClearFilter(v);
+                else if (pressed == 3 && PtInRect(&v->rcFilterPillClear, pt))
+                    ClearFilter(v);
+                else
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (v->stateActionPressed)
+            {
+                v->stateActionPressed = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                if (PtInRect(&v->rcStateAction, pt))
+                {
+                    if (v->scanning) DoCommand(CMD_STOP);
+                    else if (v->scanCancelled || v->scanFailed) StartScan(v, v->path);
+                    else if (v->usingFiltered) ClearFilter(v);
+                }
+                else
+                {
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            if (v && (v->filterPressBtn != 0 || v->stateActionPressed))
+            {
+                v->filterPressBtn = 0;
+                v->stateActionPressed = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+
         case WM_LBUTTONDBLCLK:
         {
-            if (!v || v->scanning) return 0;
+            if (!v || !ViewHasTreemapContent(v)) return 0;
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-            int canvasTop = v->filterVisible ? S(64) : S(30);
-            if (y < canvasTop) return 0;
+            if (y < ViewCanvasTop(v)) return 0;
             uint32_t hit = HitTest(v, x, y);
             Tree& t = ActiveTree(v);
             if (t.Valid(hit) && t.nodes[hit].IsFolder())
@@ -1052,23 +1623,23 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 v->back.push_back(v->focus);
                 v->forward.clear();
                 NavigateFocus(v, hit);
+                RefreshMain();
             }
             return 0;
         }
         case WM_RBUTTONUP:
         {
-            if (!v || v->scanning) return 0;
+            if (!v || !ViewHasTreemapContent(v)) return 0;
             POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            int canvasTop = v->filterVisible ? S(64) : S(30);
-            if (pt.y < canvasTop) return 0;
+            if (pt.y < ViewCanvasTop(v)) return 0;
             uint32_t hit = HitTest(v, pt.x, pt.y);
             Tree& t = ActiveTree(v);
-            if (!t.Valid(hit)) return 0;
+            if (!t.Valid(hit) || t.nodes[hit].IsVirtual()) return 0;
             v->selected = hit;
             v->hover = Node::kNone;      // the tooltip must disappear under the menu
             v->mouseX = -1;
-            InvalidateRect(hwnd, nullptr, FALSE);
-            UpdateWindow(hwnd);
+            InvalidateRect(v->canvas ? v->canvas : hwnd, nullptr, FALSE);
+            UpdateWindow(v->canvas ? v->canvas : hwnd);
 
             std::wstring nodePath = t.Path(hit);
             POINT screen = pt;
@@ -1087,24 +1658,24 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 else
                 {
                     int64_t files = InterlockedCompareExchange64(&v->progress.files, 0, 0);
-                    if (files != v->lastReportedFiles)
-                    {
-                        v->lastReportedFiles = files;
-                        v->status = std::wstring(ss::i18n::T(L"view.status.scanning")) + L" " + FmtCount(files) + ss::i18n::T(L"view.status.scanning_files");
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                        if (g_main) InvalidateRect(g_main, &g_rcStatus, FALSE);
-                    }
+                    int64_t dirs  = InterlockedCompareExchange64(&v->progress.dirs, 0, 0);
+                    int64_t bytes = InterlockedCompareExchange64(&v->progress.bytes, 0, 0);
+                    v->lastReportedFiles = files;
+                    v->lastReportedDirs = dirs;
+                    v->lastReportedBytes = bytes;
+                    v->status = std::wstring(ss::i18n::T(L"view.status.scanning")) + L" " +
+                                FmtCount(files) + ss::i18n::T(L"view.status.scanning_files") +
+                                L" · " + FmtSize(bytes);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    if (g_main) InvalidateRect(g_main, &g_rcStatus, FALSE);
                 }
             }
-            return 0;
-
-        case WM_DPICHANGED:
-            if (v) { RelayoutView(v); InvalidateRect(hwnd, nullptr, FALSE); }
             return 0;
 
         case WM_DESTROY:
             KillTimer(hwnd, 1);
             if (v) {
+                if (v->editFilter) RemoveWindowSubclass(v->editFilter, FilterEditSubclassProc, 1);
                 CancelViewAnimation(v);
                 v->hwnd = nullptr;
             }
@@ -1118,17 +1689,25 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 // ---------------------------------------------------------------- start page
-struct DriveRow { std::wstring root, label, fs, freeTotal; RECT rect; };
+struct DriveRow
+{
+    std::wstring root, label, fs, freeTotal;
+    int64_t totalBytes = 0;
+    int64_t freeBytes = 0;
+    int64_t usedBytes = 0;
+    bool ready = false;
+    RECT rect{};
+};
 
 static std::vector<DriveRow> g_driveRows;
 static int g_startHover = -1;
+static int g_startSelected = 0;
 static int g_startScrollY = 0;
 static int g_startContentH = 0;
 
 static void BuildDriveRows()
 {
     g_driveRows.clear();
-    wchar_t buf[MAX_PATH];
     DWORD mask = GetLogicalDrives();
     int y = S(120);
     for (int i = 0; i < 26; ++i)
@@ -1139,26 +1718,42 @@ static void BuildDriveRows()
         if (type == DRIVE_NO_ROOT_DIR || type == DRIVE_UNKNOWN) continue;
         wchar_t label[MAX_PATH] = {}, fs[MAX_PATH] = {};
         GetVolumeInformationW(root, label, MAX_PATH, nullptr, nullptr, nullptr, fs, MAX_PATH);
-        ULARGE_INTEGER avail{}, total{};
-        GetDiskFreeSpaceExW(root, &avail, &total, nullptr);
+        ULARGE_INTEGER avail{}, total{}, freeAll{};
+        BOOL gotSpace = GetDiskFreeSpaceExW(root, &avail, &total, &freeAll);
         DriveRow r;
         r.root = root;
         r.label = label;
         r.fs = fs;
-        r.freeTotal = FmtSize((int64_t)avail.QuadPart) + L" / " + FmtSize((int64_t)total.QuadPart);
+        if (gotSpace && total.QuadPart > 0)
+        {
+            r.ready = true;
+            r.totalBytes = (int64_t)total.QuadPart;
+            r.freeBytes = (int64_t)freeAll.QuadPart;
+            r.usedBytes = std::max<int64_t>(0, r.totalBytes - r.freeBytes);
+            r.freeTotal = FmtSize(r.freeBytes) + L" / " + FmtSize(r.totalBytes);
+        }
+        else
+        {
+            r.ready = false;
+            r.freeTotal = ss::i18n::T(L"start.drive_unready");
+        }
         r.rect = RECT{ S(20), y, 0, y + S(34) };
         y += S(36);
         g_driveRows.push_back(r);
-        (void)buf;
     }
+    if (g_driveRows.empty()) g_startSelected = -1;
+    else if (g_startSelected < 0 || g_startSelected >= (int)g_driveRows.size()) g_startSelected = 0;
 }
 
 static RECT g_browseRect = { 0, 0, 0, 0 };
+static RECT g_openSnapRect = { 0, 0, 0, 0 };
 static bool g_browseHover = false;
+static bool g_openSnapHover = false;
 static RECT g_adminRestartRect = { 0, 0, 0, 0 };
 static RECT g_adminDismissRect = { 0, 0, 0, 0 };
 static bool g_adminRestartHover = false;
 static bool g_adminDismissHover = false;
+static int g_startPressBtn = 0; // 1=browse, 2=openSnap, 3=adminRestart, 4=adminDismiss
 
 static void ResetStartAdminHintState()
 {
@@ -1173,8 +1768,6 @@ static void ResetStartAdminHintState()
 
 static void RestartAsAdmin()
 {
-    // P1: reuse RelaunchElevated (preserving CLI args), only close on success, and log
-    // UAC cancel / failure without leaving a half-closed state.
     DWORD err = ERROR_SUCCESS;
     if (RelaunchElevated(g_main, &err))
     {
@@ -1186,10 +1779,38 @@ static void RestartAsAdmin()
     if (err == ERROR_CANCELLED)
     {
         LogLine(ss::i18n::T(L"log.runas_cancelled"));
+        ShowStatusNotice(ss::i18n::T(L"log.runas_cancelled"));
     }
     else
     {
-        LogLine(std::wstring(ss::i18n::T(L"log.runas_failed")) + std::to_wstring(err) + L")");
+        std::wstring m = std::wstring(ss::i18n::T(L"log.runas_failed")) + std::to_wstring(err) + L")";
+        LogLine(m);
+        ShowStatusNotice(m);
+    }
+}
+
+static void BrowseOpenSnapshot(HWND owner)
+{
+    using ss::i18n::T;
+    std::vector<wchar_t> fileBuf(4096, L'\0');
+    std::wstring filter = MakeFileFilter({
+        { T(L"dlg.snap_open_filter"), L"*.ssx;*.sns;*.du" },
+        { T(L"dlg.snap_filter_ssx"),  L"*.ssx" },
+        { T(L"dlg.snap_filter_sns"),  L"*.sns" },
+        { T(L"dlg.snap_filter_du"),   L"*.du" },
+        { T(L"dlg.export_filter_all"), L"*.*" },
+    });
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrTitle = T(L"dlg.snap_open_title");
+    ofn.lpstrFilter = filter.c_str();
+    ofn.lpstrFile = fileBuf.data();
+    ofn.nMaxFile = (DWORD)fileBuf.size();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (GetOpenFileNameW(&ofn))
+    {
+        OpenSnapshotView(fileBuf.data());
     }
 }
 
@@ -1224,8 +1845,6 @@ static void DrawStart(HDC target, const RECT& rc)
 {
     using ss::i18n::T;
     if (rc.right <= 0 || rc.bottom <= 0) return;
-    // double buffer: the previous version painted straight to the window DC, which is why
-    // fast hover movement flickered
     HDC dc = CreateCompatibleDC(target);
     HBITMAP bmp = CreateCompatibleBitmap(target, rc.right, rc.bottom);
     if (!dc || !bmp)
@@ -1236,12 +1855,11 @@ static void DrawStart(HDC target, const RECT& rc)
     }
     HGDIOBJ oldBmp = SelectObject(dc, bmp);
 
-    // P1: compute full start-page height and clamp vertical scroll so the last drive row,
-    // Browse button, and Admin card are reachable and never clipped by the bottom edge/footer.
-    int totalH = S(62) + S(26) + (int)g_driveRows.size() * (S(32) + 1) + S(12) + S(28);
+    int rowH = S(34);
+    int totalH = S(74) + S(26) + (int)g_driveRows.size() * (rowH + 1) + S(14) + S(30);
     if (!g_isElevated && !g_cfg.hideAdminHint)
         totalH += S(16) + S(56);
-    totalH += S(20); // bottom breathing room above status bar
+    totalH += S(20);
     g_startContentH = totalH;
     int maxScroll = std::max(0, g_startContentH - (int)rc.bottom);
     g_startScrollY = std::clamp(g_startScrollY, 0, maxScroll);
@@ -1251,53 +1869,105 @@ static void DrawStart(HDC target, const RECT& rc)
 
     Fill(dc, rc, g_pal.bg);
     TextAt(dc, T(L"start.title"),
-           RECT{ S(24), S(18) - g_startScrollY, rightEdge, S(52) - g_startScrollY },
+           RECT{ S(22), S(14) - g_startScrollY, rightEdge, S(38) - g_startScrollY },
            g_pal.text, g_fontUIBold);
+    TextAt(dc, T(L"start.hint"),
+           RECT{ S(22), S(38) - g_startScrollY, rightEdge, S(58) - g_startScrollY },
+           g_pal.textDim, g_fontSmall);
 
-    int listTop = S(62) - g_startScrollY;
+    int listTop = S(68) - g_startScrollY;
     RECT hdr{ S(20), listTop, rightEdge, listTop + S(26) };
     Fill(dc, hdr, g_pal.panelAlt);
-    int c1R = std::min(S(120), rightEdge);
-    int c2R = std::min(S(320), rightEdge);
-    int c3R = std::min(S(430), rightEdge);
-    int c4R = std::max(S(28), rightEdge - S(8));
-    if (S(28) < c1R) TextAt(dc, T(L"start.col.drive"), RECT{ S(28), hdr.top, c1R, hdr.bottom }, g_pal.textDim, g_fontSmall);
-    if (S(130) < c2R) TextAt(dc, T(L"start.col.label"), RECT{ S(130), hdr.top, c2R, hdr.bottom }, g_pal.textDim, g_fontSmall);
-    if (S(330) < c3R) TextAt(dc, T(L"start.col.fs"), RECT{ S(330), hdr.top, c3R, hdr.bottom }, g_pal.textDim, g_fontSmall);
-    if (S(440) < c4R) TextAt(dc, T(L"start.col.space"), RECT{ S(440), hdr.top, c4R, hdr.bottom }, g_pal.textDim, g_fontSmall);
+    Frame(dc, RECT{ hdr.left, hdr.bottom - 1, hdr.right, hdr.bottom }, g_pal.border);
+
+    int tableW = rightEdge - S(20);
+    bool showUsageCol = tableW >= S(560);
+    int c1L = S(28),  c1R = std::min(S(102), rightEdge);
+    int c2L = S(108), c2R = std::min(S(268), rightEdge);
+    int c3L = S(276), c3R = std::min(S(356), rightEdge);
+    int c4L = S(366), c4R = showUsageCol ? std::min(S(680), rightEdge - S(196)) : c3R;
+    int c5L = showUsageCol ? (c4R + S(16)) : (c3R + S(12));
+    int c5R = std::max(c5L, rightEdge - S(10));
+
+    if (c1L < c1R) TextAt(dc, T(L"start.col.drive"), RECT{ c1L, hdr.top, c1R, hdr.bottom }, g_pal.textDim, g_fontSmall);
+    if (c2L < c2R) TextAt(dc, T(L"start.col.label"), RECT{ c2L, hdr.top, c2R, hdr.bottom }, g_pal.textDim, g_fontSmall);
+    if (c3L < c3R) TextAt(dc, T(L"start.col.fs"),    RECT{ c3L, hdr.top, c3R, hdr.bottom }, g_pal.textDim, g_fontSmall);
+    if (showUsageCol && c4L < c4R) TextAt(dc, T(L"start.col.usage"), RECT{ c4L, hdr.top, c4R, hdr.bottom }, g_pal.textDim, g_fontSmall);
+    if (c5L < c5R) TextAt(dc, T(L"start.col.space"), RECT{ c5L, hdr.top, c5R, hdr.bottom }, g_pal.textDim, g_fontSmall,
+                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     int y = hdr.bottom;
     for (size_t i = 0; i < g_driveRows.size(); ++i)
     {
-        RECT r{ S(20), y, rightEdge, y + S(32) };
+        const DriveRow& dr = g_driveRows[i];
+        RECT r{ S(20), y, rightEdge, y + rowH };
         g_driveRows[i].rect = r;
         if (r.bottom > 0 && r.top < rc.bottom)
         {
-            if ((int)i == g_startHover) Fill(dc, r, g_pal.panelAlt);
-            if (S(28) < c1R) TextAt(dc, g_driveRows[i].root, RECT{ S(28), r.top, c1R, r.bottom }, g_pal.text, g_fontUI);
-            if (S(130) < c2R) TextAt(dc, g_driveRows[i].label, RECT{ S(130), r.top, c2R, r.bottom }, g_pal.text, g_fontUI);
-            if (S(330) < c3R) TextAt(dc, g_driveRows[i].fs, RECT{ S(330), r.top, c3R, r.bottom }, g_pal.textDim, g_fontUI);
-            if (S(440) < c4R) TextAt(dc, g_driveRows[i].freeTotal, RECT{ S(440), r.top, c4R, r.bottom },
-                                     g_pal.textDim, g_fontUI);
+            bool selected = ((int)i == g_startSelected);
+            bool hovered  = ((int)i == g_startHover);
+            if (selected)
+            {
+                COLORREF selBg = g_pal.dark ? RGB(0x21, 0x32, 0x4A) : RGB(0xE3, 0xEE, 0xFC);
+                Fill(dc, r, selBg);
+                Fill(dc, RECT{ r.left, r.top, r.left + S(2), r.bottom }, g_pal.accent);
+            }
+            else if (hovered)
+            {
+                Fill(dc, r, g_pal.panelAlt);
+            }
+
+            COLORREF mainFg = dr.ready ? g_pal.text : g_pal.textDim;
+            if (c1L < c1R) TextAt(dc, dr.root, RECT{ c1L, r.top, c1R, r.bottom }, mainFg, selected ? g_fontUIBold : g_fontUI);
+            if (c2L < c2R) TextAt(dc, dr.label, RECT{ c2L, r.top, c2R, r.bottom }, mainFg, g_fontUI);
+            if (c3L < c3R) TextAt(dc, dr.fs, RECT{ c3L, r.top, c3R, r.bottom }, g_pal.textDim, g_fontSmall);
+
+            if (showUsageCol && c4L < c4R && dr.ready && dr.totalBytes > 0)
+            {
+                double pct = std::clamp((double)dr.usedBytes / (double)dr.totalBytes, 0.0, 1.0);
+                int pctW = S(36);
+                int barR = std::max(c4L + S(24), c4R - pctW - S(6));
+                int barH = std::max(4, S(6));
+                int barY = r.top + (rowH - barH) / 2;
+                RECT track{ c4L, barY, barR, barY + barH };
+                Fill(dc, track, g_pal.dark ? RGB(0x32, 0x32, 0x38) : RGB(0xDC, 0xE0, 0xE7));
+                int fillW = (int)std::round((barR - c4L) * pct);
+                if (fillW > 0)
+                {
+                    COLORREF barCol = (pct >= 0.92) ? (g_pal.dark ? RGB(0xEF, 0x44, 0x44) : RGB(0xDC, 0x26, 0x26))
+                                    : (pct >= 0.80) ? (g_pal.dark ? RGB(0xF5, 0x9E, 0x0B) : RGB(0xD9, 0x77, 0x06))
+                                                    : g_pal.accent;
+                    Fill(dc, RECT{ c4L, barY, c4L + fillW, barY + barH }, barCol);
+                }
+                wchar_t pBuf[16]{};
+                _snwprintf_s(pBuf, _countof(pBuf), _TRUNCATE, L"%d%%", (int)std::round(pct * 100.0));
+                TextAt(dc, pBuf, RECT{ barR + S(6), r.top, c4R, r.bottom }, g_pal.textDim, g_fontSmall,
+                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            }
+
+            if (c5L < c5R)
+            {
+                std::wstring sp = dr.ready ? dr.freeTotal : std::wstring(T(L"start.drive_unready"));
+                TextAt(dc, sp, RECT{ c5L, r.top, c5R, r.bottom }, g_pal.textDim, g_fontUI,
+                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
             Frame(dc, RECT{ r.left, r.bottom, r.right, r.bottom + 1 }, g_pal.border);
         }
         y = r.bottom + 1;
     }
 
-    // Browse… button under the drive list
+    // Action buttons under the drive list: Browse Folder... + Open Snapshot...
     const wchar_t* browseLabel = T(L"start.browse");
-    SIZE browseSz{};
-    {
-        HGDIOBJ oldF = SelectObject(dc, g_fontUI);
-        GetTextExtentPoint32W(dc, browseLabel, (int)wcslen(browseLabel), &browseSz);
-        SelectObject(dc, oldF);
-    }
-    int browseW = std::max(S(104), (int)browseSz.cx + S(28));
-    g_browseRect = RECT{ S(20), y + S(12), S(20) + browseW, y + S(12) + S(28) };
-    Fill(dc, g_browseRect, g_browseHover ? g_pal.panelAlt : g_pal.panel);
-    Frame(dc, g_browseRect, g_browseHover ? g_pal.accent : g_pal.border);
-    TextAt(dc, browseLabel, g_browseRect, g_pal.text, g_fontUI,
-           DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    const wchar_t* snapLabel   = T(L"start.open_snap");
+    int browseW = std::max(S(112), MeasureStrW(dc, g_fontUI, browseLabel) + S(28));
+    int snapW   = std::max(S(112), MeasureStrW(dc, g_fontUI, snapLabel) + S(28));
+    int btnTop = y + S(14);
+    int btnH = S(30);
+    g_browseRect   = RECT{ S(20), btnTop, S(20) + browseW, btnTop + btnH };
+    g_openSnapRect = RECT{ g_browseRect.right + S(8), btnTop, g_browseRect.right + S(8) + snapW, btnTop + btnH };
+
+    DrawViewButton(dc, g_browseRect, browseLabel, false, g_browseHover, g_startPressBtn == 1);
+    DrawViewButton(dc, g_openSnapRect, snapLabel, false, g_openSnapHover, g_startPressBtn == 2);
 
     // Non-administrator hint card (Start page only, when not elevated and not dismissed)
     g_adminRestartRect = { 0, 0, 0, 0 };
@@ -1311,51 +1981,42 @@ static void DrawStart(HDC target, const RECT& rc)
         {
             COLORREF cardBg = g_pal.dark ? RGB(0x1D, 0x3A, 0x5F) : RGB(0xE8, 0xF1, 0xFD);
             COLORREF cardBorder = g_pal.dark ? RGB(0x2B, 0x52, 0x82) : RGB(0xB8, 0xD2, 0xF5);
-            FillRoundRect(dc, card, S(2), cardBg, cardBorder, true);
-            // Left 1px accent vertical bar
-            Fill(dc, RECT{ card.left, card.top + 1, card.left + 1, card.bottom - 1 }, g_pal.accent);
+            FillRoundRect(dc, card, S(3), cardBg, cardBorder, true);
+            Fill(dc, RECT{ card.left, card.top + 1, card.left + S(2), card.bottom - 1 }, g_pal.accent);
 
             const wchar_t* restartTxt = T(L"start.admin_restart");
             const wchar_t* dismissTxt = L"×";
-            SIZE szRestart{}, szDismiss{};
-            {
-                HGDIOBJ oldF = SelectObject(dc, g_fontUIBold);
-                GetTextExtentPoint32W(dc, restartTxt, (int)wcslen(restartTxt), &szRestart);
-                SelectObject(dc, g_fontUI);
-                GetTextExtentPoint32W(dc, dismissTxt, (int)wcslen(dismissTxt), &szDismiss);
-                SelectObject(dc, oldF);
-            }
-            int btnH = S(28);
-            int btnY = card.top + (cardH - btnH) / 2;
-            int dismissW = (int)szDismiss.cx + S(18);
-            int restartW = (int)szRestart.cx + S(22);
+            int btnH2 = S(28);
+            int btnY = card.top + (cardH - btnH2) / 2;
+            int dismissW = MeasureStrW(dc, g_fontUI, dismissTxt) + S(18);
+            int restartW = MeasureStrW(dc, g_fontUIBold, restartTxt) + S(22);
 
-            g_adminDismissRect = RECT{ card.right - S(12) - dismissW, btnY, card.right - S(12), btnY + btnH };
+            g_adminDismissRect = RECT{ card.right - S(12) - dismissW, btnY, card.right - S(12), btnY + btnH2 };
             g_adminRestartRect = RECT{ g_adminDismissRect.left - S(8) - restartW, btnY,
-                                       g_adminDismissRect.left - S(8), btnY + btnH };
+                                       g_adminDismissRect.left - S(8), btnY + btnH2 };
 
-            // Restart as Admin text button
-            COLORREF rBg = g_adminRestartHover
+            bool rPress = (g_startPressBtn == 3);
+            COLORREF rBg = rPress
+                ? (g_pal.dark ? RGB(0x30, 0x74, 0xD6) : RGB(0x14, 0x52, 0xB8))
+                : g_adminRestartHover
                 ? g_pal.accent
                 : (g_pal.dark ? RGB(0x27, 0x4E, 0x7E) : RGB(0xD4, 0xE5, 0xFC));
-            COLORREF rFg = g_adminRestartHover
+            COLORREF rFg = (g_adminRestartHover || rPress)
                 ? RGB(255, 255, 255)
                 : (g_pal.dark ? RGB(0xEC, 0xF4, 0xFF) : g_pal.accent);
-            FillRoundRect(dc, g_adminRestartRect, S(2), rBg, g_pal.accent, true);
+            FillRoundRect(dc, g_adminRestartRect, S(3), rBg, g_pal.accent, true);
             TextAt(dc, restartTxt, g_adminRestartRect, rFg, g_fontUIBold,
                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-            // Dismiss text button
-            if (g_adminDismissHover)
+            if (g_adminDismissHover || g_startPressBtn == 4)
             {
                 COLORREF dBg = g_pal.dark ? RGB(0x26, 0x48, 0x73) : RGB(0xD7, 0xE6, 0xFA);
-                FillRoundRect(dc, g_adminDismissRect, S(2), dBg, cardBorder, false);
+                FillRoundRect(dc, g_adminDismissRect, S(3), dBg, cardBorder, false);
             }
             TextAt(dc, dismissTxt, g_adminDismissRect,
                    g_adminDismissHover ? g_pal.text : g_pal.textDim, g_fontUI,
                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-            // Two text lines on the left
             int textL = card.left + S(14);
             int textR = std::max(textL, (int)(g_adminRestartRect.left - S(12)));
             RECT line1Rc{ textL, card.top + S(8), textR, card.top + S(28) };
@@ -1401,6 +2062,22 @@ static LRESULT CALLBACK StartProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT)
+            {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                bool hand = PtInRect(&g_browseRect, pt) || PtInRect(&g_openSnapRect, pt) ||
+                            (g_adminRestartRect.right > g_adminRestartRect.left && PtInRect(&g_adminRestartRect, pt)) ||
+                            (g_adminDismissRect.right > g_adminDismissRect.left && PtInRect(&g_adminDismissRect, pt));
+                if (hand)
+                {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+            }
+            break;
         case WM_MOUSEMOVE:
         {
             if (!g_startTrackMouse)
@@ -1424,14 +2101,14 @@ static LRESULT CALLBACK StartProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
             };
             updateBtnHover(g_browseRect, g_browseHover);
+            updateBtnHover(g_openSnapRect, g_openSnapHover);
             updateBtnHover(g_adminRestartRect, g_adminRestartHover);
             updateBtnHover(g_adminDismissRect, g_adminDismissHover);
             int hover = -1;
             for (size_t i = 0; i < g_driveRows.size(); ++i)
-                if (y >= g_driveRows[i].rect.top && y < g_driveRows[i].rect.bottom) hover = (int)i;
+                if (PtInRect(&g_driveRows[i].rect, pt)) { hover = (int)i; break; }
             if (hover != g_startHover)
             {
-                // repaint only the two rows whose highlight changed
                 if (g_startHover >= 0 && g_startHover < (int)g_driveRows.size())
                     InvalidateRect(hwnd, &g_driveRows[g_startHover].rect, FALSE);
                 g_startHover = hover;
@@ -1441,46 +2118,118 @@ static LRESULT CALLBACK StartProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         case WM_MOUSELEAVE:
             g_startTrackMouse = false;
-            if (g_startHover != -1 || g_browseHover || g_adminRestartHover || g_adminDismissHover)
+            if (g_startHover != -1 || g_browseHover || g_openSnapHover || g_adminRestartHover || g_adminDismissHover)
             {
                 g_startHover = -1;
                 g_browseHover = false;
+                g_openSnapHover = false;
                 g_adminRestartHover = false;
                 g_adminDismissHover = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
+        case WM_LBUTTONDOWN:
+        {
+            SetFocus(hwnd);
+            POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            if (PtInRect(&g_browseRect, pt)) { g_startPressBtn = 1; SetCapture(hwnd); InvalidateRect(hwnd, &g_browseRect, FALSE); return 0; }
+            if (PtInRect(&g_openSnapRect, pt)) { g_startPressBtn = 2; SetCapture(hwnd); InvalidateRect(hwnd, &g_openSnapRect, FALSE); return 0; }
+            if (g_adminRestartRect.right > g_adminRestartRect.left && PtInRect(&g_adminRestartRect, pt)) { g_startPressBtn = 3; SetCapture(hwnd); InvalidateRect(hwnd, &g_adminRestartRect, FALSE); return 0; }
+            if (g_adminDismissRect.right > g_adminDismissRect.left && PtInRect(&g_adminDismissRect, pt)) { g_startPressBtn = 4; SetCapture(hwnd); InvalidateRect(hwnd, &g_adminDismissRect, FALSE); return 0; }
+            for (size_t i = 0; i < g_driveRows.size(); ++i)
+            {
+                if (PtInRect(&g_driveRows[i].rect, pt))
+                {
+                    if ((int)i != g_startSelected)
+                    {
+                        g_startSelected = (int)i;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+            }
+            return 0;
+        }
         case WM_LBUTTONUP:
         {
             POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            if (PtInRect(&g_browseRect, pt))
+            if (g_startPressBtn != 0)
             {
-                StartBrowseForFolder(hwnd);
-                return 0;
+                int pressed = g_startPressBtn;
+                g_startPressBtn = 0;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                if (pressed == 1 && PtInRect(&g_browseRect, pt))
+                {
+                    StartBrowseForFolder(g_main);
+                    return 0;
+                }
+                if (pressed == 2 && PtInRect(&g_openSnapRect, pt))
+                {
+                    BrowseOpenSnapshot(g_main);
+                    return 0;
+                }
+                if (pressed == 3 && g_adminRestartRect.right > g_adminRestartRect.left && PtInRect(&g_adminRestartRect, pt))
+                {
+                    RestartAsAdmin();
+                    return 0;
+                }
+                if (pressed == 4 && g_adminDismissRect.right > g_adminDismissRect.left && PtInRect(&g_adminDismissRect, pt))
+                {
+                    g_cfg.hideAdminHint = true;
+                    g_cfg.Save();
+                    g_adminRestartHover = false;
+                    g_adminDismissHover = false;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
             }
-            if (g_adminRestartRect.right > g_adminRestartRect.left && PtInRect(&g_adminRestartRect, pt))
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            if (g_startPressBtn != 0)
             {
-                RestartAsAdmin();
-                return 0;
+                g_startPressBtn = 0;
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
-            if (g_adminDismissRect.right > g_adminDismissRect.left && PtInRect(&g_adminDismissRect, pt))
+            return 0;
+        case WM_LBUTTONDBLCLK:
+        {
+            POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            for (size_t i = 0; i < g_driveRows.size(); ++i)
             {
-                g_cfg.hideAdminHint = true;
-                g_cfg.Save();
-                g_adminRestartHover = false;
-                g_adminDismissHover = false;
+                if (PtInRect(&g_driveRows[i].rect, pt))
+                {
+                    g_startSelected = (int)i;
+                    if (g_driveRows[i].ready) OpenScanView(g_driveRows[i].root, L"");
+                    return 0;
+                }
+            }
+            return 0;
+        }
+        case WM_KEYDOWN:
+        {
+            if (wp == VK_UP && !g_driveRows.empty())
+            {
+                g_startSelected = (g_startSelected <= 0) ? 0 : (g_startSelected - 1);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-            return 0;
+            if (wp == VK_DOWN && !g_driveRows.empty())
+            {
+                g_startSelected = std::min((int)g_driveRows.size() - 1, g_startSelected + 1);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == VK_RETURN && g_startSelected >= 0 && g_startSelected < (int)g_driveRows.size())
+            {
+                if (g_driveRows[g_startSelected].ready) OpenScanView(g_driveRows[g_startSelected].root, L"");
+                return 0;
+            }
+            return SendMessageW(GetParent(hwnd), msg, wp, lp);
         }
-        case WM_LBUTTONDBLCLK:
-        {
-            int y = GET_Y_LPARAM(lp);
-            for (auto& r : g_driveRows)
-                if (y >= r.rect.top && y < r.rect.bottom) { OpenScanView(r.root, L""); return 0; }
-            return 0;
-        }
+        case WM_SYSKEYDOWN:
+            return SendMessageW(GetParent(hwnd), msg, wp, lp);
         case WM_MOUSEWHEEL:
         {
             RECT rc{};
@@ -1561,141 +2310,286 @@ static void LayoutMain(HWND hwnd)
                          SWP_NOZORDER);
 }
 
+static bool IsToolEnabled(int id)
+{
+    ViewState* v = g_showStart ? nullptr : CurrentView();
+    bool hasView = (v != nullptr && !v->scanning && !v->scanFailed && !v->scanCancelled && v->tree.Valid(v->tree.root));
+    bool hasActiveFocus = false;
+    bool hasParent = false;
+    bool notAtRoot = false;
+    if (v && !v->scanning && !v->scanFailed && !v->scanCancelled)
+    {
+        Tree& t = ActiveTree(v);
+        hasActiveFocus = t.Valid(v->focus);
+        hasParent = hasActiveFocus && t.Valid(t.nodes[v->focus].parent);
+        notAtRoot = hasActiveFocus && t.Valid(t.root) && v->focus != t.root;
+    }
+    switch (id)
+    {
+        case CMD_NEW:
+        case CMD_STYLE:
+        case CMD_FREE:
+        case CMD_UNKNOWN:
+        case CMD_DARK:         return true;
+        case CMD_BACK:         return v != nullptr && !v->scanning && !v->back.empty();
+        case CMD_FWD:          return v != nullptr && !v->scanning && !v->forward.empty();
+        case CMD_UP:           return hasParent;
+        case CMD_HOME:         return notAtRoot;
+        case CMD_REFRESH:      return v != nullptr && !v->scanning && !v->isSnapshot;
+        case CMD_STOP:         return v != nullptr && v->scanning;
+        case CMD_FILTERBAR:    return v != nullptr && !v->scanning && v->tree.Valid(v->tree.root);
+        case CMD_DETAIL_MINUS: return hasActiveFocus && g_cfg.initialDetailLevel > 1;
+        case CMD_DETAIL_PLUS:  return hasActiveFocus && g_cfg.initialDetailLevel < 15;
+        case CMD_EXPORT:
+        case CMD_SNAPSHOT:     return hasView;
+        default:               return false;
+    }
+}
+
+static bool IsToolActive(int id)
+{
+    ViewState* v = g_showStart ? nullptr : CurrentView();
+    switch (id)
+    {
+        case CMD_FILTERBAR: return v != nullptr && (v->filterVisible || (!v->filterText.empty() && v->usingFiltered));
+        case CMD_STYLE:     return g_cfg.initialStyle == L"File Classes";
+        case CMD_FREE:      return g_cfg.showFreeSpace;
+        case CMD_UNKNOWN:   return g_cfg.showUnknownSpace;
+        default:            return false;
+    }
+}
+
+static COLORREF DisabledFg()
+{
+    return g_pal.dark ? RGB(0x5E, 0x5E, 0x68) : RGB(0xA6, 0xAC, 0xB6);
+}
+
 static void DrawToolbar(HDC dc)
 {
     Fill(dc, g_rcToolbar, g_pal.panelAlt);
     g_toolHits.clear();
+
+    static bool cachedOk[64] = {};
+    static bool stopGlyphOk = false;
+    if (!g_toolGlyphCacheValid)
+    {
+        for (size_t gi = 0; gi < _countof(kTools) && gi < 64; ++gi)
+            cachedOk[gi] = g_hasIconFont && kTools[gi].glyph && HasGlyph(kTools[gi].glyph, g_fontIcon);
+        stopGlyphOk = g_hasIconFont && HasGlyph(0xE71A, g_fontIcon);
+        g_toolGlyphCacheValid = true;
+    }
+
+    ViewState* curV = g_showStart ? nullptr : CurrentView();
+    bool activeScanning = (curV != nullptr && curV->scanning);
+
+    // Measure full width first; if window is narrow, drop text labels on icon+text tools so nothing clips off-screen
+    auto measureBar = [&](bool compact) -> int
+    {
+        int w = S(8);
+        int cell = std::min<int>(g_rcToolbar.bottom - g_rcToolbar.top - S(12), S(28));
+        for (size_t i = 0; i < _countof(kTools); ++i)
+        {
+            const auto& t = kTools[i];
+            if (!t.textKey) { w += S(12); continue; }
+            if (t.isLabel)
+            {
+                if (!compact) w += MeasureStrW(dc, g_fontUI, ss::i18n::T(t.textKey)) + S(8);
+                continue;
+            }
+            if (t.id == CMD_DETAIL_MINUS) { w += cell + S(24); continue; }
+            if (t.id == CMD_DETAIL_PLUS)  { w += cell + S(2); continue; }
+            bool hasGlyph = i < 64 ? cachedOk[i] : false;
+            bool iconOnly = t.iconOnly || (compact && hasGlyph);
+            int textW = iconOnly ? 0 : MeasureStrW(dc, g_fontUI, ss::i18n::T(t.textKey));
+            int iconW = hasGlyph ? S(15) : 0;
+            int gap = (hasGlyph && !iconOnly) ? S(5) : 0;
+            int contentW = iconOnly ? (hasGlyph ? iconW : MeasureStrW(dc, g_fontUI, ss::i18n::T(t.textKey))) : (iconW + gap + textW);
+            int padX = iconOnly ? S(9) : S(9);
+            w += contentW + padX * 2 + S(2);
+        }
+        return w;
+    };
+
+    bool compactMode = measureBar(false) > (g_rcToolbar.right - g_rcToolbar.left - S(4));
+
     int x = S(6);
     int y = g_rcToolbar.top + S(6);
     int h = g_rcToolbar.bottom - g_rcToolbar.top - S(12);
-    for (auto& t : kTools)
+    int segCell = std::min(h, S(28));
+    int segTop  = y + (h - segCell) / 2;
+
+    for (size_t toolIndex = 0; toolIndex < _countof(kTools); ++toolIndex)
     {
+        const auto& t = kTools[toolIndex];
         if (!t.textKey)
         {
             RECT sep{ x + S(4), y + S(4), x + S(5), y + h - S(4) };
             Fill(dc, sep, g_pal.border);
-            x += S(14);
+            x += S(12);
             continue;
         }
 
-        const wchar_t* label = ss::i18n::T(t.textKey);
-
         if (t.isLabel)
         {
-            SIZE ls{};
-            HGDIOBJ oldL = SelectObject(dc, g_fontUI);
-            GetTextExtentPoint32W(dc, label, (int)wcslen(label), &ls);
-            SelectObject(dc, oldL);
-            RECT lr{ x + S(4), y, x + S(4) + ls.cx, y + h };
-            TextAt(dc, label, lr, g_pal.textDim, g_fontUI, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            if (compactMode) continue;
+            const wchar_t* label = ss::i18n::T(t.textKey);
+            int lw = MeasureStrW(dc, g_fontUI, label);
+            RECT lr{ x + S(4), y, x + S(4) + lw, y + h };
+            bool detEnabled = IsToolEnabled(CMD_DETAIL_MINUS) || IsToolEnabled(CMD_DETAIL_PLUS);
+            TextAt(dc, label, lr, detEnabled ? g_pal.textDim : DisabledFg(), g_fontUI,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             x = lr.right + S(4);
             continue;
         }
 
-        static bool cachedOk[64] = {};
-        if (!g_toolGlyphCacheValid)
+        // Detail segmented control: [ − | N | + ]
+        if (t.id == CMD_DETAIL_MINUS || t.id == CMD_DETAIL_PLUS)
         {
-            for (size_t gi = 0; gi < _countof(kTools) && gi < 64; ++gi)
-                cachedOk[gi] = g_hasIconFont && kTools[gi].glyph && HasGlyph(kTools[gi].glyph, g_fontIcon);
-            g_toolGlyphCacheValid = true;
-        }
-        size_t toolIndex = (size_t)(&t - kTools);
-        bool hasGlyph = toolIndex < 64 ? cachedOk[toolIndex] : false;
-        SIZE textSz{ 0, 0 };
-        HGDIOBJ old = SelectObject(dc, g_fontUI);
-        GetTextExtentPoint32W(dc, label, (int)wcslen(label), &textSz);
-        SelectObject(dc, old);
+            bool enabled = IsToolEnabled(t.id);
+            bool hot = enabled && (t.id == g_toolHoverId);
+            bool pressed = enabled && (t.id == g_toolPressId);
+            const wchar_t* label = ss::i18n::T(t.textKey);
+            RECT r{ x, segTop, x + segCell, segTop + segCell };
 
-        int iconW = hasGlyph ? S(16) : 0;
-        int gap = (hasGlyph && !t.iconOnly) ? S(5) : 0;
-        int contentW = t.iconOnly ? (hasGlyph ? iconW : textSz.cx) : iconW + gap + textSz.cx;
-        bool isSegment = (t.id == CMD_DETAIL_MINUS || t.id == CMD_DETAIL_PLUS);
-        int padX = isSegment ? S(8) : (t.iconOnly ? S(11) : S(10));
-        RECT r{ x, y, x + contentW + padX * 2, y + h };
-        if (isSegment)
-        {
-            // true square cell, vertically centred inside the toolbar row
-            int cell = std::min(h, S(30));
-            int top = y + (h - cell) / 2;
-            r = RECT{ x, top, x + cell, top + cell };
-        }
-
-        bool hot = (t.id != 0 && t.id == g_toolHoverId);
-
-        if (isSegment)
-        {
-            // shared 1px frame, filled on hover
-            Fill(dc, r, hot ? (g_pal.dark ? RGB(0x3A, 0x3A, 0x40) : RGB(0xD8, 0xE8, 0xFC)) : g_pal.panelAlt);
+            COLORREF bg = pressed ? (g_pal.dark ? RGB(0x28, 0x28, 0x2E) : RGB(0xCB, 0xD7, 0xEC))
+                        : hot     ? (g_pal.dark ? RGB(0x3A, 0x3A, 0x42) : RGB(0xD8, 0xE8, 0xFC))
+                                  : g_pal.panel;
+            Fill(dc, r, bg);
             Frame(dc, r, g_pal.border);
+            COLORREF fg = !enabled ? DisabledFg() : (hot ? g_pal.accent : g_pal.text);
+            TextAt(dc, label, r, fg, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            g_toolHits.push_back({ t.id, r, label, enabled });
+            x = r.right;
+
+            if (t.id == CMD_DETAIL_MINUS)
+            {
+                // Center level readout between − and +
+                RECT valRc{ x - 1, segTop, x + S(24), segTop + segCell };
+                Fill(dc, valRc, g_pal.panelAlt);
+                Frame(dc, valRc, g_pal.border);
+                std::wstring lvl = std::to_wstring(g_cfg.initialDetailLevel);
+                bool anyDet = IsToolEnabled(CMD_DETAIL_MINUS) || IsToolEnabled(CMD_DETAIL_PLUS);
+                TextAt(dc, lvl, valRc, anyDet ? g_pal.text : DisabledFg(), g_fontSmall,
+                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                x = valRc.right - 1;
+            }
+            else
+            {
+                x += S(2);
+            }
+            continue;
+        }
+
+        // Refresh button dynamically becomes Stop while the active view is scanning
+        int effId = (t.id == CMD_REFRESH && activeScanning) ? CMD_STOP : t.id;
+        const wchar_t* label = (effId == CMD_STOP) ? ss::i18n::T(L"tb.stop") : ss::i18n::T(t.textKey);
+        wchar_t glyph = (effId == CMD_STOP) ? (wchar_t)0xE71A : t.glyph;
+        bool hasGlyph = (effId == CMD_STOP) ? stopGlyphOk : (toolIndex < 64 ? cachedOk[toolIndex] : false);
+        bool iconOnly = t.iconOnly || (compactMode && hasGlyph);
+
+        int textW = iconOnly ? 0 : MeasureStrW(dc, g_fontUI, label);
+        int iconW = hasGlyph ? S(15) : 0;
+        int gap = (hasGlyph && !iconOnly) ? S(5) : 0;
+        int contentW = iconOnly ? (hasGlyph ? iconW : MeasureStrW(dc, g_fontUI, label)) : (iconW + gap + textW);
+        int padX = S(9);
+        RECT r{ x, y, x + contentW + padX * 2, y + h };
+
+        bool enabled = IsToolEnabled(effId);
+        bool active  = enabled && IsToolActive(effId);
+        bool hot     = enabled && (effId == g_toolHoverId);
+        bool pressed = enabled && (effId == g_toolPressId);
+        bool isStop  = (effId == CMD_STOP);
+
+        if (isStop)
+        {
+            COLORREF bg = pressed ? (g_pal.dark ? RGB(0x7F, 0x1D, 0x1D) : RGB(0xB9, 0x1C, 0x1C))
+                        : hot     ? (g_pal.dark ? RGB(0xB9, 0x1C, 0x1C) : RGB(0xDC, 0x26, 0x26))
+                                  : (g_pal.dark ? RGB(0x4C, 0x1D, 0x24) : RGB(0xFD, 0xE8, 0xE8));
+            COLORREF bd = g_pal.dark ? RGB(0xEF, 0x44, 0x44) : RGB(0xDC, 0x26, 0x26);
+            FillRoundRect(dc, r, S(4), bg, bd, true);
+        }
+        else if (active)
+        {
+            COLORREF bg = pressed ? (g_pal.dark ? RGB(0x18, 0x2A, 0x40) : RGB(0xC7, 0xDC, 0xFA))
+                        : hot     ? (g_pal.dark ? RGB(0x25, 0x40, 0x62) : RGB(0xCE, 0xE2, 0xFC))
+                                  : (g_pal.dark ? RGB(0x1E, 0x33, 0x4D) : RGB(0xDE, 0xEB, 0xFC));
+            COLORREF bd = g_pal.dark ? RGB(0x2F, 0x5E, 0x99) : RGB(0x88, 0xB5, 0xF2);
+            FillRoundRect(dc, r, S(4), bg, bd, true);
+        }
+        else if (pressed)
+        {
+            FillRoundRect(dc, r, S(4), g_pal.dark ? RGB(0x28, 0x28, 0x2E) : RGB(0xCF, 0xD7, 0xE4),
+                          g_pal.border, false);
         }
         else if (hot)
         {
-            FillRoundRect(dc, r, S(4), g_pal.dark ? RGB(0x3A, 0x3A, 0x40) : RGB(0xD8, 0xE8, 0xFC),
+            FillRoundRect(dc, r, S(4), g_pal.dark ? RGB(0x38, 0x38, 0x40) : RGB(0xE0, 0xE5, 0xEE),
                           g_pal.border, false);
         }
 
-        if (isSegment)
-        {
-            // plain UI-font glyph, optically centred (icon-font side bearings biased it left)
-            TextAt(dc, label, r, hot ? g_pal.accent : g_pal.text, g_fontUI,
-                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            g_toolHits.push_back({ t.id, r, label });
-            x = r.right;
-            continue;
-        }
+        COLORREF iconFg = !enabled ? DisabledFg()
+                        : isStop   ? ((hot || pressed) ? RGB(255, 255, 255) : (g_pal.dark ? RGB(0xFC, 0xA5, 0xA5) : RGB(0xB9, 0x1C, 0x1C)))
+                        : (active || hot) ? g_pal.accent : g_pal.text;
+        COLORREF textFg = !enabled ? DisabledFg()
+                        : isStop   ? ((hot || pressed) ? RGB(255, 255, 255) : (g_pal.dark ? RGB(0xFC, 0xA5, 0xA5) : RGB(0xB9, 0x1C, 0x1C)))
+                        : active   ? (g_pal.dark ? RGB(0xDC, 0xEC, 0xFF) : RGB(0x12, 0x4B, 0xA6))
+                                   : g_pal.text;
 
         int cx = r.left + padX;
         if (hasGlyph)
         {
             HGDIOBJ oldIcon = SelectObject(dc, g_fontIcon);
             SetBkMode(dc, TRANSPARENT);
-            // two-tone by theme: accent when active, muted otherwise
-            SetTextColor(dc, hot ? g_pal.accent : (g_pal.dark ? g_pal.text : g_pal.text));
-            // segments: centre by the measured glyph box inside the 1px frame, otherwise the
-            // optical centre drifts left by half a pixel after GDI rounding
-            RECT ir;
-            if (isSegment)
-            {
-                SIZE gs{ 0, 0 };
-                GetTextExtentPoint32W(dc, &t.glyph, 1, &gs);
-                int innerL = r.left + 1, innerR = r.right - 1;
-                int gx = innerL + ((innerR - innerL) - gs.cx) / 2;
-                if (gx < innerL) gx = innerL;
-                ir = RECT{ gx, r.top + 1, gx + gs.cx, r.bottom - 1 };
-            }
-            else
-            {
-                ir = RECT{ cx, r.top, cx + iconW, r.bottom };
-            }
-            wchar_t g2[2] = { t.glyph, 0 };
-            DrawTextW(dc, g2, 1, &ir,
-                      (isSegment ? DT_LEFT : DT_CENTER) | DT_VCENTER | DT_SINGLELINE);
+            SetTextColor(dc, iconFg);
+            RECT ir{ cx, r.top, cx + iconW, r.bottom };
+            wchar_t g2[2] = { glyph, 0 };
+            DrawTextW(dc, g2, 1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(dc, oldIcon);
             cx += iconW + gap;
         }
-        if (!t.iconOnly)
+        if (!iconOnly)
         {
             RECT tr{ cx, r.top, r.right - padX, r.bottom };
-            TextAt(dc, label, tr, g_pal.text, g_fontUI, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            TextAt(dc, label, tr, textFg, g_fontUI, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
         else if (!hasGlyph)
         {
-            TextAt(dc, label, r, g_pal.text, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            TextAt(dc, label, r, textFg, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
 
-        g_toolHits.push_back({ t.id, r, label });
-        x = isSegment ? r.right : r.right + S(2);
+        g_toolHits.push_back({ effId, r, label, enabled });
+        x = r.right + S(2);
     }
     Frame(dc, RECT{ 0, g_rcToolbar.bottom - 1, g_rcToolbar.right, g_rcToolbar.bottom }, g_pal.border);
+}
+
+static std::wstring TabShortName(const std::wstring& pathOrTitle)
+{
+    if (pathOrTitle.empty()) return ss::i18n::T(L"tab.new_view");
+    std::wstring s = pathOrTitle;
+    // Strip trailing slash unless it's a drive root like "C:\"
+    while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    if (s.size() <= 3 && s.size() >= 2 && s[1] == L':') return s;
+    size_t pos = s.find_last_of(L"\\/");
+    if (pos != std::wstring::npos && pos + 1 < s.size())
+        s = s.substr(pos + 1);
+    if (s.size() > 26) s = s.substr(0, 25) + L"…";
+    return s;
 }
 
 static std::wstring TabTitle(int i)
 {
     if (i == 0) return ss::i18n::T(L"tab.start");
     auto& v = g_views[i - 1];
-    std::wstring t = v->title.empty() ? std::wstring(ss::i18n::T(L"tab.new_view")) : v->title;
-    if (t.size() > 34) t = t.substr(0, 33) + L"…";
-    return L"  " + t + L"  ";
+    std::wstring base = TabShortName(!v->path.empty() ? v->path : v->title);
+    if (v->scanning) return L"⟳ " + base;
+    return base;
+}
+
+static std::wstring TabFullPath(int i)
+{
+    if (i <= 0 || i > (int)g_views.size()) return L"";
+    return g_views[i - 1]->path;
 }
 
 static void DrawTabs(HDC dc)
@@ -1704,49 +2598,69 @@ static void DrawTabs(HDC dc)
     g_tabHits.clear();
     int x = 0;
     int count = 1 + (int)g_views.size();
+    int totalAvail = std::max(S(120), (int)(g_rcTabs.right - g_rcTabs.left));
+    int startTitleW = MeasureStrW(dc, g_fontUI, TabTitle(0)) + S(28);
+    int maxViewTabW = (count > 1) ? std::clamp((totalAvail - startTitleW) / (count - 1), S(96), S(240)) : S(240);
+
     for (int i = 0; i < count; ++i)
     {
         bool closable = (i != 0);
         std::wstring title = TabTitle(i);
-        SIZE sz{};
-        HGDIOBJ old = SelectObject(dc, g_fontUI);
-        GetTextExtentPoint32W(dc, title.c_str(), (int)title.size(), &sz);
-        SelectObject(dc, old);
-        // Start tab (i == 0) does not have a close cross, so do not reserve space for it.
-        int w = closable ? (sz.cx + S(34)) : (sz.cx + S(28));
+        int textW = MeasureStrW(dc, g_fontUIBold, title);
+        int w = closable ? std::min(maxViewTabW, std::max(S(96), textW + S(46))) : startTitleW;
+        if (x + w > g_rcTabs.right && i > 0) w = std::max(0, (int)g_rcTabs.right - x);
+        if (w <= S(16)) break;
+
         RECT r{ x, g_rcTabs.top, x + w, g_rcTabs.bottom };
         bool active = (i == 0 && g_showStart) || (i > 0 && !g_showStart && g_activeView == i - 1);
-        Fill(dc, r, active ? g_pal.panel : g_pal.panelAlt);
+        bool hovered = (!active && g_tabHoverIdx == i);
+        COLORREF tabBg = active ? g_pal.panel
+                       : hovered ? (g_pal.dark ? RGB(0x33, 0x33, 0x38) : RGB(0xE3, 0xE6, 0xED))
+                                 : g_pal.panelAlt;
+        Fill(dc, r, tabBg);
+
         if (closable)
         {
-            TextAt(dc, title, RECT{ r.left + S(8), r.top, r.right - S(24), r.bottom },
-                   active ? g_pal.text : g_pal.textDim, g_fontUI);
-            RECT cr{ r.right - S(20), r.top + S(9), r.right - S(8), r.top + S(21) };
-            HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), g_pal.textDim);
+            TextAt(dc, title, RECT{ r.left + S(10), r.top, r.right - S(26), r.bottom },
+                   active ? g_pal.text : (hovered ? g_pal.text : g_pal.textDim),
+                   active ? g_fontUIBold : g_fontUI,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            RECT closeBtn{ r.right - S(23), r.top + S(6), r.right - S(5), r.bottom - S(6) };
+            bool closeHot = (g_tabHoverIdx == i && g_tabHoverClose);
+            bool closePress = (g_tabPressIdx == i && g_tabPressClose);
+            if (closeHot || closePress)
+            {
+                COLORREF cbBg = closePress ? (g_pal.dark ? RGB(0x52, 0x26, 0x2A) : RGB(0xE8, 0xC6, 0xC9))
+                                           : (g_pal.dark ? RGB(0x45, 0x45, 0x4E) : RGB(0xD3, 0xD8, 0xE2));
+                FillRoundRect(dc, closeBtn, S(3), cbBg, cbBg, false);
+            }
+            int cx = (closeBtn.left + closeBtn.right) / 2;
+            int cy = (closeBtn.top + closeBtn.bottom) / 2;
+            int rad = std::max(3, S(3));
+            HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), closeHot ? g_pal.text : g_pal.textDim);
             if (pen)
             {
                 HGDIOBJ oldp = SelectObject(dc, pen);
-                MoveToEx(dc, cr.left, cr.top, nullptr);
-                LineTo(dc, cr.right, cr.bottom);
-                MoveToEx(dc, cr.right, cr.top, nullptr);
-                LineTo(dc, cr.left, cr.bottom);
+                MoveToEx(dc, cx - rad, cy - rad, nullptr);
+                LineTo(dc, cx + rad + 1, cy + rad + 1);
+                MoveToEx(dc, cx + rad, cy - rad, nullptr);
+                LineTo(dc, cx - rad - 1, cy + rad + 1);
                 SelectObject(dc, oldp);
                 DeleteObject(pen);
             }
+            g_tabHits.push_back({ i, true, closeBtn });
         }
         else
         {
-            TextAt(dc, title, r, active ? g_pal.text : g_pal.textDim, g_fontUI,
-                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            TextAt(dc, title, r, active ? g_pal.text : (hovered ? g_pal.text : g_pal.textDim),
+                   active ? g_fontUIBold : g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         if (active)
         {
             RECT line{ r.left, r.bottom - S(2), r.right, r.bottom };
             Fill(dc, line, g_pal.accent);
         }
-        Frame(dc, RECT{ r.right - 1, r.top + S(4), r.right, r.bottom - S(4) }, g_pal.border);
-        if (closable)
-            g_tabHits.push_back({ i, true, RECT{ r.right - S(24), r.top, r.right, r.bottom } });
+        Frame(dc, RECT{ r.right - 1, r.top + S(5), r.right, r.bottom - S(5) }, g_pal.border);
         g_tabHits.push_back({ i, false, r });
         x = r.right;
     }
@@ -1755,33 +2669,70 @@ static void DrawTabs(HDC dc)
 
 static void DrawStatus(HDC dc)
 {
+    using ss::i18n::T;
     Fill(dc, g_rcStatus, g_pal.panelAlt);
     Frame(dc, RECT{ 0, g_rcStatus.top, g_rcStatus.right, g_rcStatus.top + 1 }, g_pal.border);
+
     std::wstring left;
     if (g_toolHoverId != 0)
     {
-        for (const auto& t : kTools)
+        if (g_toolHoverId == CMD_STOP)
+            left = T(L"tb.stop.tip");
+        else
         {
-            if (t.id == g_toolHoverId && t.tipKey)
+            for (const auto& t : kTools)
             {
-                left = ss::i18n::T(t.tipKey);
-                break;
+                if (t.id == g_toolHoverId && t.tipKey) { left = T(t.tipKey); break; }
             }
         }
     }
-    ViewState* v = CurrentView();
+    else if (g_tabHoverIdx > 0)
+    {
+        left = TabFullPath(g_tabHoverIdx);
+    }
+    else if (!g_statusNotice.empty() && GetTickCount64() < g_statusNoticeUntil)
+    {
+        left = g_statusNotice;
+    }
+
+    ViewState* v = g_showStart ? nullptr : CurrentView();
     if (left.empty())
     {
-        if (g_showStart) left = ss::i18n::T(L"status.ready");
+        if (g_showStart) left = T(L"status.ready");
         else if (v) left = v->status;
     }
-    TextAt(dc, left, RECT{ S(10), g_rcStatus.top, g_rcStatus.right - S(320), g_rcStatus.bottom },
-           g_pal.textDim, g_fontSmall);
+
     std::wstring right;
-    if (v && v->tree.Valid(v->tree.root))
-        right = std::wstring(ss::i18n::T(L"status.disk_usage")) + FmtSize(v->tree.nodes[v->tree.root].disk);
-    TextAt(dc, right, RECT{ g_rcStatus.right - S(320), g_rcStatus.top, g_rcStatus.right - S(12), g_rcStatus.bottom },
-           g_pal.textDim, g_fontSmall, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    if (v && !v->scanning && v->tree.Valid(v->tree.root))
+    {
+        Tree& t = ActiveTree(v);
+        if (v->usingFiltered && !v->filterText.empty())
+        {
+            int64_t matchedDisk = t.Valid(t.root) ? t.nodes[t.root].disk : 0;
+            right = std::wstring(T(L"status.filtered_prefix")) + FmtSize(matchedDisk) +
+                    L" / " + FmtSize(v->tree.nodes[v->tree.root].disk);
+        }
+        else if (v->tree.volumeTotal > 0)
+        {
+            right = std::wstring(T(L"status.disk_usage")) + FmtSize(v->tree.nodes[v->tree.root].disk) +
+                    T(L"status.volume_free") + FmtSize(v->tree.volumeFree) +
+                    T(L"status.volume_total") + FmtSize(v->tree.volumeTotal);
+        }
+        else
+        {
+            right = std::wstring(T(L"status.disk_usage")) + FmtSize(v->tree.nodes[v->tree.root].disk);
+        }
+    }
+
+    int rightW = right.empty() ? 0 : std::min(S(420), MeasureStrW(dc, g_fontSmall, right) + S(20));
+    int leftRight = std::max(S(10), (int)g_rcStatus.right - rightW - S(12));
+    TextAt(dc, left, RECT{ S(10), g_rcStatus.top, leftRight, g_rcStatus.bottom },
+           g_pal.textDim, g_fontSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (!right.empty())
+    {
+        TextAt(dc, right, RECT{ leftRight + S(6), g_rcStatus.top, g_rcStatus.right - S(12), g_rcStatus.bottom },
+               g_pal.textDim, g_fontSmall, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
 }
 
 static void PaintMain(HWND hwnd, HDC dc)
@@ -1907,7 +2858,7 @@ static LRESULT CALLBACK PopupMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             if (hot)
                             {
                                 RECT hi{ r.left + S(4), r.top + S(1), r.right - S(4), r.bottom - S(1) };
-                                Fill(mem, hi, g_pal.accent);
+                                FillRoundRect(mem, hi, S(3), g_pal.accent, g_pal.accent, false);
                             }
                             COLORREF fg = !it.enabled ? g_pal.textDim : (hot ? RGB(255, 255, 255) : g_pal.text);
                             if (it.checked)
@@ -1978,40 +2929,53 @@ static std::vector<PopupMenuItem> GetTopMenuItems(int index)
     };
     auto sep = [&]() { items.push_back({ 0, L"", L"", true, false, false }); };
 
-    ViewState* v = CurrentView();
-    bool hasView = (v != nullptr && !v->scanning && v->tree.Valid(v->tree.root));
+    ViewState* v = g_showStart ? nullptr : CurrentView();
+    bool hasView = (v != nullptr && !v->scanning && !v->scanFailed && !v->scanCancelled && v->tree.Valid(v->tree.root));
     bool isScanning = (v != nullptr && v->scanning);
+    bool hasParent = false, notAtRoot = false, hasSelected = false;
+    if (hasView)
+    {
+        Tree& t = ActiveTree(v);
+        hasParent = t.Valid(v->focus) && t.Valid(t.nodes[v->focus].parent);
+        notAtRoot = t.Valid(v->focus) && t.Valid(t.root) && v->focus != t.root;
+        hasSelected = t.Valid(v->selected) && !t.nodes[v->selected].IsVirtual();
+    }
 
     switch (index)
     {
         case 0: // File
             add(CMD_NEW, T(L"menu.file.new"), L"Ctrl+N");
+            add(CMD_OPEN_FOLDER, T(L"menu.file.browse"), L"Ctrl+O");
+            add(CMD_OPEN_SNAPSHOT, T(L"menu.file.open_snap"));
             sep();
             add(CMD_EXPORT, T(L"menu.file.export"), L"", false, hasView);
             add(CMD_SNAPSHOT, T(L"menu.file.snapshot"), L"", false, hasView);
             sep();
+            add(CMD_CLOSE_TAB, T(L"menu.file.close_tab"), L"Ctrl+W", false, v != nullptr);
             add(CMD_EXIT, T(L"menu.file.exit"));
             break;
         case 1: // Edit
-            add(CMD_CONFIG, T(L"menu.edit.config"));
+            add(CMD_COPY_PATH, T(L"menu.edit.copy_path"), L"Ctrl+C", false, hasSelected);
+            sep();
+            add(CMD_CONFIG, T(L"menu.edit.config"), L"Ctrl+,");
             break;
         case 2: // View
-            add(CMD_REFRESH, T(L"menu.view.refresh"), L"F5", false, v != nullptr && !isScanning);
-            add(CMD_FILTERBAR, T(L"menu.view.filter"), L"Ctrl+L", v && v->filterVisible, v != nullptr);
-            add(CMD_STOP, T(L"menu.view.stop"), L"", false, isScanning);
+            add(CMD_REFRESH, T(L"menu.view.refresh"), L"F5", false, v != nullptr && !isScanning && !v->isSnapshot);
+            add(CMD_FILTERBAR, T(L"menu.view.filter"), L"Ctrl+L", v && v->filterVisible, v != nullptr && !isScanning && v->tree.Valid(v->tree.root));
+            add(CMD_STOP, T(L"menu.view.stop"), L"Esc", false, isScanning);
             sep();
-            add(CMD_BACK, T(L"menu.view.back"), L"Backspace", false, v && !v->back.empty());
-            add(CMD_FWD, T(L"menu.view.forward"), L"Shift+Backspace", false, v && !v->forward.empty());
-            add(CMD_UP, T(L"menu.view.up"), L"Ctrl+Up", false, hasView);
-            add(CMD_HOME, T(L"menu.view.home"), L"Ctrl+Home", false, hasView);
+            add(CMD_BACK, T(L"menu.view.back"), L"Backspace", false, v && !isScanning && !v->back.empty());
+            add(CMD_FWD, T(L"menu.view.forward"), L"Shift+Backspace", false, v && !isScanning && !v->forward.empty());
+            add(CMD_UP, T(L"menu.view.up"), L"Alt+Up", false, hasParent);
+            add(CMD_HOME, T(L"menu.view.home"), L"Ctrl+Home", false, notAtRoot);
             sep();
-            add(CMD_DETAIL_PLUS, T(L"menu.view.detail_plus"), L"Ctrl++");
-            add(CMD_DETAIL_MINUS, T(L"menu.view.detail_minus"), L"Ctrl+-");
+            add(CMD_DETAIL_PLUS, T(L"menu.view.detail_plus"), L"Ctrl++", false, hasView && g_cfg.initialDetailLevel < 15);
+            add(CMD_DETAIL_MINUS, T(L"menu.view.detail_minus"), L"Ctrl+-", false, hasView && g_cfg.initialDetailLevel > 1);
             add(CMD_STYLE, T(L"menu.view.style"), L"Ctrl+T", g_cfg.initialStyle == L"File Classes");
             add(CMD_FREE, T(L"menu.view.free"), L"Ctrl+F", g_cfg.showFreeSpace);
             add(CMD_UNKNOWN, T(L"menu.view.unknown"), L"Ctrl+U", g_cfg.showUnknownSpace);
             sep();
-            add(CMD_DARK, T(L"menu.view.dark"), L"", g_cfg.darkMode);
+            add(CMD_DARK, T(L"menu.view.dark"), L"", g_pal.dark);
             break;
         case 3: // Window
             add(CMD_LOG, T(L"menu.window.log"));
@@ -2268,6 +3232,13 @@ static int TrackCustomPopupMenu(HWND owner, const std::vector<PopupMenuItem>& it
 static HWND g_logEdit = nullptr;
 static std::vector<std::wstring> g_logLines;
 
+static void ShowStatusNotice(const std::wstring& s, uint64_t durationMs)
+{
+    g_statusNotice = s;
+    g_statusNoticeUntil = GetTickCount64() + durationMs;
+    if (g_main) InvalidateRect(g_main, &g_rcStatus, FALSE);
+}
+
 static void LogLine(const std::wstring& s)
 {
     SYSTEMTIME st;
@@ -2275,19 +3246,32 @@ static void LogLine(const std::wstring& s)
     wchar_t buf[32];
     _snwprintf_s(buf, 32, _TRUNCATE, L"%02d:%02d:%02d  ", st.wHour, st.wMinute, st.wSecond);
     std::wstring line = buf + s;
+    bool trimmed = false;
     g_logLines.push_back(line);
-    if (g_logLines.size() > 4000) g_logLines.erase(g_logLines.begin(), g_logLines.begin() + 1000);
+    if (g_logLines.size() > 4000)
+    {
+        g_logLines.erase(g_logLines.begin(), g_logLines.begin() + 1000);
+        trimmed = true;
+    }
     if (g_logEdit)
     {
-        std::wstring all;
-        for (auto& l : g_logLines) { all += l; all += L"\r\n"; }
-        SetWindowTextW(g_logEdit, all.c_str());
+        if (trimmed || GetWindowTextLengthW(g_logEdit) == 0)
+        {
+            std::wstring all;
+            all.reserve(g_logLines.size() * 64);
+            for (auto& l : g_logLines) { all += l; all += L"\r\n"; }
+            SetWindowTextW(g_logEdit, all.c_str());
+        }
+        else
+        {
+            std::wstring append = line + L"\r\n";
+            int len = GetWindowTextLengthW(g_logEdit);
+            SendMessageW(g_logEdit, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+            SendMessageW(g_logEdit, EM_REPLACESEL, FALSE, (LPARAM)append.c_str());
+        }
         SendMessageW(g_logEdit, EM_SETSEL, (WPARAM)-2, (LPARAM)-1);
         SendMessageW(g_logEdit, EM_SCROLLCARET, 0, 0);
     }
-    ViewState* v = CurrentView();
-    if (v) { v->status = s; if (v->hwnd) InvalidateRect(v->hwnd, nullptr, FALSE); }
-    if (g_main) InvalidateRect(g_main, &g_rcStatus, FALSE);
 }
 
 static const wchar_t* kViewerFontProperty = L"NeoSnifferViewerFont";
@@ -2622,6 +3606,12 @@ ShellIntegrationStatus ApplyShellIntegration(bool enable)
         bool anyDeleted = false;
         for (const wchar_t* base : kShellRegBases)
         {
+            HKEY probe = nullptr;
+            LSTATUS openSt = RegOpenKeyExW(HKEY_CURRENT_USER, base, 0, KEY_QUERY_VALUE, &probe);
+            if (openSt == ERROR_FILE_NOT_FOUND || openSt == ERROR_PATH_NOT_FOUND)
+                continue;
+            if (openSt == ERROR_SUCCESS && probe)
+                RegCloseKey(probe);
             LSTATUS st = RegDeleteTreeW(HKEY_CURRENT_USER, base);
             if (st == ERROR_SUCCESS)
                 anyDeleted = true;
@@ -2816,11 +3806,12 @@ static void MenuBarPaint(HWND hwnd, HDC target, const RECT& rc)
         RECT r{ cx - S(6), S(2), cx - S(6) + w, S(24) };
         if (i == g_menuOpen)
         {
-            Fill(mem, r, g_pal.dark ? RGB(0x33, 0x33, 0x3B) : RGB(0xE2, 0xE8, 0xF2));
+            COLORREF bg = g_pal.dark ? RGB(0x33, 0x33, 0x3B) : RGB(0xE2, 0xE8, 0xF2);
+            FillRoundRect(mem, r, S(3), bg, bg, false);
         }
         else if (i == hover)
         {
-            Fill(mem, r, g_pal.panelAlt);
+            FillRoundRect(mem, r, S(3), g_pal.panelAlt, g_pal.panelAlt, false);
         }
         TextAt(mem, title, r, g_pal.text, g_fontUI,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -2838,6 +3829,17 @@ static void MenuBarOpen(HWND hwnd, int index)
     static bool s_inMenu = false;
     if (s_inMenu || index < 0 || index >= 5) return;
     s_inMenu = true;
+
+    // Clear active treemap hover/tooltip so it never overlaps the dropdown menu
+    if (ViewState* v = g_showStart ? nullptr : CurrentView())
+    {
+        if (v->hover != Node::kNone || v->mouseX != -1)
+        {
+            v->hover = Node::kNone;
+            v->mouseX = -1;
+            if (v->canvas && ViewHasTreemapContent(v)) InvalidateRect(v->canvas, nullptr, FALSE);
+        }
+    }
 
     int cmd = 0;
     int cur = index;
@@ -2958,7 +3960,9 @@ static void ShowView(int index)
         if (g_views[i]->hwnd) ShowWindow(g_views[i]->hwnd, (!g_showStart && i == index) ? SW_SHOW : SW_HIDE);
     g_activeView = index;
     LayoutMain(g_main);
-    if (index >= 0 && index < (int)g_views.size() && g_views[index]->hwnd)
+    if (g_showStart && g_start)
+        SetFocus(g_start);
+    else if (index >= 0 && index < (int)g_views.size() && g_views[index]->hwnd)
         SetFocus(g_views[index]->hwnd);
     RefreshMain();
 }
@@ -2985,6 +3989,7 @@ static void OpenSnapshotView(const std::wstring& file)
 {
     ViewState* v = NewViewObject();
     v->path = file;
+    v->isSnapshot = true;
     v->title = std::wstring(ss::i18n::T(L"view.title.snapshot")) + file;
     v->hwnd = CreateWindowExW(0, kViewClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
                               0, 0, 100, 100, g_main, nullptr, GetModuleHandleW(nullptr), v);
@@ -2999,6 +4004,8 @@ static void OpenSnapshotView(const std::wstring& file)
     }
     else
     {
+        v->scanFailed = true;
+        v->scanError = err;
         v->status = std::wstring(ss::i18n::T(L"view.status.load_failed")) + err;
         LogLine(std::wstring(ss::i18n::T(L"log.snap_load_failed")) + err);
     }
@@ -3022,26 +4029,47 @@ static void CloseView(int index)
 }
 
 
+static void ClearFilter(ViewState* v)
+{
+    if (!v || v->scanning) return;
+    if (v->editFilter) SetWindowTextW(v->editFilter, L"");
+    v->filterText.clear();
+    v->usingFiltered = false;
+    v->filtered.Clear();
+    v->back.clear();
+    v->forward.clear();
+    v->selected = Node::kNone;
+    v->hover = Node::kNone;
+    v->mouseX = -1;
+    v->focus = v->tree.Valid(v->tree.root) ? v->tree.root : 0;
+    UpdateViewStatus(v);
+    RelayoutView(v);
+    RefreshMain();
+}
+
 static void ApplyFilter(ViewState* v)
 {
     if (!v || v->scanning) return;
     wchar_t buf[1024] = {};
     if (v->editFilter) GetWindowTextW(v->editFilter, buf, _countof(buf));
-    v->filterText = buf;
+    v->filterText = Trim(buf);
     v->back.clear();
     v->forward.clear();
     v->selected = Node::kNone;
     v->hover = Node::kNone;
-    FilterExpr fx = FilterExpr::Parse(buf);
+    v->mouseX = -1;
+    FilterExpr fx = FilterExpr::Parse(v->filterText);
     if (fx.empty())
     {
         v->usingFiltered = false;
+        v->filtered.Clear();
         v->focus = v->tree.Valid(v->tree.root) ? v->tree.root : 0;
     }
     else
     {
         Tree out;
-        if (ProjectFilter(v->tree, v->tree.root, fx, g_cfg.classes, out))
+        if (ProjectFilter(v->tree, v->tree.root, fx, g_cfg.classes, out) &&
+            out.Valid(out.root) && out.nodes[out.root].firstChild != Node::kNone)
         {
             v->filtered = std::move(out);
             v->filtered.ApplyGroups(g_cfg.classes);
@@ -3052,17 +4080,42 @@ static void ApplyFilter(ViewState* v)
         {
             v->usingFiltered = true;
             v->filtered.Clear();
-            v->focus = 0;
+            v->focus = Node::kNone;
         }
     }
+    UpdateViewStatus(v);
     RelayoutView(v);
-    LogLine(std::wstring(ss::i18n::T(L"log.filter_applied")) + std::wstring(buf));
+    LogLine(std::wstring(ss::i18n::T(L"log.filter_applied")) + v->filterText);
     RefreshMain();
+}
+
+static void CopyTextToClipboard(HWND owner, const std::wstring& text)
+{
+    if (text.empty()) return;
+    if (!OpenClipboard(owner)) return;
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem)
+    {
+        void* p = GlobalLock(mem);
+        if (p)
+        {
+            memcpy(p, text.c_str(), bytes);
+            GlobalUnlock(mem);
+            SetClipboardData(CF_UNICODETEXT, mem);
+        }
+        else
+        {
+            GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
 }
 
 static void DoCommand(int cmd)
 {
-    ViewState* v = CurrentView();
+    ViewState* v = g_showStart ? nullptr : CurrentView();
     switch (cmd)
     {
         case CMD_NEW:
@@ -3075,6 +4128,34 @@ static void DoCommand(int cmd)
             }
             LayoutMain(g_main);
             ShowView(-1);
+            break;
+        case CMD_OPEN_FOLDER:
+            StartBrowseForFolder(g_main);
+            break;
+        case CMD_OPEN_SNAPSHOT:
+            BrowseOpenSnapshot(g_main);
+            break;
+        case CMD_CLOSE_TAB:
+            if (!g_showStart && g_activeView >= 0 && g_activeView < (int)g_views.size())
+                CloseView(g_activeView);
+            break;
+        case CMD_COPY_PATH:
+            if (v && !v->scanning)
+            {
+                Tree& t = ActiveTree(v);
+                uint32_t target = (t.Valid(v->selected) && !t.nodes[v->selected].IsVirtual())
+                                ? v->selected
+                                : (t.Valid(v->focus) ? v->focus : Node::kNone);
+                if (t.Valid(target))
+                {
+                    std::wstring p = t.Path(target);
+                    if (!p.empty())
+                    {
+                        CopyTextToClipboard(g_main, p);
+                        ShowStatusNotice(std::wstring(ss::i18n::T(L"status.path_copied")) + p);
+                    }
+                }
+            }
             break;
         case CMD_EXIT: PostMessageW(g_main, WM_CLOSE, 0, 0); break;
         case CMD_CONFIG: ShowConfigDlg(g_main); break;
@@ -3100,9 +4181,16 @@ static void DoCommand(int cmd)
             {
                 bool native = false;
                 if (SaveSnapshot(v->tree, fileBuf.data(), native))
-                    LogLine(std::wstring(T(L"log.snap_saved")) + std::wstring(fileBuf.data()));
+                {
+                    std::wstring msg = std::wstring(T(L"log.snap_saved")) + std::wstring(fileBuf.data());
+                    LogLine(msg);
+                    ShowStatusNotice(msg);
+                }
                 else
+                {
                     LogLine(T(L"log.snap_save_failed"));
+                    ShowStatusNotice(T(L"log.snap_save_failed"));
+                }
             }
             break;
         }
@@ -3141,6 +4229,7 @@ static void DoCommand(int cmd)
                 if (t.Valid(v->focus) && t.Valid(t.nodes[v->focus].parent))
                 {
                     v->back.push_back(v->focus);
+                    v->forward.clear();
                     NavigateFocus(v, t.nodes[v->focus].parent);
                     RefreshMain();
                 }
@@ -3153,65 +4242,85 @@ static void DoCommand(int cmd)
                 if (t.Valid(t.root) && v->focus != t.root)
                 {
                     v->back.push_back(v->focus);
+                    v->forward.clear();
                     NavigateFocus(v, t.root);
                     RefreshMain();
                 }
             }
             break;
         case CMD_REFRESH:
-            if (v && !v->scanning) { StartScan(v, v->path); }
+            if (v && !v->scanning && !v->isSnapshot) { StartScan(v, v->path); }
             break;
         case CMD_FILTERBAR:
-            if (v)
+            if (v && !v->scanning && v->tree.Valid(v->tree.root))
             {
                 v->filterVisible = !v->filterVisible;
+                v->hover = Node::kNone;
+                v->mouseX = -1;
                 if (v->editFilter)
                 {
                     ShowWindow(v->editFilter, v->filterVisible ? SW_SHOW : SW_HIDE);
-                    if (v->filterVisible) SetFocus(v->editFilter);
+                    if (v->filterVisible)
+                    {
+                        SetFocus(v->editFilter);
+                        SendMessageW(v->editFilter, EM_SETSEL, 0, -1);
+                    }
+                    else if (v->hwnd)
+                    {
+                        SetFocus(v->hwnd);
+                    }
                 }
                 RelayoutView(v);
                 InvalidateRect(v->hwnd, nullptr, TRUE);
+                RefreshMain();
             }
             break;
         case CMD_STOP:
-            if (v && v->scanning) { InterlockedExchange(&v->progress.state, 2); LogLine(ss::i18n::T(L"log.scan_stop_req")); }
+            if (v && v->scanning)
+            {
+                InterlockedExchange(&v->progress.state, 2);
+                LogLine(ss::i18n::T(L"log.scan_stop_req"));
+                ShowStatusNotice(ss::i18n::T(L"log.scan_stop_req"));
+            }
             break;
         case CMD_DETAIL_PLUS:
-            g_cfg.initialDetailLevel = std::min(15, g_cfg.initialDetailLevel + 1);
-            if (v) { RelayoutView(v); RefreshMain(); }
-            LogLine(std::wstring(ss::i18n::T(L"log.detail_level")) + std::to_wstring(g_cfg.initialDetailLevel));
+            if (g_cfg.initialDetailLevel < 15)
+            {
+                g_cfg.initialDetailLevel = std::min(15, g_cfg.initialDetailLevel + 1);
+                if (v) RelayoutView(v);
+                RefreshMain();
+                LogLine(std::wstring(ss::i18n::T(L"log.detail_level")) + std::to_wstring(g_cfg.initialDetailLevel));
+            }
             break;
         case CMD_DETAIL_MINUS:
-            g_cfg.initialDetailLevel = std::max(1, g_cfg.initialDetailLevel - 1);
-            if (v) { RelayoutView(v); RefreshMain(); }
-            LogLine(std::wstring(ss::i18n::T(L"log.detail_level")) + std::to_wstring(g_cfg.initialDetailLevel));
+            if (g_cfg.initialDetailLevel > 1)
+            {
+                g_cfg.initialDetailLevel = std::max(1, g_cfg.initialDetailLevel - 1);
+                if (v) RelayoutView(v);
+                RefreshMain();
+                LogLine(std::wstring(ss::i18n::T(L"log.detail_level")) + std::to_wstring(g_cfg.initialDetailLevel));
+            }
             break;
         case CMD_STYLE:
             g_cfg.initialStyle = (g_cfg.initialStyle == L"File Classes") ? L"Flat Colors" : L"File Classes";
-            if (v) { RelayoutView(v); RefreshMain(); }
+            if (v) RelayoutView(v);
+            RefreshMain();
             LogLine(std::wstring(ss::i18n::T(L"log.style")) + g_cfg.initialStyle);
             break;
         case CMD_FREE:
             g_cfg.showFreeSpace = !g_cfg.showFreeSpace;
-            if (v) { RelayoutView(v); RefreshMain(); }
+            if (v) RelayoutView(v);
+            RefreshMain();
             break;
         case CMD_UNKNOWN:
             g_cfg.showUnknownSpace = !g_cfg.showUnknownSpace;
-            if (v) { RelayoutView(v); RefreshMain(); }
+            if (v) RelayoutView(v);
+            RefreshMain();
             break;
         case CMD_DARK:
-            g_cfg.darkMode = !g_cfg.darkMode;
             g_cfg.followSystemTheme = false;
-            InitTheme(g_cfg.darkMode);
-            RebuildFonts();
-            if (g_menuBar) InvalidateRect(g_menuBar, nullptr, TRUE);
-            if (g_start) InvalidateRect(g_start, nullptr, TRUE);
-            for (auto& vp : g_views)
-                if (vp->hwnd) InvalidateRect(vp->hwnd, nullptr, TRUE);
-            ApplyDwmChrome(g_main);
-            RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
-            RefreshAuxWindows(false);
+            g_cfg.darkMode = !g_pal.dark;
+            ApplyEffectiveTheme();
             break;
         case CMD_LOG: ShowLogWindow(g_main); break;
         case CMD_HELP_FILTER: ShowHelpDlg(g_main, 0); break;
@@ -3316,9 +4425,55 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     g_lastClientH = crc.bottom;
                     LayoutMain(hwnd);
                 }
+                if (!g_statusNotice.empty() && GetTickCount64() >= g_statusNoticeUntil)
+                {
+                    g_statusNotice.clear();
+                    InvalidateRect(hwnd, &g_rcStatus, FALSE);
+                }
                 return 0;
             }
             break;
+        case WM_SETTINGCHANGE:
+            if (g_cfg.followSystemTheme && lp && _wcsicmp((const wchar_t*)lp, L"ImmersiveColorSet") == 0)
+            {
+                bool sysDark = QuerySystemDarkMode();
+                if (sysDark != g_pal.dark) ApplyEffectiveTheme();
+            }
+            break;
+        case WM_DROPFILES:
+        {
+            HDROP hDrop = (HDROP)wp;
+            UINT count = DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
+            for (UINT i = 0; i < count; ++i)
+            {
+                UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                if (len == 0 || len > 4000) continue;
+                std::wstring p(len + 1, L'\0');
+                DragQueryFileW(hDrop, i, p.data(), len + 1);
+                p.resize(len);
+                DWORD attrs = GetFileAttributesW(p.c_str());
+                if (attrs == INVALID_FILE_ATTRIBUTES) continue;
+                if (attrs & FILE_ATTRIBUTE_DIRECTORY)
+                {
+                    OpenScanView(p, L"");
+                }
+                else
+                {
+                    std::wstring low = Lowercase(p);
+                    if (low.ends_with(L".ssx") || low.ends_with(L".sns") || low.ends_with(L".du"))
+                        OpenSnapshotView(p);
+                }
+            }
+            DragFinish(hDrop);
+            return 0;
+        }
+        case WM_XBUTTONUP:
+        {
+            WORD btn = GET_XBUTTON_WPARAM(wp);
+            if (btn == XBUTTON1) { DoCommand(CMD_BACK); return TRUE; }
+            if (btn == XBUTTON2) { DoCommand(CMD_FWD); return TRUE; }
+            return 0;
+        }
         case WM_LBUTTONDOWN:
         {
             POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -3326,8 +4481,10 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             {
                 if (PtInRect(&t.rect, p))
                 {
-                    int cmd = t.id;
-                    DoCommand(cmd);
+                    if (!t.enabled) return 0;
+                    g_toolPressId = t.id;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, &g_rcToolbar, FALSE);
                     return 0;
                 }
             }
@@ -3336,7 +4493,10 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (!PtInRect(&t.rect, p)) continue;
                 if (t.close)
                 {
-                    if (t.index > 0) CloseView(t.index - 1);
+                    g_tabPressIdx = t.index;
+                    g_tabPressClose = true;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, &g_rcTabs, FALSE);
                     return 0;
                 }
                 ShowView(t.index == 0 ? -1 : t.index - 1);
@@ -3344,6 +4504,74 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             return 0;
         }
+        case WM_LBUTTONUP:
+        {
+            POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            if (g_toolPressId != 0)
+            {
+                int pressed = g_toolPressId;
+                g_toolPressId = 0;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                InvalidateRect(hwnd, &g_rcToolbar, FALSE);
+                for (const auto& t : g_toolHits)
+                {
+                    if (t.id == pressed && t.enabled && PtInRect(&t.rect, p))
+                    {
+                        DoCommand(pressed);
+                        break;
+                    }
+                }
+                return 0;
+            }
+            if (g_tabPressIdx >= 0)
+            {
+                int idx = g_tabPressIdx;
+                bool wasClose = g_tabPressClose;
+                g_tabPressIdx = -1;
+                g_tabPressClose = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                InvalidateRect(hwnd, &g_rcTabs, FALSE);
+                if (wasClose)
+                {
+                    for (const auto& t : g_tabHits)
+                    {
+                        if (t.close && t.index == idx && PtInRect(&t.rect, p))
+                        {
+                            if (idx > 0) CloseView(idx - 1);
+                            break;
+                        }
+                    }
+                }
+                return 0;
+            }
+            return 0;
+        }
+        case WM_MBUTTONUP:
+        {
+            POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            if (PtInRect(&g_rcTabs, p))
+            {
+                for (const auto& t : g_tabHits)
+                {
+                    if (!t.close && t.index > 0 && PtInRect(&t.rect, p))
+                    {
+                        CloseView(t.index - 1);
+                        return 0;
+                    }
+                }
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            if (g_toolPressId != 0 || g_tabPressIdx >= 0)
+            {
+                g_toolPressId = 0;
+                g_tabPressIdx = -1;
+                g_tabPressClose = false;
+                InvalidateRect(hwnd, &g_rcToolbar, FALSE);
+                InvalidateRect(hwnd, &g_rcTabs, FALSE);
+            }
+            return 0;
         case WM_MOUSEMOVE:
         {
             if (!g_mainTrackMouse)
@@ -3361,20 +4589,44 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     if (PtInRect(&t.rect, p)) { nextHover = t.id; break; }
                 }
             }
+            int nextTabHover = -1;
+            bool nextTabClose = false;
+            if (PtInRect(&g_rcTabs, p))
+            {
+                for (const auto& t : g_tabHits)
+                {
+                    if (PtInRect(&t.rect, p))
+                    {
+                        nextTabHover = t.index;
+                        nextTabClose = t.close;
+                        break;
+                    }
+                }
+            }
             if (nextHover != g_toolHoverId)
             {
                 g_toolHoverId = nextHover;
                 InvalidateRect(hwnd, &g_rcToolbar, FALSE);
                 InvalidateRect(hwnd, &g_rcStatus, FALSE);
             }
+            if (nextTabHover != g_tabHoverIdx || nextTabClose != g_tabHoverClose)
+            {
+                g_tabHoverIdx = nextTabHover;
+                g_tabHoverClose = nextTabClose;
+                InvalidateRect(hwnd, &g_rcTabs, FALSE);
+                InvalidateRect(hwnd, &g_rcStatus, FALSE);
+            }
             return 0;
         }
         case WM_MOUSELEAVE:
             g_mainTrackMouse = false;
-            if (g_toolHoverId != 0)
+            if (g_toolHoverId != 0 || g_tabHoverIdx != -1)
             {
                 g_toolHoverId = 0;
+                g_tabHoverIdx = -1;
+                g_tabHoverClose = false;
                 InvalidateRect(hwnd, &g_rcToolbar, FALSE);
+                InvalidateRect(hwnd, &g_rcTabs, FALSE);
                 InvalidateRect(hwnd, &g_rcStatus, FALSE);
             }
             return 0;
@@ -3397,6 +4649,16 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        case WM_SYSKEYDOWN:
+        {
+            if (lp & (1 << 29)) // Alt held
+            {
+                if (wp == VK_LEFT)  { DoCommand(CMD_BACK); return 0; }
+                if (wp == VK_RIGHT) { DoCommand(CMD_FWD);  return 0; }
+                if (wp == VK_UP)    { DoCommand(CMD_UP);   return 0; }
+            }
+            break;
+        }
         case WM_KEYDOWN:
         {
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -3406,6 +4668,21 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 switch (wp)
                 {
                     case 'N': DoCommand(CMD_NEW); return 0;
+                    case 'O': DoCommand(CMD_OPEN_FOLDER); return 0;
+                    case 'W': DoCommand(CMD_CLOSE_TAB); return 0;
+                    case 'C': DoCommand(CMD_COPY_PATH); return 0;
+                    case VK_OEM_COMMA: DoCommand(CMD_CONFIG); return 0;
+                    case VK_TAB:
+                    {
+                        int total = 1 + (int)g_views.size();
+                        if (total > 1)
+                        {
+                            int cur = g_showStart ? 0 : (g_activeView + 1);
+                            int next = (cur + (shift ? -1 : 1) + total) % total;
+                            ShowView(next == 0 ? -1 : next - 1);
+                        }
+                        return 0;
+                    }
                     case VK_HOME: DoCommand(CMD_HOME); return 0;
                     case VK_UP: DoCommand(CMD_UP); return 0;
                     case VK_OEM_PLUS: case VK_ADD: DoCommand(CMD_DETAIL_PLUS); return 0;
@@ -3424,6 +4701,29 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (wp == VK_F5) { DoCommand(CMD_REFRESH); return 0; }
             if (wp == VK_F1) { DoCommand(CMD_HELP_FILTER); return 0; }
             if (wp == VK_BACK) { DoCommand(shift ? CMD_FWD : CMD_BACK); return 0; }
+            if (wp == VK_ESCAPE)
+            {
+                if (ViewState* v = g_showStart ? nullptr : CurrentView(); v && v->scanning)
+                {
+                    DoCommand(CMD_STOP);
+                    return 0;
+                }
+            }
+            if (wp == VK_RETURN)
+            {
+                if (ViewState* v = g_showStart ? nullptr : CurrentView(); v && ViewHasTreemapContent(v))
+                {
+                    Tree& t = ActiveTree(v);
+                    if (t.Valid(v->selected) && t.nodes[v->selected].IsFolder())
+                    {
+                        v->back.push_back(v->focus);
+                        v->forward.clear();
+                        NavigateFocus(v, v->selected);
+                        RefreshMain();
+                        return 0;
+                    }
+                }
+            }
             return 0;
         }
         case WM_CLOSE:
@@ -3921,10 +5221,12 @@ static void ShowExportDlg(HWND owner)
     if (!GetSaveFileNameW(&ofn)) return;
 
     // Re-fetch current view safely after modal file dialog
-    v = CurrentView();
-    if (!v || v->scanning || !v->tree.Valid(v->tree.root)) return;
+    v = g_showStart ? nullptr : CurrentView();
+    if (!v || v->scanning) return;
+    Tree& exportTree = ActiveTree(v);
+    if (!exportTree.Valid(exportTree.root)) return;
     std::wstring outPath(fileBuf.data());
-    ExportResult r = ExportRun(v->tree, v->tree.root, cfg, g_cfg.classes, outPath,
+    ExportResult r = ExportRun(exportTree, exportTree.root, cfg, g_cfg.classes, outPath,
                                [](int64_t done, int64_t total) { (void)done; (void)total; });
     {
         std::wstring msg2 = std::wstring(r.ok ? T(L"export.done_msg") : T(L"export.fail_msg")) + outPath;
@@ -3944,7 +5246,9 @@ static void DoAutoExport(const std::wstring& name, const std::wstring& path)
         if (_wcsicmp(e.name.c_str(), name.c_str()) != 0) continue;
         ViewState* v = CurrentView();
         if (!v) return;
-        ExportResult r = ExportRun(v->tree, v->tree.root, e, g_cfg.classes, path, nullptr);
+        Tree& exportTree = ActiveTree(v);
+        if (!exportTree.Valid(exportTree.root)) return;
+        ExportResult r = ExportRun(exportTree, exportTree.root, e, g_cfg.classes, path, nullptr);
         LogLine(std::wstring(r.ok ? T(L"log.auto_export_done") : T(L"log.auto_export_failed")) + path);
         return;
     }
@@ -3959,7 +5263,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     {
         using SetCtxFn = BOOL (WINAPI*)(void*);
         HMODULE user32 = GetModuleHandleW(L"user32.dll");
-        auto setCtx = user32 ? (SetCtxFn)GetProcAddress(user32, "SetProcessDpiAwarenessContext") : nullptr;
+        auto setCtx = user32 ? std::bit_cast<SetCtxFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext")) : nullptr;
         if (setCtx) setCtx((void*)-4);   // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
         else SetProcessDPIAware();
     }
@@ -4006,7 +5310,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
 
     ss::i18n::Init(g_cfg.language);
     InitIconFont();
-    InitTheme(g_cfg.darkMode);
+    InitTheme(EffectiveDarkMode());
     RebuildFonts();
 
     HICON hIconBig = LoadIconW(inst, MAKEINTRESOURCEW(1));
@@ -4090,6 +5394,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     if (hIconSm)  SendMessageW(main, WM_SETICON, ICON_SMALL, (LPARAM)hIconSm);
 
     ApplyDwmChrome(main);
+    DragAcceptFiles(main, TRUE);
     ShowWindow(main, show);
     UpdateWindow(main);
     {
@@ -4115,7 +5420,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
         else
             LogLine(std::wstring(ss::i18n::T(L"log.runas_failed")) + std::to_wstring(startupRunasErr) + L")");
     }
-    SyncShellIntegration(g_cfg.shellIntegration, false);
+    if (g_cfg.shellIntegration)
+        SyncShellIntegration(true, false);
 
     // ---- command line ----
     std::vector<std::wstring> args;

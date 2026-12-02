@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cwchar>
 #include <cwctype>
@@ -121,11 +122,25 @@ struct GdiplusSession {
     GdiplusSession& operator=(const GdiplusSession&) = delete;
 };
 
+bool QuerySystemDarkModeLocal() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+        DWORD val = 0, cb = sizeof(val), type = 0;
+        LSTATUS st = RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type,
+                                      reinterpret_cast<BYTE*>(&val), &cb);
+        RegCloseKey(key);
+        if (st == ERROR_SUCCESS && type == REG_DWORD) return val == 0;
+    }
+    return true;
+}
+
 void ApplyTitleBarDarkMode(HWND hwnd, bool dark) {
     HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
     if (!dwm) return;
     using FnDwmSetAttr = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-    auto fn = reinterpret_cast<FnDwmSetAttr>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
+    auto fn = std::bit_cast<FnDwmSetAttr>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
     if (fn) {
         BOOL val = dark ? TRUE : FALSE;
         // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+/Win11), 19 = older Win10
@@ -148,31 +163,11 @@ void ApplyTitleBarDarkMode(HWND hwnd, bool dark) {
 
 namespace cfg_detail {
 
-std::wstring Utf8ToWide(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
-
-std::string WideToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
-    return out;
-}
-
 template <typename T>
 std::wstring ToWString(const T& v) {
     using D = std::decay_t<T>;
     if constexpr (std::is_same_v<D, std::wstring>) {
         return v;
-    } else if constexpr (std::is_same_v<D, std::string>) {
-        return Utf8ToWide(v);
     } else if constexpr (requires(const D& x) { x.wstring(); }) {
         return v.wstring();
     } else {
@@ -185,8 +180,6 @@ void AssignFromWString(T& dst, const std::wstring& src) {
     using D = std::decay_t<T>;
     if constexpr (std::is_same_v<D, std::wstring>) {
         dst = src;
-    } else if constexpr (std::is_same_v<D, std::string>) {
-        dst = WideToUtf8(src);
     }
 }
 
@@ -581,14 +574,12 @@ enum class FieldId {
     InitialDetailLevel,
     FontSize,
     Proportions,
+    LevelContrast,
+    BorderContrast,
     // Animation
-    RefreshDelayMs,
     ZoomTimeMs,
-    UseRealZoom,
     UseDynaSmooth,
-    TreemapRenderer,
     // Behavior
-    ScanAds,
     UseMftScanner,
     HideAdminHint,
     AlwaysRunAsAdmin,
@@ -596,15 +587,13 @@ enum class FieldId {
     ShowFreeSpace,
     ShowUnknownSpace,
     UseSorting,
-    LogPopup,
-    LogIssue,
-    LogWarning,
     ShowTooltipDate,
     ShowTooltipAge,
     // Appearance & Colors
-    DarkMode,
+    ThemeMode,
     Language,
     InitialStyle,
+    TreemapRenderer,
     DriveColor,
     FolderColor,
     FileColor,
@@ -668,33 +657,29 @@ std::vector<SettingRow> BuildRowsForTab(TabId tab) {
             rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.geometry")});
             rows.push_back({RowKind::Slider, FieldId::MinElementSizePx, T(L"cfg.min_elem_size"), 3, 20, L" px", false});
             rows.push_back({RowKind::Slider, FieldId::InitialDetailLevel, T(L"cfg.init_detail"), 1, 15, L"", false});
-            rows.push_back({RowKind::Slider, FieldId::FontSize, T(L"cfg.font_size"), 4, 20, L" pt", false});
+            rows.push_back({RowKind::Slider, FieldId::FontSize, T(L"cfg.font_size"), 7, 16, L" pt", false});
             rows.push_back({RowKind::Slider, FieldId::Proportions, T(L"cfg.proportions"), -60, 60, L"", true});
+            rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.contrast")});
+            rows.push_back({RowKind::Slider, FieldId::LevelContrast, T(L"cfg.level_contrast"), 0, 50, L"", false});
+            rows.push_back({RowKind::Slider, FieldId::BorderContrast, T(L"cfg.border_contrast"), 0, 50, L"", false});
             break;
 
         case TabId::Animation:
             rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.timing")});
-            rows.push_back({RowKind::Slider, FieldId::RefreshDelayMs, T(L"cfg.refresh_delay"), 1, 100, L" ms", false});
-            rows.push_back({RowKind::Slider, FieldId::ZoomTimeMs, T(L"cfg.zoom_time"), 0, 600, L" ms", false});
-            rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.smoothing")});
-            rows.push_back({RowKind::Checkbox, FieldId::UseRealZoom, T(L"cfg.real_zoom")});
             rows.push_back({RowKind::Checkbox, FieldId::UseDynaSmooth, T(L"cfg.dyna_smooth")});
+            rows.push_back({RowKind::Slider, FieldId::ZoomTimeMs, T(L"cfg.zoom_time"), 0, 600, L" ms", false});
             break;
 
         case TabId::Behavior:
             rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.scanning")});
-            rows.push_back({RowKind::Checkbox, FieldId::ScanAds, T(L"cfg.scan_ads")});
             rows.push_back({RowKind::Checkbox, FieldId::UseMftScanner, T(L"cfg.use_mft")});
-            rows.push_back({RowKind::Checkbox, FieldId::HideAdminHint, T(L"cfg.hide_admin_hint")});
-            rows.push_back({RowKind::Checkbox, FieldId::AlwaysRunAsAdmin, T(L"cfg.always_admin")});
-            rows.push_back({RowKind::Checkbox, FieldId::ShellIntegration, T(L"cfg.shell_integration")});
             rows.push_back({RowKind::Checkbox, FieldId::ShowFreeSpace, T(L"cfg.show_free")});
             rows.push_back({RowKind::Checkbox, FieldId::ShowUnknownSpace, T(L"cfg.show_unknown")});
             rows.push_back({RowKind::Checkbox, FieldId::UseSorting, T(L"cfg.use_sorting")});
-            rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.logging")});
-            rows.push_back({RowKind::Checkbox, FieldId::LogPopup, T(L"cfg.log_popup")});
-            rows.push_back({RowKind::Checkbox, FieldId::LogIssue, T(L"cfg.log_issue")});
-            rows.push_back({RowKind::Checkbox, FieldId::LogWarning, T(L"cfg.log_warning")});
+            rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.system")});
+            rows.push_back({RowKind::Checkbox, FieldId::HideAdminHint, T(L"cfg.hide_admin_hint")});
+            rows.push_back({RowKind::Checkbox, FieldId::AlwaysRunAsAdmin, T(L"cfg.always_admin")});
+            rows.push_back({RowKind::Checkbox, FieldId::ShellIntegration, T(L"cfg.shell_integration")});
             rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.tooltips")});
             rows.push_back({RowKind::Checkbox, FieldId::ShowTooltipDate, T(L"cfg.tip_date")});
             rows.push_back({RowKind::Checkbox, FieldId::ShowTooltipAge, T(L"cfg.tip_age")});
@@ -702,7 +687,7 @@ std::vector<SettingRow> BuildRowsForTab(TabId tab) {
 
         case TabId::Appearance:
             rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.theme")});
-            rows.push_back({RowKind::Checkbox, FieldId::DarkMode, T(L"cfg.dark_mode")});
+            rows.push_back({RowKind::Segmented, FieldId::ThemeMode, T(L"cfg.theme")});
             rows.push_back({RowKind::Segmented, FieldId::Language, T(L"cfg.language")});
             rows.push_back({RowKind::Segmented, FieldId::InitialStyle, T(L"cfg.init_style")});
             rows.push_back({RowKind::Segmented, FieldId::TreemapRenderer, T(L"cfg.treemap_renderer")});
@@ -727,7 +712,8 @@ int GetIntField(const ss::AppConfig& c, FieldId id) {
         case FieldId::InitialDetailLevel: return static_cast<int>(c.initialDetailLevel);
         case FieldId::FontSize: return static_cast<int>(c.fontSize);
         case FieldId::Proportions: return static_cast<int>(c.proportions);
-        case FieldId::RefreshDelayMs: return static_cast<int>(c.refreshDelayMs);
+        case FieldId::LevelContrast: return static_cast<int>(c.levelContrast);
+        case FieldId::BorderContrast: return static_cast<int>(c.borderContrast);
         case FieldId::ZoomTimeMs: return static_cast<int>(c.zoomTimeMs);
         default: return 0;
     }
@@ -739,7 +725,8 @@ void SetIntField(ss::AppConfig& c, FieldId id, int val) {
         case FieldId::InitialDetailLevel: c.initialDetailLevel = static_cast<decltype(c.initialDetailLevel)>(val); break;
         case FieldId::FontSize: c.fontSize = static_cast<decltype(c.fontSize)>(val); break;
         case FieldId::Proportions: c.proportions = static_cast<decltype(c.proportions)>(val); break;
-        case FieldId::RefreshDelayMs: c.refreshDelayMs = static_cast<decltype(c.refreshDelayMs)>(val); break;
+        case FieldId::LevelContrast: c.levelContrast = static_cast<decltype(c.levelContrast)>(val); break;
+        case FieldId::BorderContrast: c.borderContrast = static_cast<decltype(c.borderContrast)>(val); break;
         case FieldId::ZoomTimeMs: c.zoomTimeMs = static_cast<decltype(c.zoomTimeMs)>(val); break;
         default: break;
     }
@@ -747,9 +734,7 @@ void SetIntField(ss::AppConfig& c, FieldId id, int val) {
 
 bool GetBoolField(const ss::AppConfig& c, FieldId id) {
     switch (id) {
-        case FieldId::UseRealZoom: return static_cast<bool>(c.useRealZoom);
         case FieldId::UseDynaSmooth: return static_cast<bool>(c.useDynaSmooth);
-        case FieldId::ScanAds: return static_cast<bool>(c.scanAds);
         case FieldId::UseMftScanner: return static_cast<bool>(c.useMftScanner);
         case FieldId::HideAdminHint: return static_cast<bool>(c.hideAdminHint);
         case FieldId::AlwaysRunAsAdmin: return static_cast<bool>(c.alwaysRunAsAdmin);
@@ -757,21 +742,15 @@ bool GetBoolField(const ss::AppConfig& c, FieldId id) {
         case FieldId::ShowFreeSpace: return static_cast<bool>(c.showFreeSpace);
         case FieldId::ShowUnknownSpace: return static_cast<bool>(c.showUnknownSpace);
         case FieldId::UseSorting: return static_cast<bool>(c.useSorting);
-        case FieldId::LogPopup: return static_cast<bool>(c.logPopup);
-        case FieldId::LogIssue: return static_cast<bool>(c.logIssue);
-        case FieldId::LogWarning: return static_cast<bool>(c.logWarning);
         case FieldId::ShowTooltipDate: return static_cast<bool>(c.showTooltipDate);
         case FieldId::ShowTooltipAge: return static_cast<bool>(c.showTooltipAge);
-        case FieldId::DarkMode: return static_cast<bool>(c.darkMode);
         default: return false;
     }
 }
 
 void SetBoolField(ss::AppConfig& c, FieldId id, bool val) {
     switch (id) {
-        case FieldId::UseRealZoom: c.useRealZoom = static_cast<decltype(c.useRealZoom)>(val); break;
         case FieldId::UseDynaSmooth: c.useDynaSmooth = static_cast<decltype(c.useDynaSmooth)>(val); break;
-        case FieldId::ScanAds: c.scanAds = static_cast<decltype(c.scanAds)>(val); break;
         case FieldId::UseMftScanner: c.useMftScanner = static_cast<decltype(c.useMftScanner)>(val); break;
         case FieldId::HideAdminHint: c.hideAdminHint = static_cast<decltype(c.hideAdminHint)>(val); break;
         case FieldId::AlwaysRunAsAdmin: c.alwaysRunAsAdmin = static_cast<decltype(c.alwaysRunAsAdmin)>(val); break;
@@ -779,12 +758,8 @@ void SetBoolField(ss::AppConfig& c, FieldId id, bool val) {
         case FieldId::ShowFreeSpace: c.showFreeSpace = static_cast<decltype(c.showFreeSpace)>(val); break;
         case FieldId::ShowUnknownSpace: c.showUnknownSpace = static_cast<decltype(c.showUnknownSpace)>(val); break;
         case FieldId::UseSorting: c.useSorting = static_cast<decltype(c.useSorting)>(val); break;
-        case FieldId::LogPopup: c.logPopup = static_cast<decltype(c.logPopup)>(val); break;
-        case FieldId::LogIssue: c.logIssue = static_cast<decltype(c.logIssue)>(val); break;
-        case FieldId::LogWarning: c.logWarning = static_cast<decltype(c.logWarning)>(val); break;
         case FieldId::ShowTooltipDate: c.showTooltipDate = static_cast<decltype(c.showTooltipDate)>(val); break;
         case FieldId::ShowTooltipAge: c.showTooltipAge = static_cast<decltype(c.showTooltipAge)>(val); break;
-        case FieldId::DarkMode: c.darkMode = static_cast<decltype(c.darkMode)>(val); break;
         default: break;
     }
 }
@@ -853,6 +828,7 @@ struct DialogState {
     DialogLayout layout{};
 
     HitTarget hover{};
+    HitTarget pressed{};
     bool trackingMouse = false;
 
     // Slider drag capture
@@ -1162,8 +1138,9 @@ struct DialogState {
                             break;
                         }
                         case RowKind::Segmented: {
-                            int count = (row.field == FieldId::Language) ? 3 : 2;
-                            int sw = (row.field == FieldId::Language) ? m.SegLangItemW() : m.SegItemW();
+                            bool threeWay = (row.field == FieldId::Language || row.field == FieldId::ThemeMode);
+                            int count = threeWay ? 3 : 2;
+                            int sw = threeWay ? m.SegLangItemW() : m.SegItemW();
                             int sh = m.SegItemH();
                             int sy = y + (rowH - sh) / 2;
                             g.segCount = count;
@@ -1488,7 +1465,7 @@ void DrawSliderControl(Gdiplus::Graphics& g, const DialogState& st,
 }
 
 void DrawButtonFlat(HDC hdc, const DialogState& st, const RECT& rc, const wchar_t* label,
-                    bool primary, bool hovered, bool enabled = true) {
+                    bool primary, bool hovered, bool enabled = true, bool isPressed = false) {
     const auto& pal = st.pal;
     COLORREF bg = pal.input;
     COLORREF bd = pal.border;
@@ -1499,11 +1476,12 @@ void DrawButtonFlat(HDC hdc, const DialogState& st, const RECT& rc, const wchar_
         bd = pal.border;
         fg = pal.textMuted;
     } else if (primary) {
-        bg = hovered ? pal.accentHover : pal.accent;
-        bd = hovered ? pal.textHover : pal.accent;
+        bg = isPressed ? (st.darkMode ? RGB(0x30, 0x74, 0xD6) : RGB(0x14, 0x52, 0xB8))
+           : hovered   ? pal.accentHover : pal.accent;
+        bd = hovered ? pal.textHover : bg;
         fg = pal.accentText;
     } else {
-        bg = pal.panel;
+        bg = isPressed ? pal.input : (hovered ? pal.input : pal.panel);
         bd = hovered ? pal.accent : pal.border;
         fg = hovered ? pal.textHover : pal.text;
     }
@@ -1530,6 +1508,8 @@ void DrawSidebar(HDC hdc, const DialogState& st) {
             FillSolidRect(hdc, itemRc, pal.bg);
             RECT indicator{itemRc.left, itemRc.top, itemRc.left + st.m.S(2), itemRc.bottom};
             FillSolidRect(hdc, indicator, pal.accent);
+        } else if (hovered) {
+            FillSolidRect(hdc, itemRc, pal.input);
         }
 
         COLORREF fg = active ? pal.text : (hovered ? pal.textHover : pal.textMuted);
@@ -1652,7 +1632,13 @@ void DrawSettingsBody(HDC hdc, Gdiplus::Graphics& g, const DialogState& st) {
                 const wchar_t* labels[3]{};
                 int count = 2;
                 int activeIdx = 0;
-                if (row.field == FieldId::Language) {
+                if (row.field == FieldId::ThemeMode) {
+                    count = 3;
+                    activeIdx = st.draft.followSystemTheme ? 0 : (st.draft.darkMode ? 1 : 2);
+                    labels[0] = T(L"cfg.theme.auto");
+                    labels[1] = T(L"cfg.theme.dark");
+                    labels[2] = T(L"cfg.theme.light");
+                } else if (row.field == FieldId::Language) {
                     count = 3;
                     activeIdx = cfg_detail::ReadLanguageIndex(st.draft.language);
                     labels[0] = T(L"cfg.lang.auto");
@@ -1763,9 +1749,11 @@ void DrawFileClassesBody(HDC hdc, const DialogState& st) {
     // Toolbar
     using ss::i18n::T;
     DrawButtonFlat(hdc, st, tl.btnAddRect, T(L"cfg.btn.add"), false,
-                   st.hover.kind == HitKind::TableAdd, true);
+                   st.hover.kind == HitKind::TableAdd, true,
+                   st.pressed.kind == HitKind::TableAdd && st.hover.kind == HitKind::TableAdd);
     DrawButtonFlat(hdc, st, tl.btnDelRect, T(L"cfg.btn.delete"), false,
-                   st.hover.kind == HitKind::TableDelete, st.selectedClass >= 0);
+                   st.hover.kind == HitKind::TableDelete, st.selectedClass >= 0,
+                   st.pressed.kind == HitKind::TableDelete && st.hover.kind == HitKind::TableDelete);
     DrawTextClipped(hdc, st.fonts.small, pal.textMuted, T(L"cfg.classes.hint"), -1,
                     tl.hintRect, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
@@ -1887,9 +1875,11 @@ void DrawFooter(HDC hdc, const DialogState& st) {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     DrawButtonFlat(hdc, st, st.layout.okBtnRect, ss::i18n::T(L"cfg.btn.ok"), true,
-                   st.hover.kind == HitKind::FooterOk, true);
+                   st.hover.kind == HitKind::FooterOk, true,
+                   st.pressed.kind == HitKind::FooterOk && st.hover.kind == HitKind::FooterOk);
     DrawButtonFlat(hdc, st, st.layout.cancelBtnRect, ss::i18n::T(L"cfg.btn.cancel"), false,
-                   st.hover.kind == HitKind::FooterCancel, true);
+                   st.hover.kind == HitKind::FooterCancel, true,
+                   st.pressed.kind == HitKind::FooterCancel && st.hover.kind == HitKind::FooterCancel);
 }
 
 void PaintDialog(HWND hwnd, const DialogState& st) {
@@ -2098,13 +2088,13 @@ void HandleLButtonDown(DialogState& st, int x, int y) {
             break;
 
         case HitKind::FooterOk:
-            st.accepted = true;
-            st.closed = true;
-            break;
-
         case HitKind::FooterCancel:
-            st.accepted = false;
-            st.closed = true;
+        case HitKind::TableAdd:
+        case HitKind::TableDelete:
+            if (hit.kind == HitKind::TableDelete && st.selectedClass < 0) break;
+            st.pressed = hit;
+            SetCapture(st.hwnd);
+            InvalidateRect(st.hwnd, nullptr, FALSE);
             break;
 
         case HitKind::RowControl: {
@@ -2113,11 +2103,6 @@ void HandleLButtonDown(DialogState& st, int x, int y) {
             if (row.kind == RowKind::Checkbox) {
                 bool next = !GetBoolField(st.draft, row.field);
                 SetBoolField(st.draft, row.field, next);
-                if (row.field == FieldId::DarkMode) {
-                    st.darkMode = next;
-                    st.pal = MakePalette(st.darkMode);
-                    ApplyTitleBarDarkMode(st.hwnd, st.darkMode);
-                }
                 InvalidateRect(st.hwnd, nullptr, FALSE);
             } else if (row.kind == RowKind::Slider) {
                 st.dragSliderRow = hit.index;
@@ -2138,7 +2123,18 @@ void HandleLButtonDown(DialogState& st, int x, int y) {
         case HitKind::RowSegButton: {
             if (hit.index < 0 || hit.index >= static_cast<int>(st.rows.size())) break;
             const auto& row = st.rows[static_cast<size_t>(hit.index)];
-            if (row.field == FieldId::Language) {
+            if (row.field == FieldId::ThemeMode) {
+                if (hit.subIndex == 0) {
+                    st.draft.followSystemTheme = true;
+                    st.darkMode = QuerySystemDarkModeLocal();
+                } else {
+                    st.draft.followSystemTheme = false;
+                    st.draft.darkMode = (hit.subIndex == 1);
+                    st.darkMode = st.draft.darkMode;
+                }
+                st.pal = MakePalette(st.darkMode);
+                ApplyTitleBarDarkMode(st.hwnd, st.darkMode);
+            } else if (row.field == FieldId::Language) {
                 cfg_detail::WriteLanguageIndex(st.draft.language, hit.subIndex);
                 ss::i18n::Init(st.draft.language);
                 st.rows = BuildRowsForTab(st.activeTab);
@@ -2152,16 +2148,6 @@ void HandleLButtonDown(DialogState& st, int x, int y) {
             InvalidateRect(st.hwnd, nullptr, FALSE);
             break;
         }
-
-        case HitKind::TableAdd:
-            st.AddFileClass();
-            InvalidateRect(st.hwnd, nullptr, FALSE);
-            break;
-
-        case HitKind::TableDelete:
-            st.DeleteSelectedFileClass();
-            InvalidateRect(st.hwnd, nullptr, FALSE);
-            break;
 
         case HitKind::TableSwatch: {
             int rowIdx = hit.index;
@@ -2351,6 +2337,27 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
 
         case WM_LBUTTONUP:
+            if (st->pressed.kind != HitKind::None) {
+                HitTarget pressed = st->pressed;
+                st->pressed = {};
+                if (GetCapture() == hwnd) ReleaseCapture();
+                HitTarget upHit = st->HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+                if (upHit == pressed) {
+                    if (pressed.kind == HitKind::FooterOk) {
+                        st->accepted = true;
+                        st->closed = true;
+                    } else if (pressed.kind == HitKind::FooterCancel) {
+                        st->accepted = false;
+                        st->closed = true;
+                    } else if (pressed.kind == HitKind::TableAdd) {
+                        st->AddFileClass();
+                    } else if (pressed.kind == HitKind::TableDelete) {
+                        st->DeleteSelectedFileClass();
+                    }
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (st->dragSliderRow >= 0 || st->draggingScroll || st->draggingBodyScroll) {
                 st->dragSliderRow = -1;
                 st->draggingScroll = false;
@@ -2361,6 +2368,7 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
 
         case WM_CAPTURECHANGED:
+            st->pressed = {};
             st->dragSliderRow = -1;
             st->draggingScroll = false;
             st->draggingBodyScroll = false;

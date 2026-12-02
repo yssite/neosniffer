@@ -1374,6 +1374,35 @@ bool SaveSnapshot(const Tree& t, const std::wstring& path, bool nativeSns)
 {
     if (!t.Valid(t.root)) return false;
     std::wstring lower = Lowercase(path);
+    if (lower.size() > 3 && lower.substr(lower.size() - 3) == L".du")
+    {
+        std::wstring out;
+        struct Frame { uint32_t node; int depth; };
+        std::vector<Frame> stack;
+        stack.push_back({ t.root, 0 });
+        while (!stack.empty())
+        {
+            Frame f = stack.back();
+            stack.pop_back();
+            if (!t.Valid(f.node)) continue;
+            const Node& nd = t.nodes[f.node];
+            if (nd.IsVirtual()) continue;
+            std::wstring full = t.Path(f.node);
+            if (nd.IsFolder())
+                out += L"<dir> " + std::to_wstring(nd.disk) + L" " + full + L"\r\n";
+            else
+                out += std::to_wstring(nd.disk) + L" " + full + L"\r\n";
+            if (nd.IsFolder() && f.depth < kMaxSnapshotDepth)
+            {
+                std::vector<uint32_t> kids;
+                for (uint32_t c = nd.firstChild; c != kNone && t.Valid(c); c = t.nodes[c].nextSibling)
+                    kids.push_back(c);
+                for (size_t i = kids.size(); i-- > 0;)
+                    stack.push_back({ kids[i], f.depth + 1 });
+            }
+        }
+        return WriteWholeFile(path, out);
+    }
     if (!nativeSns || (lower.size() > 4 && lower.substr(lower.size() - 4) == L".ssx"))
     {
         std::string b = "SSX1";
@@ -1499,17 +1528,29 @@ bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error)
         }
         if (pathPart.empty()) continue;
         uint32_t parent = kNone;
+        std::wstring nodeName = pathPart;
         if (!out.Valid(out.root)) parent = kNone;
         else
         {
             for (size_t k = stack.size(); k-- > 0;)
             {
                 std::wstring base = out.Path(stack[k]);
-                if (pathPart.rfind(base, 0) == 0) { parent = stack[k]; break; }
+                if (pathPart.size() > base.size() && pathPart.rfind(base, 0) == 0)
+                {
+                    if (base.back() == L'\\' || pathPart[base.size()] == L'\\')
+                    {
+                        parent = stack[k];
+                        size_t off = base.size();
+                        while (off < pathPart.size() && pathPart[off] == L'\\') ++off;
+                        nodeName = pathPart.substr(off);
+                        break;
+                    }
+                }
             }
+            if (nodeName.empty()) nodeName = pathPart;
         }
         Kind kind = isDir ? (out.Valid(out.root) ? Kind::Folder : Kind::Drive) : Kind::File;
-        uint32_t idx = out.AddNode(parent, pathPart, kind);
+        uint32_t idx = out.AddNode(parent, nodeName, kind);
         out.nodes[idx].size = (int64_t)size;
         out.nodes[idx].disk = (int64_t)size;
         if (!out.Valid(out.root)) out.root = idx;

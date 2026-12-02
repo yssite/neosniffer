@@ -182,7 +182,7 @@ struct ExportConfig
 struct AppConfig
 {
     int refreshDelayMs = 50;
-    int zoomTimeMs = 250;
+    int zoomTimeMs = 180;
     bool useRealZoom = false;
     bool useDynaSmooth = true;
     bool treemapDirect2D = true;

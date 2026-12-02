@@ -4,6 +4,37 @@ All notable changes to NeoSniffer will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [1.1.1] - 2026-12-02
+
+### Added
+
+- Drag-and-drop support (`WM_DROPFILES`) for folders and `.ssx` / `.sns` / `.du` snapshots directly onto the main window.
+- **Open Snapshot...** and **Browse Folder...** actions in the File menu and Start page, plus **Close Active Tab** (`Ctrl+W`) and **Copy Selected Path** (`Ctrl+C`) in menus and shortcuts.
+- Mouse Back/Forward side button navigation (`XBUTTON1`/`XBUTTON2`), `Alt+Left`/`Alt+Right`/`Alt+Up` Explorer-style navigation, `Ctrl+O`, `Ctrl+,` (Settings), `Ctrl+Tab`/`Ctrl+Shift+Tab` tab cycling, `Enter` to drill into a selected folder, `Esc` to stop an active scan, and middle-click to close tabs.
+- Clickable ancestor breadcrumb bar with labeled disk/logical sizes and an active filter badge pill with one-click clear.
+- Inline volume usage bars, selection highlight, and keyboard navigation (`Up`/`Down`/`Enter`) on the Start page, with unready drives clearly marked.
+- Centered scanning progress panel (live counts, indeterminate progress bar, Stop button) and actionable empty-filter, empty-folder, cancelled, and failed view states.
+- Windows system theme synchronization (`System` / `Dark` / `Light` in Settings → Appearance) reading `AppsUseLightTheme` and responding to `WM_SETTINGCHANGE`.
+- Exposed real **Level brightness contrast** and **Border contrast** controls in Settings → Geometry.
+- Regression tests for unmatched filter projection and `.du` / `.ssx` snapshot round-trips in `test/mfttest.cpp`.
+
+### Changed
+
+- Toolbar buttons now render distinct normal, hover, pressed, active-toggle, and disabled states, fire on release, display live detail level inside `[ − | N | + ]`, swap Refresh to Stop while scanning, and compact to icon-only mode in narrow windows to avoid clipping.
+- Tabs display concise leaf folder/drive names with hover and close-button feedback while showing the full path in the status bar on hover.
+- Decoupled log writes from the view summary so status bar and breadcrumb information no longer duplicate or get overwritten by log messages; status bar now distinguishes scanned usage, volume free space, volume capacity, and filtered totals.
+- Treemap tooltips now display share of the current view (`%`), describe `Free Space` and `Unknown` virtual nodes clearly without misleading logical sizes or fake paths, and render softer layered drop shadows in Direct2D.
+- Removed non-functional placeholder options from the Settings UI (`refreshDelayMs`, `useRealZoom`, `scanAds`, and `logPopup`/`logIssue`/`logWarning`) while preserving XML configuration compatibility, aligned font size slider bounds to `7..16 pt`, and set the default zoom duration directly to `180 ms`.
+
+### Fixed
+
+- Fixed `proportions` warping the treemap outside the viewport and clipping tiles by applying aspect-ratio bias inside `SquarifyLayout`.
+- Fixed filter input ignoring `Enter` / `Esc`, status text bleeding behind the filter edit box, stale tooltips remaining visible when toggling the filter bar or opening menus, and exports ignoring the active filter.
+- Fixed unmatched filters silently falling back to the unfiltered tree, and cleared `forward` navigation history on Up / Root navigation.
+- Fixed `.du` snapshot saving writing binary `SSX1` data and `.du` loading duplicating parent paths in node names.
+- Fixed Explorer shell integration startup checks reporting a spurious `Registration failed (error 5)` badge when the option was disabled and no registry keys existed.
+- Resolved all remaining compiler warnings across x64, ARM64, MCP, and unit test targets.
+
 ## [1.1.0] - 2026-11-26
 
 ### Added

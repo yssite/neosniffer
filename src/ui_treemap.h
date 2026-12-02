@@ -47,6 +47,7 @@ struct TreemapLayoutOptions
     bool   sortBySize       = true;   // 按占用大小降序排列子项
     bool   showFree         = true;   // 是否包含 FreeSpace 虚拟节点
     bool   showUnknown      = true;   // 是否包含 Unknown 虚拟节点
+    int    proportions      = 0;      // -60..60 区块比例偏移（在布局空间内缩放宽高比）
     int    dpi              = 96;     // 当前视图 DPI
 };
 
@@ -64,6 +65,7 @@ struct TreemapOverlay
     int mouseY = -1;
     bool showDateTime = false;
     bool showAge = false;
+    int64_t viewTotalDisk = 0;
 };
 
 void DrawTreemapFrame(HDC dc, HWND view, const RECT& area, const ss::Tree& tree,

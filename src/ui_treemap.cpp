@@ -4,6 +4,7 @@
 #include <dwrite.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -93,11 +94,6 @@ inline WStrSpan GetNodeNameSpan(const ss::Tree& tree, uint32_t node)
     size_t len = static_cast<size_t>(n.nameLen);
     if (off + len > tree.names.size()) return {};
     return { tree.names.data() + off, len };
-}
-
-inline std::wstring ToWString(const wchar_t* s)
-{
-    return s ? std::wstring(s) : std::wstring();
 }
 
 template <typename TStr>
@@ -252,20 +248,27 @@ inline double NodeWeight(const ss::Tree& t, uint32_t n)
 }
 
 void SquarifyLayout(const ss::Tree& t, const std::vector<uint32_t>& items, double total,
-                    double ax, double ay, double aw, double ah, std::vector<RectD>& out)
+                    double ax, double ay, double aw, double ah, int proportions,
+                    std::vector<RectD>& out)
 {
     const size_t n = items.size();
     out.clear();
     if (n == 0 || aw <= 0.0 || ah <= 0.0 || total <= 0.0) return;
 
-    const double area = aw * ah;
+    // Warp aspect ratio inside virtual layout coordinates and map back linearly so
+    // every box stays strictly within [ax, ax+aw] x [ay, ay+ah] with zero overflow/clipping.
+    int propClamped = ClampVal(proportions, -60, 60);
+    double warp = (propClamped == 0) ? 1.0 : std::pow(2.0, static_cast<double>(propClamped) / 100.0);
+    double vw = aw / warp;
+    double vh = ah * warp;
+    const double area = vw * vh;
     std::vector<double> a(n);
     for (size_t i = 0; i < n; ++i) {
         a[i] = NodeWeight(t, items[i]) / total * area;
     }
 
     size_t idx = 0;
-    double x = ax, y = ay, w = aw, h = ah;
+    double x = 0.0, y = 0.0, w = vw, h = vh;
     while (idx < n) {
         double side = MinVal(w, h);
         if (side <= 0.001) break;
@@ -299,8 +302,8 @@ void SquarifyLayout(const ss::Tree& t, const std::vector<uint32_t>& items, doubl
         double cursor = vertical ? y : x;
         for (size_t k = idx; k < rowEnd; ++k) {
             double extent = (strip > 0.0) ? (a[k] / strip) : 0.0;
-            if (vertical) out.push_back({ x, cursor, strip, extent });
-            else          out.push_back({ cursor, y, extent, strip });
+            if (vertical) out.push_back({ ax + x * warp, ay + cursor / warp, strip * warp, extent / warp });
+            else          out.push_back({ ax + cursor * warp, ay + y / warp, extent * warp, strip / warp });
             cursor += extent;
         }
         if (vertical) { x += strip; w -= strip; }
@@ -374,7 +377,7 @@ void CollectNestedBoxes(const ss::Tree& t, uint32_t node, int depth,
     }
 
     std::vector<RectD> rects;
-    SquarifyLayout(t, kids, total, cx, cy, cw, ch, rects);
+    SquarifyLayout(t, kids, total, cx, cy, cw, ch, opt.proportions, rects);
 
     for (size_t i = 0; i < kids.size() && i < rects.size(); ++i) {
         if (static_cast<int>(outBoxes.size()) >= opt.maxBoxes) break;
@@ -1664,10 +1667,18 @@ struct TreemapPaint
         }
         target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         auto rect = FloatRect(r);
-        auto shadowRect = D2D1::RectF(rect.left - shadow, rect.top + shadow,
-                                     rect.right + shadow, rect.bottom + 2 * shadow);
-        SetBrush(RGB(0, 0, 0), dark ? 105 : 48);
-        target->FillRoundedRectangle(D2D1::RoundedRect(shadowRect, radius, radius), brush);
+        // Layered soft elevation shadow matching GDI's feathered SDF shadow
+        const float spreads[3] = { shadow * 2.2f, shadow * 1.3f, shadow * 0.6f };
+        const BYTE alphas[3]   = { static_cast<BYTE>(dark ? 28 : 12),
+                                   static_cast<BYTE>(dark ? 42 : 18),
+                                   static_cast<BYTE>(dark ? 54 : 24) };
+        for (int s = 0; s < 3; ++s) {
+            float sp = spreads[s];
+            auto sr = D2D1::RectF(rect.left - sp * 0.6f, rect.top + sp * 0.5f,
+                                  rect.right + sp * 0.6f, rect.bottom + sp * 1.25f);
+            SetBrush(RGB(0, 0, 0), alphas[s]);
+            target->FillRoundedRectangle(D2D1::RoundedRect(sr, radius + sp * 0.35f, radius + sp * 0.35f), brush);
+        }
         SetBrush(outline);
         target->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush);
         auto inner = D2D1::RectF(rect.left + border, rect.top + border,
@@ -2073,7 +2084,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
 
 void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::Tree& tree, uint32_t node,
                         int mouseX, int mouseY, const TreemapStyle& style,
-                        bool showDateTime, bool showAge)
+                        bool showDateTime, bool showAge, int64_t viewTotalDisk)
 {
     if (node == ss::Node::kNone || !tree.Valid(node)) return;
     if (area.right <= area.left || area.bottom <= area.top) return;
@@ -2082,26 +2093,46 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::Tree& t
     GdiCache& cache = GetGdiCache();
 
     const ss::Node& n = tree.nodes[node];
-
-    std::wstring line1 = ToWString(tree.Name(node));
-    std::wstring line2 = GetNodeFullPath(tree, node);
-
-    uint32_t childCount = 0;
-    uint32_t c = n.firstChild;
-    while (c != ss::Node::kNone && tree.Valid(c) && childCount < tree.nodes.size()) {
-        ++childCount;
-        c = tree.nodes[c].nextSibling;
-    }
+    const bool isFree = IsKindFree(n.kind);
+    const bool isUnknown = IsKindUnknown(n.kind);
+    const bool isVirtual = isFree || isUnknown;
 
     using ss::i18n::T;
-    std::wstring line3 = std::wstring(T(L"tip.disk_size")) + ToWString(ss::FmtSize(n.disk)) +
-                         T(L"tip.logical_size") + ToWString(ss::FmtSize(n.size));
-    if (IsKindFolder(n.kind) || IsKindDrive(n.kind) || childCount > 0) {
-        line3 += L" · " + std::to_wstring(childCount) + T(L"tip.children_suffix");
+    std::wstring line1 = ToWString(tree.Name(node));
+    std::wstring line2 = isFree    ? std::wstring(T(L"tip.free_desc"))
+                       : isUnknown ? std::wstring(T(L"tip.unknown_desc"))
+                                   : GetNodeFullPath(tree, node);
+
+    uint32_t childCount = 0;
+    if (!isVirtual) {
+        uint32_t c = n.firstChild;
+        while (c != ss::Node::kNone && tree.Valid(c) && childCount < tree.nodes.size()) {
+            ++childCount;
+            c = tree.nodes[c].nextSibling;
+        }
+    }
+
+    int64_t denom = isVirtual
+        ? (tree.volumeTotal > 0 ? tree.volumeTotal : viewTotalDisk)
+        : viewTotalDisk;
+    std::wstring pctPart;
+    if (denom > 0 && n.disk > 0) {
+        pctPart = L" (" + ss::FmtPercent(n.disk, denom) + L")";
+    }
+
+    std::wstring line3;
+    if (isVirtual) {
+        line3 = std::wstring(T(L"tip.space_size")) + ToWString(ss::FmtSize(n.disk)) + pctPart;
+    } else {
+        line3 = std::wstring(T(L"tip.disk_size")) + ToWString(ss::FmtSize(n.disk)) + pctPart +
+                T(L"tip.logical_size") + ToWString(ss::FmtSize(n.size));
+        if (IsKindFolder(n.kind) || IsKindDrive(n.kind) || childCount > 0) {
+            line3 += L" · " + std::to_wstring(childCount) + T(L"tip.children_suffix");
+        }
     }
 
     std::wstring line4;
-    if (showDateTime || showAge) {
+    if (!isVirtual && (showDateTime || showAge)) {
         uint64_t mtime = GetNodeModTime(n);
         if (mtime != 0) {
             std::wstring dtStr  = showDateTime ? FormatFileTimeDate(mtime) : std::wstring();
@@ -2459,7 +2490,7 @@ void PaintFrame(TreemapPaint& paint, HWND view, const RECT& area, const ss::Tree
         DrawTreemap(paint, area, tree, boxes, style, overlay.hover, overlay.selected);
         if (overlay.mouseX >= 0)
             DrawTreemapTooltip(paint, area, tree, overlay.hover, overlay.mouseX, overlay.mouseY,
-                               style, overlay.showDateTime, overlay.showAge);
+                               style, overlay.showDateTime, overlay.showAge, overlay.viewTotalDisk);
     }
 }
 

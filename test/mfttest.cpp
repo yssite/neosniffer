@@ -310,6 +310,35 @@ int wmain()
         Check(!filter.Matches(tree, file, classes), "compact negative attribute excludes system files");
         Check(!ss::FilterExpr::Parse(L":attr:a,h,-s").Matches(tree, file, classes),
               "comma-separated negative attribute excludes system files");
+
+        // Unmatched filter yields empty projected root (no silent fallback to unmatched files).
+        ss::Tree emptyProj;
+        auto miss = ss::FilterExpr::Parse(L"*.does_not_exist");
+        bool projOk = ss::ProjectFilter(tree, tree.root, miss, classes, emptyProj);
+        Check(projOk && emptyProj.Valid(emptyProj.root) && emptyProj.nodes[emptyProj.root].firstChild == ss::Node::kNone,
+              "unmatched filter produces root with zero children");
+
+        // .du and .ssx snapshot save/load round-trip preserves relative names & full paths.
+        wchar_t tmpDir[MAX_PATH]{};
+        if (GetTempPathW(MAX_PATH, tmpDir) > 0) {
+            std::wstring duPath = std::wstring(tmpDir) + L"neosniffer_test_snap.du";
+            std::wstring ssxPath = std::wstring(tmpDir) + L"neosniffer_test_snap.ssx";
+            Check(ss::SaveSnapshot(tree, duPath, false), ".du snapshot saved as text");
+            ss::Tree duLoaded;
+            std::wstring err;
+            Check(ss::LoadSnapshot(duPath, duLoaded, err), ".du snapshot loaded");
+            uint32_t duFolder = duLoaded.FindChild(duLoaded.root, L"Tagged");
+            uint32_t duFile = duLoaded.Valid(duFolder) ? duLoaded.FindChild(duFolder, L"disk.iso") : ss::Node::kNone;
+            Check(duLoaded.Valid(duFile) && duLoaded.Path(duFile) == L"X:\\Tagged\\disk.iso",
+                  ".du snapshot preserves exact nested path without doubling");
+            DeleteFileW(duPath.c_str());
+
+            Check(ss::SaveSnapshot(tree, ssxPath, false), ".ssx snapshot saved");
+            ss::Tree ssxLoaded;
+            Check(ss::LoadSnapshot(ssxPath, ssxLoaded, err) && ssxLoaded.nodes[ssxLoaded.root].disk == tree.nodes[tree.root].disk,
+                  ".ssx snapshot round-trip preserves total disk size");
+            DeleteFileW(ssxPath.c_str());
+        }
     }
 
     std::printf("\n%s (%d failure%s)\n", g_failures ? "FAILED" : "ALL PASSED",
