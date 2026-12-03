@@ -115,8 +115,6 @@ void ApplyTitleBarDarkMode(HWND hwnd, bool dark) {
     if (FAILED(DwmSetWindowAttribute(hwnd, 20, &val, sizeof(val)))) {
         DwmSetWindowAttribute(hwnd, 19, &val, sizeof(val));
     }
-    DWORD cornerPref = 1; // DWMWCP_DONOTROUND
-    DwmSetWindowAttribute(hwnd, 33, &cornerPref, sizeof(cornerPref));
     COLORREF border = dark ? RGB(0x39, 0x39, 0x43) : RGB(0xCF, 0xD4, 0xDC);
     COLORREF caption = dark ? RGB(0x18, 0x18, 0x1C) : RGB(0xEC, 0xEE, 0xF2);
     COLORREF text = dark ? RGB(0xEC, 0xEC, 0xF0) : RGB(0x1B, 0x1D, 0x22);

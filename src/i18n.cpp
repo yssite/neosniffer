@@ -103,7 +103,13 @@ constexpr Entry kTable[] = {
     { L"tb.snapshot",        L"快照",                              L"Snapshot" },
     { L"tb.snapshot.tip",    L"保存快照",                          L"Save Snapshot" },
     { L"tb.dark",            L"主题",                              L"Theme" },
-    { L"tb.dark.tip",        L"切换深色模式",                      L"Toggle Dark Mode" },
+    { L"tb.dark.tip",        L"切换深色 / 浅色模式",               L"Toggle Dark / Light Mode" },
+    { L"tb.config",          L"设置",                              L"Settings" },
+    { L"tb.config.tip",      L"打开设置 (Ctrl+,)",                 L"Open Settings (Ctrl+,)" },
+    { L"tb.log",             L"日志",                              L"Log" },
+    { L"tb.log.tip",         L"查看运行日志",                      L"Open Log Window" },
+    { L"tb.help",            L"帮助",                              L"Help" },
+    { L"tb.help.tip",        L"帮助、过滤语法与 MCP 接入 (F1)",    L"Help, Filter Syntax & MCP Setup (F1)" },
 
     // ---- tabs ----
     { L"tab.start",          L"开始",                              L"Start" },

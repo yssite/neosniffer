@@ -31,7 +31,6 @@ static const wchar_t* kViewClass = L"NeoSnifferViewWindow";
 static const wchar_t* kCanvasClass = L"NeoSnifferTreemapCanvas";
 static const wchar_t* kStartClass = L"NeoSnifferStartWindow";
 static const wchar_t* kPopupMenuClass = L"NeoSnifferPopupMenu";
-static const wchar_t* kMenuBarClass = L"NeoSnifferMenuBar";
 static const wchar_t* kLogClass = L"NeoSnifferLogWindow";
 static const wchar_t* kHelpClass = L"NeoSnifferHelpWindow";
 static const wchar_t* kAboutClass = L"NeoSnifferAboutWindow";
@@ -349,17 +348,14 @@ static void TextAt(HDC dc, const std::wstring& s, RECT r, COLORREF c, HFONT f, U
 
 
 // ---------------------------------------------------------------- window chrome (DWM)
-// DWMWA_USE_IMMERSIVE_DARK_MODE 20/19, DWMWA_WINDOW_CORNER_PREFERENCE 33,
-// DWMWA_BORDER_COLOR 34, DWMWA_CAPTION_COLOR 35, DWMWA_TEXT_COLOR 36
+// DWMWA_USE_IMMERSIVE_DARK_MODE 20/19, DWMWA_BORDER_COLOR 34,
+// DWMWA_CAPTION_COLOR 35, DWMWA_TEXT_COLOR 36
 static void ApplyDwmChrome(HWND hwnd)
 {
     if (!hwnd) return;
     BOOL dark = g_pal.dark ? TRUE : FALSE;
     if (FAILED(DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark))))
         DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
-
-    DWORD cornerPref = 1; // DWMWCP_DONOTROUND
-    DwmSetWindowAttribute(hwnd, 33, &cornerPref, sizeof(cornerPref));
 
     COLORREF border = g_pal.border;
     COLORREF caption = g_pal.dark ? RGB(0x18, 0x18, 0x1C) : RGB(0xEC, 0xEE, 0xF2);
@@ -492,10 +488,6 @@ static HWND g_log = nullptr;
 struct HelpWindowEntry { HWND hwnd = nullptr; int which = 0; };
 static std::vector<HelpWindowEntry> g_helpWindows;
 static bool g_showStart = true;
-static int  g_menuOpen = -1;      // index of the open menu-bar item, -1 = none
-static int  g_menuHover = -1;     // hovered menu-bar item (edge-triggered repaint)
-static bool g_menuTracking = false;
-static HWND g_menuBar = nullptr;
 static int  g_toolHoverId = 0;
 static int  g_toolPressId = 0;
 static int  g_tabHoverIdx = -1;
@@ -510,7 +502,7 @@ static IContextMenu2* g_shellCm2 = nullptr;
 static IContextMenu3* g_shellCm3 = nullptr;
 
 // layout rects (client coords of main window)
-static RECT g_rcMenuBar, g_rcToolbar, g_rcTabs, g_rcContent, g_rcStatus;
+static RECT g_rcToolbar, g_rcTabs, g_rcContent, g_rcStatus;
 static int g_lastClientW = -1, g_lastClientH = -1;
 
 struct TabHit { int index; bool close; RECT rect; };
@@ -525,7 +517,7 @@ enum
     CMD_BACK, CMD_FWD, CMD_UP, CMD_HOME, CMD_REFRESH, CMD_DETAIL_MINUS, CMD_DETAIL_PLUS,
     CMD_STYLE, CMD_FREE, CMD_UNKNOWN, CMD_DARK, CMD_LOG, CMD_HELP_FILTER, CMD_HELP_TAG,
     CMD_HELP_CLI, CMD_HELP_MCP, CMD_ABOUT, CMD_TAG1, CMD_TAG2, CMD_TAG3, CMD_TAG4, CMD_TAG0, CMD_STOP,
-    CMD_FILTERBAR, CMD_OPEN_FOLDER, CMD_OPEN_SNAPSHOT, CMD_CLOSE_TAB, CMD_COPY_PATH
+    CMD_FILTERBAR, CMD_OPEN_FOLDER, CMD_OPEN_SNAPSHOT, CMD_CLOSE_TAB, CMD_COPY_PATH, CMD_HELP
 };
 
 static void LogLine(const std::wstring& s);
@@ -553,7 +545,6 @@ static void ApplyEffectiveTheme()
     InitTheme(EffectiveDarkMode());
     RebuildFonts();
     ApplyDwmChrome(g_main);
-    if (g_menuBar) InvalidateRect(g_menuBar, nullptr, TRUE);
     if (g_start) InvalidateRect(g_start, nullptr, TRUE);
     for (auto& vp : g_views)
         if (vp->hwnd) InvalidateRect(vp->hwnd, nullptr, TRUE);
@@ -591,7 +582,6 @@ static void ShowConfigDlg(HWND owner)
             InvalidateRect(vp->hwnd, nullptr, TRUE);
         }
         ResetStartAdminHintState();
-        if (g_menuBar) InvalidateRect(g_menuBar, nullptr, TRUE);
         if (g_start)
         {
             InvalidateRect(g_start, nullptr, TRUE);
@@ -611,7 +601,6 @@ static void ShowConfigDlg(HWND owner)
     {
         // P1: if the user previewed another language and clicked Cancel, repaint main UI
         // so it reflects the restored language cleanly.
-        if (g_menuBar) InvalidateRect(g_menuBar, nullptr, TRUE);
         if (g_start) InvalidateRect(g_start, nullptr, TRUE);
         RefreshMain();
     }
@@ -802,7 +791,7 @@ static ss::ui::TreemapOverlay ViewTreemapOverlay(const ViewState* v)
         const Tree& t = v->usingFiltered ? v->filtered : v->tree;
         if (t.Valid(v->focus)) totalDisk = t.nodes[v->focus].disk;
     }
-    const bool allowHover = !v->filterFocused && g_menuOpen < 0;
+    const bool allowHover = !v->filterFocused;
     return { allowHover ? v->hover : Node::kNone, v->selected, allowHover ? v->mouseX : -1, v->mouseY,
              g_cfg.showTooltipDate, g_cfg.showTooltipAge, totalDisk };
 }
@@ -2535,24 +2524,26 @@ static const ToolDef kTools[] = {
     { 0, nullptr, nullptr, 0, false, false },
     { CMD_EXPORT,         L"tb.export",       L"tb.export.tip",       0xE74E, false, false },
     { CMD_SNAPSHOT,       L"tb.snapshot",     L"tb.snapshot.tip",     0xE722, false, false },
+};
+
+static const ToolDef kRightTools[] = {
     { CMD_DARK,           L"tb.dark",         L"tb.dark.tip",         0xE793, false, false },
+    { CMD_CONFIG,         L"tb.config",       L"tb.config.tip",       0xE713, false, false },
+    { 0, nullptr, nullptr, 0, false, false },
+    { CMD_LOG,            L"tb.log",          L"tb.log.tip",          0xE8A5, false, false },
+    { CMD_HELP,           L"tb.help",         L"tb.help.tip",         0xE897, false, false },
 };
 
 static void LayoutMain(HWND hwnd)
 {
     RECT rc;
     GetClientRect(hwnd, &rc);
-    int mbH = S(26), tbH = S(36), tabH = S(30), stH = S(24);
-    g_rcMenuBar = { 0, 0, rc.right, mbH };
-    g_rcToolbar = { 0, mbH, rc.right, mbH + tbH };
-    g_rcTabs = { 0, mbH + tbH, rc.right, mbH + tbH + tabH };
+    int tbH = S(40), tabH = S(30), stH = S(24);
+    g_rcToolbar = { 0, 0, rc.right, tbH };
+    g_rcTabs = { 0, tbH, rc.right, tbH + tabH };
     g_rcStatus = { 0, rc.bottom - stH, rc.right, rc.bottom };
-    g_rcContent = { 0, mbH + tbH + tabH, rc.right, rc.bottom - stH };
+    g_rcContent = { 0, tbH + tabH, rc.right, rc.bottom - stH };
 
-    if (g_menuBar)
-        SetWindowPos(g_menuBar, nullptr, g_rcMenuBar.left, g_rcMenuBar.top,
-                     g_rcMenuBar.right - g_rcMenuBar.left, g_rcMenuBar.bottom - g_rcMenuBar.top,
-                     SWP_NOZORDER);
     if (g_start)
         SetWindowPos(g_start, nullptr, g_rcContent.left, g_rcContent.top,
                      g_rcContent.right - g_rcContent.left, g_rcContent.bottom - g_rcContent.top,
@@ -2584,7 +2575,10 @@ static bool IsToolEnabled(int id)
         case CMD_STYLE:
         case CMD_FREE:
         case CMD_UNKNOWN:
-        case CMD_DARK:         return true;
+        case CMD_DARK:
+        case CMD_CONFIG:
+        case CMD_LOG:
+        case CMD_HELP:         return true;
         case CMD_BACK:         return v != nullptr && !v->scanning && !v->back.empty();
         case CMD_FWD:          return v != nullptr && !v->scanning && !v->forward.empty();
         case CMD_UP:           return hasParent;
@@ -2623,12 +2617,15 @@ static void DrawToolbar(HDC dc)
     Fill(dc, g_rcToolbar, g_pal.panelAlt);
     g_toolHits.clear();
 
-    static bool cachedOk[64] = {};
+    static bool cachedLeftOk[64] = {};
+    static bool cachedRightOk[16] = {};
     static bool stopGlyphOk = false;
     if (!g_toolGlyphCacheValid)
     {
         for (size_t gi = 0; gi < _countof(kTools) && gi < 64; ++gi)
-            cachedOk[gi] = g_hasIconFont && kTools[gi].glyph && HasGlyph(kTools[gi].glyph, g_fontIcon);
+            cachedLeftOk[gi] = g_hasIconFont && kTools[gi].glyph && HasGlyph(kTools[gi].glyph, g_fontIcon);
+        for (size_t gi = 0; gi < _countof(kRightTools) && gi < 16; ++gi)
+            cachedRightOk[gi] = g_hasIconFont && kRightTools[gi].glyph && HasGlyph(kRightTools[gi].glyph, g_fontIcon);
         stopGlyphOk = g_hasIconFont && HasGlyph(0xE71A, g_fontIcon);
         g_toolGlyphCacheValid = true;
     }
@@ -2636,178 +2633,199 @@ static void DrawToolbar(HDC dc)
     ViewState* curV = g_showStart ? nullptr : CurrentView();
     bool activeScanning = (curV != nullptr && curV->scanning);
 
-    // Measure full width first; if window is narrow, drop text labels on icon+text tools so nothing clips off-screen
-    auto measureBar = [&](bool compact) -> int
+    const int btnGap = S(4);
+    const int sepSlot = S(14);
+    const int padXBase = S(8);
+    const int iconWBase = S(15);
+    const int iconGapBase = S(5);
+    const int y = g_rcToolbar.top + S(6);
+    const int h = g_rcToolbar.bottom - g_rcToolbar.top - S(12);
+    const int segCell = std::min(h, S(28));
+    const int segTop = y + (h - segCell) / 2;
+
+    auto measureGroup = [&](const ToolDef* list, size_t count, const bool* glyphOk, bool compact) -> int
     {
-        int w = S(8);
-        int cell = std::min<int>(g_rcToolbar.bottom - g_rcToolbar.top - S(10), S(26));
-        for (size_t i = 0; i < _countof(kTools); ++i)
+        int w = 0;
+        for (size_t i = 0; i < count; ++i)
         {
-            const auto& t = kTools[i];
-            if (!t.textKey) { w += S(10); continue; }
+            const auto& t = list[i];
+            if (!t.textKey) { w += sepSlot; continue; }
             if (t.isLabel)
             {
-                if (!compact) w += MeasureStrW(dc, g_fontUI, ss::i18n::T(t.textKey)) + S(8);
+                if (!compact) w += MeasureStrW(dc, g_fontUI, ss::i18n::T(t.textKey)) + S(10);
                 continue;
             }
-            if (t.id == CMD_DETAIL_MINUS) { w += cell + S(24); continue; }
-            if (t.id == CMD_DETAIL_PLUS)  { w += cell + S(2); continue; }
-            bool hasGlyph = i < 64 ? cachedOk[i] : false;
+            if (t.id == CMD_DETAIL_MINUS) { w += segCell + S(24); continue; }
+            if (t.id == CMD_DETAIL_PLUS)  { w += segCell + btnGap; continue; }
+            bool hasGlyph = glyphOk[i];
             bool iconOnly = t.iconOnly || (compact && hasGlyph);
             int textW = iconOnly ? 0 : MeasureStrW(dc, g_fontUI, ss::i18n::T(t.textKey));
-            int iconW = hasGlyph ? S(14) : 0;
-            int gap = (hasGlyph && !iconOnly) ? S(4) : 0;
+            int iconW = hasGlyph ? iconWBase : 0;
+            int gap = (hasGlyph && !iconOnly) ? iconGapBase : 0;
             int contentW = iconOnly ? (hasGlyph ? iconW : MeasureStrW(dc, g_fontUI, ss::i18n::T(t.textKey))) : (iconW + gap + textW);
-            int padX = S(7);
-            w += contentW + padX * 2 + S(2);
+            int padX = (compact && iconOnly) ? S(6) : padXBase;
+            w += contentW + padX * 2 + btnGap;
         }
-        return w;
+        return std::max(0, w - btnGap);
     };
 
-    bool compactMode = measureBar(false) > (g_rcToolbar.right - g_rcToolbar.left - S(4));
+    int leftFullW = measureGroup(kTools, _countof(kTools), cachedLeftOk, false);
+    int rightFullW = measureGroup(kRightTools, _countof(kRightTools), cachedRightOk, false);
+    int availW = g_rcToolbar.right - g_rcToolbar.left;
+    bool compactMode = (S(8) + leftFullW + sepSlot + rightFullW + S(8)) > availW;
 
-    int x = S(6);
-    int y = g_rcToolbar.top + S(5);
-    int h = g_rcToolbar.bottom - g_rcToolbar.top - S(10);
-    int segCell = std::min(h, S(26));
-    int segTop  = y + (h - segCell) / 2;
-
-    for (size_t toolIndex = 0; toolIndex < _countof(kTools); ++toolIndex)
+    auto drawGroup = [&](const ToolDef* list, size_t count, const bool* glyphOk, int startX) -> int
     {
-        const auto& t = kTools[toolIndex];
-        if (!t.textKey)
+        int x = startX;
+        for (size_t idx = 0; idx < count; ++idx)
         {
-            RECT sep{ x + S(4), y + S(4), x + S(5), y + h - S(4) };
-            Fill(dc, sep, g_pal.border);
-            x += S(10);
-            continue;
-        }
-
-        if (t.isLabel)
-        {
-            if (compactMode) continue;
-            const wchar_t* label = ss::i18n::T(t.textKey);
-            int lw = MeasureStrW(dc, g_fontUI, label);
-            RECT lr{ x + S(4), y, x + S(4) + lw, y + h };
-            bool detEnabled = IsToolEnabled(CMD_DETAIL_MINUS) || IsToolEnabled(CMD_DETAIL_PLUS);
-            TextAt(dc, label, lr, detEnabled ? g_pal.textDim : DisabledFg(), g_fontUI,
-                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            x = lr.right + S(4);
-            continue;
-        }
-
-        // Detail segmented control: [ − | N | + ]
-        if (t.id == CMD_DETAIL_MINUS || t.id == CMD_DETAIL_PLUS)
-        {
-            bool enabled = IsToolEnabled(t.id);
-            bool hot = enabled && (t.id == g_toolHoverId);
-            bool pressed = enabled && (t.id == g_toolPressId);
-            const wchar_t* label = ss::i18n::T(t.textKey);
-            RECT r{ x, segTop, x + segCell, segTop + segCell };
-
-            COLORREF bg = pressed ? g_pal.pressedBg
-                        : hot     ? g_pal.hoverBg
-                                  : g_pal.panel;
-            FillFrame(dc, r, bg, hot ? g_pal.accent : g_pal.border, true);
-            COLORREF fg = !enabled ? DisabledFg() : (hot ? g_pal.accent : g_pal.text);
-            TextAt(dc, label, r, fg, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            g_toolHits.push_back({ t.id, r, label, enabled });
-            x = r.right;
-
-            if (t.id == CMD_DETAIL_MINUS)
+            const auto& t = list[idx];
+            if (!t.textKey)
             {
-                // Center level readout between − and +
-                RECT valRc{ x - 1, segTop, x + S(24), segTop + segCell };
-                FillFrame(dc, valRc, g_pal.panelAlt, g_pal.border, true);
-                std::wstring lvl = std::to_wstring(g_cfg.initialDetailLevel);
-                bool anyDet = IsToolEnabled(CMD_DETAIL_MINUS) || IsToolEnabled(CMD_DETAIL_PLUS);
-                TextAt(dc, lvl, valRc, anyDet ? g_pal.text : DisabledFg(), g_fontUI,
-                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                x = valRc.right - 1;
+                int sx = x + sepSlot / 2 - 1;
+                RECT sep{ sx, y + S(4), sx + 1, y + h - S(4) };
+                Fill(dc, sep, g_pal.border);
+                x += sepSlot;
+                continue;
             }
-            else
+
+            if (t.isLabel)
             {
-                x += S(2);
+                if (compactMode) continue;
+                const wchar_t* label = ss::i18n::T(t.textKey);
+                int lw = MeasureStrW(dc, g_fontUI, label);
+                RECT lr{ x + S(4), y, x + S(4) + lw, y + h };
+                bool detEnabled = IsToolEnabled(CMD_DETAIL_MINUS) || IsToolEnabled(CMD_DETAIL_PLUS);
+                TextAt(dc, label, lr, detEnabled ? g_pal.textDim : DisabledFg(), g_fontUI,
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                x = lr.right + S(6);
+                continue;
             }
-            continue;
-        }
 
-        // Refresh button dynamically becomes Stop while the active view is scanning
-        int effId = (t.id == CMD_REFRESH && activeScanning) ? CMD_STOP : t.id;
-        const wchar_t* label = (effId == CMD_STOP) ? ss::i18n::T(L"tb.stop") : ss::i18n::T(t.textKey);
-        wchar_t glyph = (effId == CMD_STOP) ? (wchar_t)0xE71A : t.glyph;
-        bool hasGlyph = (effId == CMD_STOP) ? stopGlyphOk : (toolIndex < 64 ? cachedOk[toolIndex] : false);
-        bool iconOnly = t.iconOnly || (compactMode && hasGlyph);
+            // Detail segmented control: [ − | N | + ]
+            if (t.id == CMD_DETAIL_MINUS || t.id == CMD_DETAIL_PLUS)
+            {
+                bool enabled = IsToolEnabled(t.id);
+                bool hot = enabled && (t.id == g_toolHoverId);
+                bool pressed = enabled && (t.id == g_toolPressId);
+                const wchar_t* label = ss::i18n::T(t.textKey);
+                RECT r{ x, segTop, x + segCell, segTop + segCell };
 
-        int textW = iconOnly ? 0 : MeasureStrW(dc, g_fontUI, label);
-        int iconW = hasGlyph ? S(14) : 0;
-        int gap = (hasGlyph && !iconOnly) ? S(4) : 0;
-        int contentW = iconOnly ? (hasGlyph ? iconW : MeasureStrW(dc, g_fontUI, label)) : (iconW + gap + textW);
-        int padX = S(7);
-        RECT r{ x, y, x + contentW + padX * 2, y + h };
+                COLORREF bg = pressed ? g_pal.pressedBg
+                            : hot     ? g_pal.hoverBg
+                                      : g_pal.panel;
+                FillFrame(dc, r, bg, hot ? g_pal.accent : g_pal.border, true);
+                COLORREF fg = !enabled ? DisabledFg() : (hot ? g_pal.accent : g_pal.text);
+                TextAt(dc, label, r, fg, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                g_toolHits.push_back({ t.id, r, label, enabled });
+                x = r.right;
 
-        bool enabled = IsToolEnabled(effId);
-        bool active  = enabled && IsToolActive(effId);
-        bool hot     = enabled && (effId == g_toolHoverId);
-        bool pressed = enabled && (effId == g_toolPressId);
-        bool isStop  = (effId == CMD_STOP);
+                if (t.id == CMD_DETAIL_MINUS)
+                {
+                    RECT valRc{ x - 1, segTop, x + S(24), segTop + segCell };
+                    FillFrame(dc, valRc, g_pal.panelAlt, g_pal.border, true);
+                    std::wstring lvl = std::to_wstring(g_cfg.initialDetailLevel);
+                    bool anyDet = IsToolEnabled(CMD_DETAIL_MINUS) || IsToolEnabled(CMD_DETAIL_PLUS);
+                    TextAt(dc, lvl, valRc, anyDet ? g_pal.text : DisabledFg(), g_fontUI,
+                           DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    x = valRc.right - 1;
+                }
+                else
+                {
+                    x += btnGap;
+                }
+                continue;
+            }
 
-        if (isStop)
-        {
-            COLORREF bg = pressed ? g_pal.dangerPressed
-                        : hot     ? g_pal.dangerHover
-                                  : g_pal.dangerBg;
-            FillFrame(dc, r, bg, g_pal.dangerBorder, true);
-        }
-        else if (active)
-        {
-            COLORREF bg = pressed ? g_pal.pressedBg
-                        : hot     ? g_pal.accentTintHover
-                                  : g_pal.accentTint;
-            FillFrame(dc, r, bg, g_pal.accentBorder, true);
-        }
-        else if (pressed)
-        {
-            FillFrame(dc, r, g_pal.pressedBg, g_pal.border, true);
-        }
-        else if (hot)
-        {
-            FillFrame(dc, r, g_pal.hoverBg, g_pal.border, true);
-        }
+            // Refresh button dynamically becomes Stop while the active view is scanning
+            int effId = (t.id == CMD_REFRESH && activeScanning) ? CMD_STOP : t.id;
+            const wchar_t* label = (effId == CMD_STOP) ? ss::i18n::T(L"tb.stop") : ss::i18n::T(t.textKey);
+            wchar_t glyph = (effId == CMD_STOP) ? (wchar_t)0xE71A : t.glyph;
+            bool hasGlyph = (effId == CMD_STOP) ? stopGlyphOk : glyphOk[idx];
+            bool iconOnly = t.iconOnly || (compactMode && hasGlyph);
 
-        COLORREF iconFg = !enabled ? DisabledFg()
-                        : isStop   ? ((hot || pressed) ? (g_pal.dark ? RGB(255, 255, 255) : g_pal.dangerText) : g_pal.dangerText)
-                        : (active || hot) ? g_pal.accent : g_pal.text;
-        COLORREF textFg = !enabled ? DisabledFg()
-                        : isStop   ? ((hot || pressed) ? (g_pal.dark ? RGB(255, 255, 255) : g_pal.dangerText) : g_pal.dangerText)
-                        : active   ? (g_pal.dark ? RGB(0xDC, 0xEC, 0xFF) : RGB(0x12, 0x4B, 0xA6))
-                                   : g_pal.text;
+            int textW = iconOnly ? 0 : MeasureStrW(dc, g_fontUI, label);
+            int iconW = hasGlyph ? iconWBase : 0;
+            int gap = (hasGlyph && !iconOnly) ? iconGapBase : 0;
+            int contentW = iconOnly ? (hasGlyph ? iconW : MeasureStrW(dc, g_fontUI, label)) : (iconW + gap + textW);
+            int padX = (compactMode && iconOnly) ? S(6) : padXBase;
+            RECT r{ x, y, x + contentW + padX * 2, y + h };
 
-        int cx = r.left + padX;
-        if (hasGlyph)
-        {
-            HGDIOBJ oldIcon = SelectObject(dc, g_fontIcon);
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, iconFg);
-            RECT ir{ cx, r.top, cx + iconW, r.bottom };
-            wchar_t g2[2] = { glyph, 0 };
-            DrawTextW(dc, g2, 1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(dc, oldIcon);
-            cx += iconW + gap;
-        }
-        if (!iconOnly)
-        {
-            RECT tr{ cx, r.top, r.right - padX, r.bottom };
-            TextAt(dc, label, tr, textFg, g_fontUI, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        }
-        else if (!hasGlyph)
-        {
-            TextAt(dc, label, r, textFg, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        }
+            bool enabled = IsToolEnabled(effId);
+            bool active  = enabled && IsToolActive(effId);
+            bool hot     = enabled && (effId == g_toolHoverId);
+            bool pressed = enabled && (effId == g_toolPressId);
+            bool isStop  = (effId == CMD_STOP);
 
-        g_toolHits.push_back({ effId, r, label, enabled });
-        x = r.right + S(2);
+            if (isStop)
+            {
+                COLORREF bg = pressed ? g_pal.dangerPressed
+                            : hot     ? g_pal.dangerHover
+                                      : g_pal.dangerBg;
+                FillFrame(dc, r, bg, g_pal.dangerBorder, true);
+            }
+            else if (active)
+            {
+                COLORREF bg = pressed ? g_pal.pressedBg
+                            : hot     ? g_pal.accentTintHover
+                                      : g_pal.accentTint;
+                FillFrame(dc, r, bg, g_pal.accentBorder, true);
+            }
+            else if (pressed)
+            {
+                FillFrame(dc, r, g_pal.pressedBg, g_pal.border, true);
+            }
+            else if (hot)
+            {
+                FillFrame(dc, r, g_pal.hoverBg, g_pal.border, true);
+            }
+
+            COLORREF iconFg = !enabled ? DisabledFg()
+                            : isStop   ? ((hot || pressed) ? (g_pal.dark ? RGB(255, 255, 255) : g_pal.dangerText) : g_pal.dangerText)
+                            : (active || hot) ? g_pal.accent : g_pal.text;
+            COLORREF textFg = !enabled ? DisabledFg()
+                            : isStop   ? ((hot || pressed) ? (g_pal.dark ? RGB(255, 255, 255) : g_pal.dangerText) : g_pal.dangerText)
+                            : active   ? (g_pal.dark ? RGB(0xDC, 0xEC, 0xFF) : RGB(0x12, 0x4B, 0xA6))
+                                       : g_pal.text;
+
+            int cx = r.left + padX;
+            if (hasGlyph)
+            {
+                HGDIOBJ oldIcon = SelectObject(dc, g_fontIcon);
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, iconFg);
+                RECT ir{ cx, r.top, cx + iconW, r.bottom };
+                wchar_t g2[2] = { glyph, 0 };
+                DrawTextW(dc, g2, 1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(dc, oldIcon);
+                cx += iconW + gap;
+            }
+            if (!iconOnly)
+            {
+                RECT tr{ cx, r.top, r.right - padX, r.bottom };
+                TextAt(dc, label, tr, textFg, g_fontUI, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            else if (!hasGlyph)
+            {
+                TextAt(dc, label, r, textFg, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+
+            g_toolHits.push_back({ effId, r, label, enabled });
+            x = r.right + btnGap;
+        }
+        return x;
+    };
+
+    int leftEndX = drawGroup(kTools, _countof(kTools), cachedLeftOk, S(8));
+    int rightW = measureGroup(kRightTools, _countof(kRightTools), cachedRightOk, compactMode);
+    int rightStartX = g_rcToolbar.right - S(8) - rightW;
+    if (rightStartX < leftEndX + sepSlot)
+    {
+        int sx = leftEndX + sepSlot / 2 - 1;
+        Fill(dc, RECT{ sx, y + S(4), sx + 1, y + h - S(4) }, g_pal.border);
+        rightStartX = leftEndX + sepSlot;
     }
+    drawGroup(kRightTools, _countof(kRightTools), cachedRightOk, rightStartX);
     Frame(dc, RECT{ 0, g_rcToolbar.bottom - 1, g_rcToolbar.right, g_rcToolbar.bottom }, g_pal.border);
 }
 
@@ -2936,6 +2954,13 @@ static void DrawStatus(HDC dc)
             for (const auto& t : kTools)
             {
                 if (t.id == g_toolHoverId && t.tipKey) { left = T(t.tipKey); break; }
+            }
+            if (left.empty())
+            {
+                for (const auto& t : kRightTools)
+                {
+                    if (t.id == g_toolHoverId && t.tipKey) { left = T(t.tipKey); break; }
+                }
             }
         }
     }
@@ -3177,89 +3202,12 @@ static LRESULT CALLBACK PopupMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static int MenuBarItemIndexAt(HWND hwnd, int x, int y);
-
-static std::vector<PopupMenuItem> GetTopMenuItems(int index)
-{
-    using ss::i18n::T;
-    std::vector<PopupMenuItem> items;
-    auto add = [&](int cmd, const wchar_t* label, const wchar_t* accel = L"", bool checked = false, bool enabled = true)
-    {
-        items.push_back({ cmd, label, accel, false, checked, enabled });
-    };
-    auto sep = [&]() { items.push_back({ 0, L"", L"", true, false, false }); };
-
-    ViewState* v = g_showStart ? nullptr : CurrentView();
-    bool hasView = (v != nullptr && !v->scanning && !v->scanFailed && !v->scanCancelled && v->tree.Valid(v->tree.root));
-    bool isScanning = (v != nullptr && v->scanning);
-    bool hasParent = false, notAtRoot = false, hasSelected = false;
-    if (hasView)
-    {
-        Tree& t = ActiveTree(v);
-        hasParent = t.Valid(v->focus) && t.Valid(t.nodes[v->focus].parent);
-        notAtRoot = t.Valid(v->focus) && t.Valid(t.root) && v->focus != t.root;
-        hasSelected = t.Valid(v->selected) && !t.nodes[v->selected].IsVirtual();
-    }
-
-    switch (index)
-    {
-        case 0: // File
-            add(CMD_NEW, T(L"menu.file.new"), L"Ctrl+N");
-            add(CMD_OPEN_FOLDER, T(L"menu.file.browse"), L"Ctrl+O");
-            add(CMD_OPEN_SNAPSHOT, T(L"menu.file.open_snap"));
-            sep();
-            add(CMD_EXPORT, T(L"menu.file.export"), L"", false, hasView);
-            add(CMD_SNAPSHOT, T(L"menu.file.snapshot"), L"", false, hasView);
-            sep();
-            add(CMD_CLOSE_TAB, T(L"menu.file.close_tab"), L"Ctrl+W", false, v != nullptr);
-            add(CMD_EXIT, T(L"menu.file.exit"));
-            break;
-        case 1: // Edit
-            add(CMD_COPY_PATH, T(L"menu.edit.copy_path"), L"Ctrl+C", false, hasSelected);
-            sep();
-            add(CMD_CONFIG, T(L"menu.edit.config"), L"Ctrl+,");
-            break;
-        case 2: // View
-            add(CMD_REFRESH, T(L"menu.view.refresh"), L"F5", false, v != nullptr && !isScanning && !v->isSnapshot);
-            add(CMD_FILTERBAR, T(L"menu.view.filter"), L"Ctrl+L", v && v->filterVisible, v != nullptr && !isScanning && v->tree.Valid(v->tree.root));
-            add(CMD_STOP, T(L"menu.view.stop"), L"Esc", false, CanStopScan(v));
-            sep();
-            add(CMD_BACK, T(L"menu.view.back"), L"Backspace", false, v && !isScanning && !v->back.empty());
-            add(CMD_FWD, T(L"menu.view.forward"), L"Shift+Backspace", false, v && !isScanning && !v->forward.empty());
-            add(CMD_UP, T(L"menu.view.up"), L"Alt+Up", false, hasParent);
-            add(CMD_HOME, T(L"menu.view.home"), L"Ctrl+Home", false, notAtRoot);
-            sep();
-            add(CMD_DETAIL_PLUS, T(L"menu.view.detail_plus"), L"Ctrl++", false, hasView && g_cfg.initialDetailLevel < 15);
-            add(CMD_DETAIL_MINUS, T(L"menu.view.detail_minus"), L"Ctrl+-", false, hasView && g_cfg.initialDetailLevel > 1);
-            add(CMD_STYLE, T(L"menu.view.style"), L"Ctrl+T", g_cfg.initialStyle == L"File Classes");
-            add(CMD_FREE, T(L"menu.view.free"), L"Ctrl+F", g_cfg.showFreeSpace);
-            add(CMD_UNKNOWN, T(L"menu.view.unknown"), L"Ctrl+U", g_cfg.showUnknownSpace);
-            sep();
-            add(CMD_DARK, T(L"menu.view.dark"), L"", g_pal.dark);
-            break;
-        case 3: // Window
-            add(CMD_LOG, T(L"menu.window.log"));
-            break;
-        case 4: // Help
-            add(CMD_HELP_FILTER, T(L"menu.help.filter"), L"F1");
-            add(CMD_HELP_TAG, T(L"menu.help.tag"));
-            add(CMD_HELP_CLI, T(L"menu.help.cli"));
-            add(CMD_HELP_MCP, T(L"menu.help.mcp"));
-            sep();
-            add(CMD_ABOUT, T(L"menu.help.about"));
-            break;
-    }
-    return items;
-}
-
 // Displays a custom-drawn dropdown menu panel with full keyboard + mouse support.
-// Returns selected command ID (> 0), or 0 if dismissed. If switchMenuIdx != nullptr and
-// the user navigates Left/Right or hovers another menu bar title, *switchMenuIdx is set.
+// Returns selected command ID (> 0), or 0 if dismissed.
 static int TrackCustomPopupMenu(HWND owner, const std::vector<PopupMenuItem>& items,
-                                POINT screenPt, HWND menuBarHwnd, int currentMenuIdx,
-                                int* switchMenuIdx)
+                                POINT screenPt, HWND /*menuBarHwnd*/, int /*currentMenuIdx*/,
+                                int* /*switchMenuIdx*/)
 {
-    if (switchMenuIdx) *switchMenuIdx = -1;
     if (items.empty()) return 0;
 
     PopupMenuState st{};
@@ -3368,13 +3316,6 @@ static int TrackCustomPopupMenu(HWND owner, const std::vector<PopupMenuItem>& it
                     InvalidateRect(popup, nullptr, FALSE);
                     continue;
                 }
-                if (switchMenuIdx && currentMenuIdx >= 0 && (msg.wParam == VK_LEFT || msg.wParam == VK_RIGHT))
-                {
-                    int delta = (msg.wParam == VK_RIGHT) ? 1 : -1;
-                    *switchMenuIdx = (currentMenuIdx + delta + 5) % 5;
-                    done = true;
-                    continue;
-                }
                 if (msg.wParam == VK_RETURN || msg.wParam == VK_SPACE)
                 {
                     if (st.hoverIdx >= 0 && st.hoverIdx < (int)items.size() &&
@@ -3408,21 +3349,6 @@ static int TrackCustomPopupMenu(HWND owner, const std::vector<PopupMenuItem>& it
                     }
                     continue;
                 }
-                if (menuBarHwnd && IsWindow(menuBarHwnd))
-                {
-                    RECT mbr{};
-                    GetWindowRect(menuBarHwnd, &mbr);
-                    if (PtInRect(&mbr, sp))
-                    {
-                        POINT mbc = sp;
-                        ScreenToClient(menuBarHwnd, &mbc);
-                        int idx = MenuBarItemIndexAt(menuBarHwnd, mbc.x, mbc.y);
-                        if (idx >= 0 && idx != currentMenuIdx && switchMenuIdx)
-                            *switchMenuIdx = idx;
-                        done = true;
-                        continue;   // eat click so toggle-off doesn't reopen
-                    }
-                }
                 done = true;
                 if (msg.message == WM_NCLBUTTONDOWN || msg.message == WM_NCRBUTTONDOWN)
                 {
@@ -3447,29 +3373,6 @@ static int TrackCustomPopupMenu(HWND owner, const std::vector<PopupMenuItem>& it
                         chosenCmd = items[idx].cmd;
                         done = true;
                         continue;
-                    }
-                }
-                break;
-            }
-            case WM_MOUSEMOVE:
-            {
-                if (menuBarHwnd && switchMenuIdx && IsWindow(menuBarHwnd))
-                {
-                    POINT sp{};
-                    GetCursorPos(&sp);
-                    RECT mbr{};
-                    GetWindowRect(menuBarHwnd, &mbr);
-                    if (PtInRect(&mbr, sp))
-                    {
-                        POINT mbc = sp;
-                        ScreenToClient(menuBarHwnd, &mbc);
-                        int idx = MenuBarItemIndexAt(menuBarHwnd, mbc.x, mbc.y);
-                        if (idx >= 0 && idx != currentMenuIdx)
-                        {
-                            *switchMenuIdx = idx;
-                            done = true;
-                            continue;
-                        }
                     }
                 }
                 break;
@@ -4014,191 +3917,6 @@ static void SyncShellIntegration(bool enable, bool logSuccess)
     }
 }
 
-// ---------------------------------------------------------------- menu bar (custom drawn)
-static const wchar_t* kMenuTitleKeys[5] = { L"menu.file", L"menu.edit", L"menu.view", L"menu.window", L"menu.help" };
-
-static int MenuBarItemIndexAt(HWND hwnd, int x, int y)
-{
-    HDC dc = GetDC(hwnd);
-    if (!dc) return -1;
-    HGDIOBJ old = SelectObject(dc, g_fontUI);
-    int cx = S(12);
-    for (int i = 0; i < 5; ++i)
-    {
-        const wchar_t* title = ss::i18n::T(kMenuTitleKeys[i]);
-        SIZE sz{};
-        GetTextExtentPoint32W(dc, title, (int)wcslen(title), &sz);
-        int w = sz.cx + S(24);
-        if (x >= cx - S(6) && x < cx - S(6) + w && y >= 0 && y < S(26))
-        {
-            SelectObject(dc, old);
-            ReleaseDC(hwnd, dc);
-            return i;
-        }
-        cx += w;
-    }
-    SelectObject(dc, old);
-    ReleaseDC(hwnd, dc);
-    return -1;
-}
-
-static void MenuBarPaint(HWND hwnd, HDC target, const RECT& rc)
-{
-    (void)hwnd;
-    if (rc.right <= 0 || rc.bottom <= 0) return;
-    HDC mem = CreateCompatibleDC(target);
-    HBITMAP bmp = CreateCompatibleBitmap(target, rc.right, rc.bottom);
-    if (!mem || !bmp)
-    {
-        if (bmp) DeleteObject(bmp);
-        if (mem) DeleteDC(mem);
-        return;
-    }
-    HGDIOBJ old = SelectObject(mem, bmp);
-    Fill(mem, rc, g_pal.panel);
-    int hover = g_menuHover;
-
-    int cx = S(12);
-    for (int i = 0; i < 5; ++i)
-    {
-        const wchar_t* title = ss::i18n::T(kMenuTitleKeys[i]);
-        SIZE sz{};
-        HGDIOBJ oldf = SelectObject(mem, g_fontUI);
-        GetTextExtentPoint32W(mem, title, (int)wcslen(title), &sz);
-        SelectObject(mem, oldf);
-        int w = sz.cx + S(24);
-        RECT r{ cx - S(6), S(2), cx - S(6) + w, rc.bottom - 1 };
-        if (i == g_menuOpen)
-        {
-            FillFrame(mem, r, g_pal.panelAlt, g_pal.borderStrong, true);
-            Fill(mem, RECT{ r.left + 1, r.bottom - 1, r.right - 1, r.bottom }, g_pal.panelAlt);
-        }
-        else if (i == hover)
-        {
-            FillFrame(mem, r, g_pal.hoverBg, g_pal.border, false);
-        }
-        TextAt(mem, title, r, g_pal.text, g_fontUI,
-               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        cx += w;
-    }
-    Frame(mem, RECT{ 0, rc.bottom - 1, rc.right, rc.bottom }, g_pal.border);
-    BitBlt(target, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-}
-
-static void MenuBarOpen(HWND hwnd, int index)
-{
-    static bool s_inMenu = false;
-    if (s_inMenu || index < 0 || index >= 5) return;
-    s_inMenu = true;
-
-    // Clear active treemap hover/tooltip so it never overlaps the dropdown menu
-    if (ViewState* v = g_showStart ? nullptr : CurrentView())
-    {
-        if (v->hover != Node::kNone || v->mouseX != -1)
-        {
-            v->hover = Node::kNone;
-            v->mouseX = -1;
-            if (v->canvas && ViewHasTreemapContent(v)) InvalidateRect(v->canvas, nullptr, FALSE);
-        }
-    }
-
-    int cmd = 0;
-    int cur = index;
-    while (cur >= 0 && cur < 5 && IsWindow(hwnd))
-    {
-        int cx = S(12);
-        HDC dc = GetDC(hwnd);
-        if (dc)
-        {
-            HGDIOBJ old = SelectObject(dc, g_fontUI);
-            for (int i = 0; i < cur; ++i)
-            {
-                const wchar_t* title = ss::i18n::T(kMenuTitleKeys[i]);
-                SIZE sz{};
-                GetTextExtentPoint32W(dc, title, (int)wcslen(title), &sz);
-                cx += sz.cx + S(24);
-            }
-            SelectObject(dc, old);
-            ReleaseDC(hwnd, dc);
-        }
-
-        POINT pt{ cx - S(6), S(26) };
-        ClientToScreen(hwnd, &pt);
-        g_menuOpen = cur;
-        g_menuHover = cur;
-        InvalidateRect(hwnd, nullptr, FALSE);
-        UpdateWindow(hwnd);
-
-        std::vector<PopupMenuItem> items = GetTopMenuItems(cur);
-        int nextIdx = -1;
-        cmd = TrackCustomPopupMenu(g_main, items, pt, hwnd, cur, &nextIdx);
-        if (cmd > 0 || nextIdx < 0) break;
-        cur = nextIdx;
-    }
-
-    g_menuOpen = -1;
-    if (IsWindow(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
-    s_inMenu = false;
-
-    if (cmd > 0) DoCommand(cmd);
-}
-
-static LRESULT CALLBACK MenuBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    switch (msg)
-    {
-        case WM_ERASEBKGND: return 1;
-        case WM_PAINT:
-        {
-            PAINTSTRUCT ps;
-            HDC dc = BeginPaint(hwnd, &ps);
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            MenuBarPaint(hwnd, dc, rc);
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-        case WM_MOUSEMOVE:
-        {
-            if (!g_menuTracking)
-            {
-                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
-                TrackMouseEvent(&tme);
-                g_menuTracking = true;
-            }
-            int idx = MenuBarItemIndexAt(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-            // repaint only on a real state change -- invalidating on every move made the
-            // message loop spin (move -> paint -> move ...) and froze the window
-            if (idx != g_menuHover)
-            {
-                g_menuHover = idx;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
-        case WM_MOUSELEAVE:
-        {
-            g_menuTracking = false;
-            if (g_menuHover != -1)
-            {
-                g_menuHover = -1;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
-        case WM_LBUTTONDOWN:
-        {
-            int idx = MenuBarItemIndexAt(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-            if (idx >= 0) { MenuBarOpen(hwnd, idx); return 0; }
-            return 0;
-        }
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
 // ---------------------------------------------------------------- commands
 static void RefreshMain()
 {
@@ -4582,6 +4300,7 @@ static void DoCommand(int cmd)
             ApplyEffectiveTheme();
             break;
         case CMD_LOG: ShowLogWindow(g_main); break;
+        case CMD_HELP:
         case CMD_HELP_FILTER: ShowHelpDlg(g_main, 0); break;
         case CMD_HELP_TAG: ShowHelpDlg(g_main, 1); break;
         case CMD_HELP_CLI: ShowHelpDlg(g_main, 2); break;
@@ -5008,7 +4727,6 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, 9);
-            g_menuBar = nullptr;
             g_start = nullptr;
             g_main = nullptr;
             PostQuitMessage(0);
@@ -5615,12 +5333,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     wc.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
     RegisterClassExW(&wc);
 
-    wc.lpfnWndProc = MenuBarProc;
-    wc.lpszClassName = kMenuBarClass;
-    wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.hbrBackground = nullptr;
-    RegisterClassExW(&wc);
-
     wc.lpfnWndProc = PopupMenuProc;
     wc.lpszClassName = kPopupMenuClass;
     wc.style = CS_DROPSHADOW;
@@ -5670,9 +5382,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
         g_lastClientW = crc.right;
         g_lastClientH = crc.bottom;
     }
-
-    g_menuBar = CreateWindowExW(0, kMenuBarClass, L"", WS_CHILD | WS_VISIBLE,
-                                0, 0, 100, 30, main, nullptr, inst, nullptr);
 
     // start page
     g_start = CreateWindowExW(0, kStartClass, L"", WS_CHILD | WS_VISIBLE, 0, 0, 100, 100, main, nullptr, inst, nullptr);
