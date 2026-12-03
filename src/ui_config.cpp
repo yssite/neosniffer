@@ -8,10 +8,10 @@
 //                               hit-testing, slider/scrollbar capture, inline
 //                               WM_CHAR cell editor, modal dialog loop.
 //   3. Render Layer           : Offscreen double-buffered GDI (1px hairlines,
-//                               ClearType text) + scoped GDI+ anti-aliasing
-//                               for checkbox ticks and slider tracks/thumbs.
+//                               ClearType text) + lightweight SSAA checkbox
+//                               tick via AlphaBlend (zero GDI+ dependency).
 //
-// Constraints: Win32 + GDI + GDI+ (-lgdiplus), C++20, no exceptions, no RTTI.
+// Constraints: Win32 + GDI + msimg32, C++20, no exceptions, no RTTI.
 // ============================================================================
 
 #include "ui_config.h"
@@ -19,10 +19,12 @@
 
 #include <windowsx.h>
 #include <commdlg.h>
+#include <dwmapi.h>
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cwchar>
 #include <cwctype>
@@ -30,16 +32,6 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-
-#ifdef NOMINMAX
-namespace Gdiplus {
-using std::max;
-using std::min;
-}  // namespace Gdiplus
-#endif
-#include <objidl.h>
-#include <propidl.h>
-#include <gdiplus.h>
 
 namespace ss::ui {
 namespace {
@@ -102,26 +94,6 @@ struct ScopedDC {
     operator HDC() const { return handle; }
 };
 
-struct GdiplusSession {
-    ULONG_PTR token = 0;
-    bool active = false;
-
-    GdiplusSession() {
-        Gdiplus::GdiplusStartupInput input;
-        if (Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok) {
-            active = true;
-        }
-    }
-    ~GdiplusSession() {
-        if (active) {
-            Gdiplus::GdiplusShutdown(token);
-            active = false;
-        }
-    }
-    GdiplusSession(const GdiplusSession&) = delete;
-    GdiplusSession& operator=(const GdiplusSession&) = delete;
-};
-
 bool QuerySystemDarkModeLocal() {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
@@ -137,24 +109,20 @@ bool QuerySystemDarkModeLocal() {
 }
 
 void ApplyTitleBarDarkMode(HWND hwnd, bool dark) {
-    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
-    if (!dwm) return;
-    using FnDwmSetAttr = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-    auto fn = std::bit_cast<FnDwmSetAttr>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
-    if (fn) {
-        BOOL val = dark ? TRUE : FALSE;
-        // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+/Win11), 19 = older Win10
-        if (FAILED(fn(hwnd, 20, &val, sizeof(val)))) {
-            fn(hwnd, 19, &val, sizeof(val));
-        }
-        COLORREF border = dark ? RGB(0x23, 0x23, 0x27) : RGB(0xC9, 0xCD, 0xD3);
-        COLORREF caption = dark ? RGB(0x1A, 0x1A, 0x1D) : RGB(0xF2, 0xF4, 0xF8);
-        COLORREF text = dark ? RGB(0xEC, 0xEC, 0xEF) : RGB(0x1D, 0x1F, 0x23);
-        fn(hwnd, 34, &border, sizeof(border));
-        fn(hwnd, 35, &caption, sizeof(caption));
-        fn(hwnd, 36, &text, sizeof(text));
+    if (!hwnd) return;
+    BOOL val = dark ? TRUE : FALSE;
+    // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+/Win11), 19 = older Win10
+    if (FAILED(DwmSetWindowAttribute(hwnd, 20, &val, sizeof(val)))) {
+        DwmSetWindowAttribute(hwnd, 19, &val, sizeof(val));
     }
-    FreeLibrary(dwm);
+    DWORD cornerPref = 1; // DWMWCP_DONOTROUND
+    DwmSetWindowAttribute(hwnd, 33, &cornerPref, sizeof(cornerPref));
+    COLORREF border = dark ? RGB(0x39, 0x39, 0x43) : RGB(0xCF, 0xD4, 0xDC);
+    COLORREF caption = dark ? RGB(0x18, 0x18, 0x1C) : RGB(0xEC, 0xEE, 0xF2);
+    COLORREF text = dark ? RGB(0xEC, 0xEC, 0xF0) : RGB(0x1B, 0x1D, 0x22);
+    DwmSetWindowAttribute(hwnd, 34, &border, sizeof(border));
+    DwmSetWindowAttribute(hwnd, 35, &caption, sizeof(caption));
+    DwmSetWindowAttribute(hwnd, 36, &text, sizeof(text));
 }
 
 // ============================================================================
@@ -383,36 +351,36 @@ ThemePalette MakePalette(bool dark) {
     if (dark) {
         return ThemePalette{
             RGB(0x1B, 0x1B, 0x1F),  // bg
-            RGB(0x23, 0x23, 0x27),  // panel
-            RGB(0x2A, 0x2A, 0x30),  // input
-            RGB(0x3A, 0x3A, 0x42),  // border
-            RGB(0x5E, 0x5E, 0x6B),  // borderHover
-            RGB(0xEC, 0xEC, 0xEF),  // text
+            RGB(0x22, 0x22, 0x27),  // panel
+            RGB(0x2A, 0x2A, 0x31),  // input
+            RGB(0x39, 0x39, 0x43),  // border
+            RGB(0x58, 0x58, 0x66),  // borderHover
+            RGB(0xEC, 0xEC, 0xF0),  // text
             RGB(0xFF, 0xFF, 0xFF),  // textHover
-            RGB(0xA0, 0xA0, 0xA8),  // textMuted
+            RGB(0xA8, 0xAA, 0xB4),  // textMuted
             RGB(0x4C, 0x9A, 0xFF),  // accent
-            RGB(0x66, 0xAA, 0xFF),  // accentHover
+            RGB(0x66, 0xA9, 0xFF),  // accentHover
             RGB(0xFF, 0xFF, 0xFF),  // accentText
-            RGB(0x22, 0x34, 0x4E),  // rowSelected
+            RGB(0x1D, 0x30, 0x48),  // rowSelected
             RGB(0x1B, 0x1B, 0x1F),  // thumbBorder
-            RGB(0xEC, 0xEC, 0xEF),  // thumbBorderActive
+            RGB(0xEC, 0xEC, 0xF0),  // thumbBorderActive
         };
     }
     return ThemePalette{
-        RGB(0xF7, 0xF8, 0xFA),  // bg
+        RGB(0xF4, 0xF5, 0xF8),  // bg
         RGB(0xFF, 0xFF, 0xFF),  // panel
-        RGB(0xEE, 0xF0, 0xF4),  // input
-        RGB(0xD5, 0xD9, 0xE0),  // border
+        RGB(0xEC, 0xEE, 0xF2),  // input
+        RGB(0xCF, 0xD4, 0xDC),  // border
         RGB(0x8C, 0x95, 0xA4),  // borderHover
-        RGB(0x1D, 0x1F, 0x23),  // text
+        RGB(0x1B, 0x1D, 0x22),  // text
         RGB(0x00, 0x00, 0x00),  // textHover
-        RGB(0x66, 0x6C, 0x76),  // textMuted
+        RGB(0x52, 0x58, 0x64),  // textMuted
         RGB(0x1F, 0x6F, 0xEB),  // accent
-        RGB(0x17, 0x5C, 0xC7),  // accentHover
+        RGB(0x19, 0x5F, 0xD0),  // accentHover
         RGB(0xFF, 0xFF, 0xFF),  // accentText
-        RGB(0xDC, 0xE8, 0xFA),  // rowSelected
+        RGB(0xE0, 0xEC, 0xFC),  // rowSelected
         RGB(0xFF, 0xFF, 0xFF),  // thumbBorder
-        RGB(0x1D, 0x1F, 0x23),  // thumbBorderActive
+        RGB(0x1B, 0x1D, 0x22),  // thumbBorderActive
     };
 }
 
@@ -425,7 +393,7 @@ struct LayoutMetrics {
     int WindowW() const { return S(720); }
     int WindowH() const { return S(560); }
     int NavW() const { return S(160); }
-    int FooterH() const { return S(52); }
+    int FooterH() const { return S(48); }
 
     int PageHeaderH() const { return S(36); }
     int GroupHeaderH() const { return S(26); }
@@ -448,24 +416,24 @@ struct LayoutMetrics {
 
     int SegItemW() const { return S(96); }
     int SegLangItemW() const { return S(84); }
-    int SegItemH() const { return S(21); }
+    int SegItemH() const { return S(24); }
 
     int NavItemH() const { return S(28); }
 
     int FooterBtnW() const { return S(80); }
-    int FooterBtnH() const { return S(24); }
+    int FooterBtnH() const { return S(26); }
     int FooterBtnGap() const { return S(6); }
 
-    int ToolbarH() const { return S(30); }
+    int ToolbarH() const { return S(32); }
     int ToolBtnW() const { return S(62); }
-    int ToolBtnH() const { return S(22); }
+    int ToolBtnH() const { return S(24); }
     int TableRowH() const { return S(22); }
     int TableHeaderH() const { return S(22); }
     int TableNameColW() const { return S(170); }
     int TableColorColW() const { return S(50); }  // Fits 18px swatch + unclipped "颜色"/"Color" header
     int TableSwatchSize() const { return S(16); }
     int ScrollbarW() const { return S(8); }
-    int BodyScrollbarW() const { return kMaxInt(4, S(6)); }
+    int BodyScrollbarW() const { return S(8); }
 };
 
 struct TableLayout {
@@ -1073,13 +1041,12 @@ struct DialogState {
             int sbReserve = 0;
             if (layout.bodyHasScrollbar) {
                 const int sbW = m.BodyScrollbarW();
-                const int sbMargin = m.S(3);
-                sbReserve = sbW + sbMargin + m.S(3);
+                sbReserve = sbW + m.S(2);
                 layout.bodyScrollTrackRect = RECT{
-                    layout.bodyRect.right - sbMargin - sbW,
-                    layout.bodyRect.top + m.S(4),
-                    layout.bodyRect.right - sbMargin,
-                    layout.bodyRect.bottom - m.S(4),
+                    layout.bodyRect.right - sbW,
+                    layout.bodyRect.top,
+                    layout.bodyRect.right,
+                    layout.bodyRect.bottom,
                 };
                 int trackH = kMaxInt(1, layout.bodyScrollTrackRect.bottom - layout.bodyScrollTrackRect.top);
                 int minThumb = kMinInt(m.S(20), trackH);
@@ -1088,9 +1055,9 @@ struct DialogState {
                 int maxScroll = kMaxInt(1, MaxBodyScroll());
                 int thumbTop = layout.bodyScrollTrackRect.top + MulDiv(trackH - thumbH, bodyScrollY, maxScroll);
                 layout.bodyScrollThumbRect = RECT{
-                    layout.bodyScrollTrackRect.left,
+                    layout.bodyScrollTrackRect.left + 1,
                     thumbTop,
-                    layout.bodyScrollTrackRect.right,
+                    layout.bodyScrollTrackRect.right - 1,
                     thumbTop + thumbH,
                 };
             }
@@ -1140,13 +1107,15 @@ struct DialogState {
                         case RowKind::Segmented: {
                             bool threeWay = (row.field == FieldId::Language || row.field == FieldId::ThemeMode);
                             int count = threeWay ? 3 : 2;
-                            int sw = threeWay ? m.SegLangItemW() : m.SegItemW();
+                            int availW = kMaxInt(count * m.S(40), innerR - ctrlX);
+                            int sw = kMinInt(threeWay ? m.SegLangItemW() : m.SegItemW(), (availW + count - 1) / count);
                             int sh = m.SegItemH();
                             int sy = y + (rowH - sh) / 2;
                             g.segCount = count;
                             for (int s = 0; s < count; ++s) {
                                 int sx = ctrlX + s * (sw - 1);
-                                g.segRects[s] = RECT{sx, sy, sx + sw, sy + sh};
+                                int sr = kMinInt(innerR, sx + sw);
+                                g.segRects[s] = RECT{sx, sy, sr, sy + sh};
                             }
                             g.controlRect = RECT{g.segRects[0].left, sy, g.segRects[count - 1].right, sy + sh};
                             break;
@@ -1347,30 +1316,36 @@ struct DialogState {
 };
 
 // ============================================================================
-// LAYER 3: Rendering (Double-Buffered GDI + Targeted GDI+ Anti-Aliasing)
+// LAYER 3: Rendering (Double-Buffered GDI + Lightweight SSAA Checkmark)
 // ============================================================================
-
-inline Gdiplus::Color ToGpColor(COLORREF c, BYTE alpha = 255) {
-    return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
-}
 
 void FillSolidRect(HDC hdc, const RECT& rc, COLORREF color) {
     if (rc.right <= rc.left || rc.bottom <= rc.top) return;
-    ScopedBrush br(CreateSolidBrush(color));
+    HBRUSH br = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    SetDCBrushColor(hdc, color);
     FillRect(hdc, &rc, br);
 }
 
 void DrawRectBorder1px(HDC hdc, const RECT& rc, COLORREF color) {
     if (rc.right <= rc.left || rc.bottom <= rc.top) return;
-    ScopedPen pen(CreatePen(PS_SOLID, 1, color));
-    HGDIOBJ oldPen = SelectObject(hdc, pen);
-    HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
-    SelectObject(hdc, oldBr);
-    SelectObject(hdc, oldPen);
+    HBRUSH br = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    SetDCBrushColor(hdc, color);
+    FrameRect(hdc, &rc, br);
 }
 
 void DrawLine1px(HDC hdc, int x1, int y1, int x2, int y2, COLORREF color) {
+    if (x1 == x2) {
+        int top = kMinInt(y1, y2);
+        int bot = kMaxInt(y1, y2);
+        FillSolidRect(hdc, RECT{x1, top, x1 + 1, bot}, color);
+        return;
+    }
+    if (y1 == y2) {
+        int left = kMinInt(x1, x2);
+        int right = kMaxInt(x1, x2);
+        FillSolidRect(hdc, RECT{left, y1, right, y1 + 1}, color);
+        return;
+    }
     ScopedPen pen(CreatePen(PS_SOLID, 1, color));
     HGDIOBJ oldPen = SelectObject(hdc, pen);
     MoveToEx(hdc, x1, y1, nullptr);
@@ -1383,43 +1358,107 @@ void DrawTextClipped(HDC hdc, HFONT font, COLORREF color, const wchar_t* text, i
     HGDIOBJ oldFont = SelectObject(hdc, font);
     SetTextColor(hdc, color);
     RECT copy = rc;
-    DrawTextW(hdc, text, len, &copy, flags);
+    DrawTextW(hdc, text, len, &copy, flags | DT_NOPREFIX);
     SelectObject(hdc, oldFont);
 }
 
-void DrawCheckboxControl(HDC hdc, Gdiplus::Graphics& g, const DialogState& st,
+float DistPointToSegmentSq(float px, float py, float ax, float ay, float bx, float by) {
+    const float dx = bx - ax;
+    const float dy = by - ay;
+    const float len2 = dx * dx + dy * dy;
+    float t = (len2 > 1e-6f) ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0.0f;
+    if (t < 0.0f) t = 0.0f;
+    else if (t > 1.0f) t = 1.0f;
+    const float cx = ax + t * dx;
+    const float cy = ay + t * dy;
+    const float ex = px - cx;
+    const float ey = py - cy;
+    return ex * ex + ey * ey;
+}
+
+void DrawCheckmarkAA(HDC hdc, const RECT& box, float strokeW, COLORREF col) {
+    const int w = box.right - box.left;
+    const int h = box.bottom - box.top;
+    if (w <= 2 || h <= 2) return;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    uint32_t* bits = nullptr;
+    ScopedDC memDc(CreateCompatibleDC(hdc));
+    ScopedBitmap bmp(CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&bits), nullptr, 0));
+    if (!memDc || !bmp || !bits) return;
+    HGDIOBJ oldBmp = SelectObject(memDc, bmp);
+
+    const float fw = static_cast<float>(w);
+    const float fh = static_cast<float>(h);
+    const float x0 = fw * 0.22f, y0 = fh * 0.52f;
+    const float x1 = fw * 0.42f, y1 = fh * 0.72f;
+    const float x2 = fw * 0.78f, y2 = fh * 0.28f;
+    const float halfW = strokeW * 0.5f;
+    const float halfW2 = halfW * halfW;
+
+    const float cr = static_cast<float>(GetRValue(col));
+    const float cg = static_cast<float>(GetGValue(col));
+    const float cb = static_cast<float>(GetBValue(col));
+
+    for (int py = 0; py < h; ++py) {
+        uint32_t* row = bits + py * w;
+        for (int px = 0; px < w; ++px) {
+            int hits = 0;
+            for (int sy = 0; sy < 4; ++sy) {
+                const float fy = static_cast<float>(py) + (static_cast<float>(sy) + 0.5f) * 0.25f;
+                for (int sx = 0; sx < 4; ++sx) {
+                    const float fx = static_cast<float>(px) + (static_cast<float>(sx) + 0.5f) * 0.25f;
+                    const float d1 = DistPointToSegmentSq(fx, fy, x0, y0, x1, y1);
+                    const float d2 = DistPointToSegmentSq(fx, fy, x1, y1, x2, y2);
+                    if (d1 <= halfW2 || d2 <= halfW2) ++hits;
+                }
+            }
+            if (hits == 0) {
+                row[px] = 0;
+                continue;
+            }
+            const float a = static_cast<float>(hits) / 16.0f;
+            const BYTE ba = static_cast<BYTE>(kClampInt(static_cast<int>(a * 255.0f + 0.5f), 0, 255));
+            const BYTE br = static_cast<BYTE>(kClampInt(static_cast<int>(cr * a + 0.5f), 0, ba));
+            const BYTE bg = static_cast<BYTE>(kClampInt(static_cast<int>(cg * a + 0.5f), 0, ba));
+            const BYTE bb = static_cast<BYTE>(kClampInt(static_cast<int>(cb * a + 0.5f), 0, ba));
+            row[px] = (static_cast<uint32_t>(ba) << 24) |
+                      (static_cast<uint32_t>(br) << 16) |
+                      (static_cast<uint32_t>(bg) << 8)  |
+                       static_cast<uint32_t>(bb);
+        }
+    }
+
+    BLENDFUNCTION bf{};
+    bf.BlendOp = AC_SRC_OVER;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    AlphaBlend(hdc, box.left, box.top, w, h, memDc, 0, 0, w, h, bf);
+    SelectObject(memDc, oldBmp);
+}
+
+void DrawCheckboxControl(HDC hdc, const DialogState& st,
                          const RECT& box, bool checked, bool hovered) {
     const auto& pal = st.pal;
     if (checked) {
         FillSolidRect(hdc, box, hovered ? pal.accentHover : pal.accent);
-        DrawRectBorder1px(hdc, box, hovered ? pal.textHover : pal.accent);
-
-        // Anti-aliased 2px white checkmark (diagonal strokes via GDI+)
-        const float x = static_cast<float>(box.left);
-        const float y = static_cast<float>(box.top);
-        const float w = static_cast<float>(box.right - box.left);
-        const float h = static_cast<float>(box.bottom - box.top);
-
-        Gdiplus::PointF pts[3] = {
-            {x + w * 0.22f, y + h * 0.52f},
-            {x + w * 0.42f, y + h * 0.72f},
-            {x + w * 0.78f, y + h * 0.28f},
-        };
+        DrawRectBorder1px(hdc, box, hovered ? pal.accentHover : pal.accent);
         float strokeW = (st.m.Sf(2.0f) < 1.8f) ? 1.8f : st.m.Sf(2.0f);
-        Gdiplus::Pen pen(ToGpColor(pal.accentText), strokeW);
-        pen.SetStartCap(Gdiplus::LineCapSquare);
-        pen.SetEndCap(Gdiplus::LineCapSquare);
-        pen.SetLineJoin(Gdiplus::LineJoinMiter);
-
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.DrawLines(&pen, pts, 3);
+        DrawCheckmarkAA(hdc, box, strokeW, pal.accentText);
     } else {
         FillSolidRect(hdc, box, pal.input);
         DrawRectBorder1px(hdc, box, hovered ? pal.accent : pal.border);
     }
 }
 
-void DrawSliderControl(Gdiplus::Graphics& g, const DialogState& st,
+void DrawSliderControl(HDC hdc, const DialogState& st,
                        const RECT& rc, int val, int minVal, int maxVal,
                        bool hovered, bool dragging) {
     const auto& pal = st.pal;
@@ -1427,41 +1466,33 @@ void DrawSliderControl(Gdiplus::Graphics& g, const DialogState& st,
     const int halfThumb = thumbSz / 2;
     const int trackH = st.m.SliderTrackH();
 
-    const float trackL = static_cast<float>(rc.left + halfThumb);
-    const float trackR = static_cast<float>(rc.right - halfThumb);
-    const float cy = static_cast<float>(rc.top + rc.bottom) * 0.5f;
-    const float trackTop = cy - static_cast<float>(trackH) * 0.5f;
+    const int trackL = rc.left + halfThumb;
+    const int trackR = rc.right - halfThumb;
+    const int cy = (rc.top + rc.bottom) / 2;
+    const int trackTop = cy - trackH / 2;
+    const int trackBot = trackTop + trackH;
 
     float ratio = 0.0f;
     if (maxVal > minVal) {
         ratio = static_cast<float>(kClampInt(val, minVal, maxVal) - minVal) /
                 static_cast<float>(maxVal - minVal);
     }
-    const float thumbCx = trackL + ratio * (trackR - trackL);
+    const int thumbCx = trackL + static_cast<int>(std::lround(ratio * static_cast<float>(trackR - trackL)));
 
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    // Unfilled track (crisp integer-snapped sharp rectangle)
+    FillSolidRect(hdc, RECT{trackL, trackTop, trackR, trackBot}, pal.border);
 
-    // Unfilled track (sharp square ends, #3A3A42 in dark mode)
-    Gdiplus::SolidBrush unfilledBr(ToGpColor(pal.border));
-    g.FillRectangle(&unfilledBr, trackL, trackTop, trackR - trackL, static_cast<float>(trackH));
-
-    // Filled track (sharp square ends, accent)
-    float fillW = thumbCx - trackL;
-    if (fillW > 0.0f) {
-        Gdiplus::SolidBrush filledBr(ToGpColor(pal.accent));
-        g.FillRectangle(&filledBr, trackL, trackTop, fillW, static_cast<float>(trackH));
+    // Filled track
+    if (thumbCx > trackL) {
+        FillSolidRect(hdc, RECT{trackL, trackTop, thumbCx, trackBot}, pal.accent);
     }
 
-    // 10px square thumb (accent fill + 1px border)
-    const float tx = thumbCx - static_cast<float>(thumbSz) * 0.5f;
-    const float ty = cy - static_cast<float>(thumbSz) * 0.5f;
-    Gdiplus::SolidBrush thumbBr(ToGpColor((hovered || dragging) ? pal.accentHover : pal.accent));
-    g.FillRectangle(&thumbBr, tx, ty, static_cast<float>(thumbSz), static_cast<float>(thumbSz));
-
-    Gdiplus::Pen thumbPen(ToGpColor((hovered || dragging) ? pal.thumbBorderActive : pal.thumbBorder), 1.0f);
-    g.DrawRectangle(&thumbPen, tx + 0.5f, ty + 0.5f,
-                    static_cast<float>(thumbSz) - 1.0f, static_cast<float>(thumbSz) - 1.0f);
+    // Crisp square thumb (accent fill + 1px border)
+    const int tx = thumbCx - halfThumb;
+    const int ty = cy - halfThumb;
+    RECT thumbRc{tx, ty, tx + thumbSz, ty + thumbSz};
+    FillSolidRect(hdc, thumbRc, (hovered || dragging) ? pal.accentHover : pal.accent);
+    DrawRectBorder1px(hdc, thumbRc, (hovered || dragging) ? pal.thumbBorderActive : pal.thumbBorder);
 }
 
 void DrawButtonFlat(HDC hdc, const DialogState& st, const RECT& rc, const wchar_t* label,
@@ -1476,9 +1507,9 @@ void DrawButtonFlat(HDC hdc, const DialogState& st, const RECT& rc, const wchar_
         bd = pal.border;
         fg = pal.textMuted;
     } else if (primary) {
-        bg = isPressed ? (st.darkMode ? RGB(0x30, 0x74, 0xD6) : RGB(0x14, 0x52, 0xB8))
+        bg = isPressed ? (st.darkMode ? RGB(0x3B, 0x87, 0xEB) : RGB(0x16, 0x52, 0xB5))
            : hovered   ? pal.accentHover : pal.accent;
-        bd = hovered ? pal.textHover : bg;
+        bd = hovered ? pal.accentHover : bg;
         fg = pal.accentText;
     } else {
         bg = isPressed ? pal.input : (hovered ? pal.input : pal.panel);
@@ -1519,16 +1550,13 @@ void DrawSidebar(HDC hdc, const DialogState& st) {
     }
 }
 
-void DrawSettingsBody(HDC hdc, Gdiplus::Graphics& g, const DialogState& st) {
+void DrawSettingsBody(HDC hdc, const DialogState& st) {
     const auto& pal = st.pal;
     const RECT& bodyRc = st.layout.bodyRect;
     if (bodyRc.right <= bodyRc.left || bodyRc.bottom <= bodyRc.top) return;
 
     int savedDc = SaveDC(hdc);
     IntersectClipRect(hdc, bodyRc.left, bodyRc.top, bodyRc.right, bodyRc.bottom);
-    Gdiplus::GraphicsState gpState = g.Save();
-    g.SetClip(Gdiplus::Rect(bodyRc.left, bodyRc.top,
-                            bodyRc.right - bodyRc.left, bodyRc.bottom - bodyRc.top));
 
     const int rowCount = kMinInt(static_cast<int>(st.rows.size()), static_cast<int>(st.rowGeoms.size()));
     for (int i = 0; i < rowCount; ++i) {
@@ -1555,7 +1583,7 @@ void DrawSettingsBody(HDC hdc, Gdiplus::Graphics& g, const DialogState& st) {
         switch (row.kind) {
             case RowKind::Checkbox: {
                 bool val = GetBoolField(st.draft, row.field);
-                DrawCheckboxControl(hdc, g, st, rg.controlRect, val, ctrlHover);
+                DrawCheckboxControl(hdc, st, rg.controlRect, val, ctrlHover);
                 const wchar_t* stateStr = ss::i18n::T(val ? L"cfg.enabled" : L"cfg.disabled");
                 COLORREF valColor = ctrlHover ? pal.text : pal.textMuted;
                 DrawTextClipped(hdc, st.fonts.small, valColor, stateStr, -1, rg.valueRect,
@@ -1597,7 +1625,7 @@ void DrawSettingsBody(HDC hdc, Gdiplus::Graphics& g, const DialogState& st) {
 
             case RowKind::Slider: {
                 int val = GetIntField(st.draft, row.field);
-                DrawSliderControl(g, st, rg.controlRect, val, row.minVal, row.maxVal, ctrlHover, isDragging);
+                DrawSliderControl(hdc, st, rg.controlRect, val, row.minVal, row.maxVal, ctrlHover, isDragging);
 
                 wchar_t numBuf[32]{};
                 if (row.showSign && val > 0) {
@@ -1682,18 +1710,15 @@ void DrawSettingsBody(HDC hdc, Gdiplus::Graphics& g, const DialogState& st) {
                     rg.rowRect.right, rg.rowRect.bottom - 1, pal.border);
     }
 
-    // Thin 6px dark scrollbar without arrows on the right edge of the body
+    // Unified 8px sharp scrollbar matching the File Classes table scrollbar
     if (st.layout.bodyHasScrollbar) {
-        COLORREF trackCol = st.darkMode ? RGB(0x22, 0x22, 0x26) : RGB(0xE8, 0xEA, 0xEE);
+        FillSolidRect(hdc, st.layout.bodyScrollTrackRect, pal.panel);
+        DrawLine1px(hdc, st.layout.bodyScrollTrackRect.left, st.layout.bodyScrollTrackRect.top,
+                    st.layout.bodyScrollTrackRect.left, st.layout.bodyScrollTrackRect.bottom, pal.border);
         bool thumbHot = st.draggingBodyScroll || st.hover.kind == HitKind::BodyScrollThumb;
-        COLORREF thumbCol = thumbHot
-            ? pal.borderHover
-            : (st.darkMode ? RGB(0x4C, 0x4C, 0x56) : RGB(0xB4, 0xBA, 0xC4));
-        FillSolidRect(hdc, st.layout.bodyScrollTrackRect, trackCol);
-        FillSolidRect(hdc, st.layout.bodyScrollThumbRect, thumbCol);
+        FillSolidRect(hdc, st.layout.bodyScrollThumbRect, thumbHot ? pal.borderHover : pal.border);
     }
 
-    g.Restore(gpState);
     if (savedDc) RestoreDC(hdc, savedDc);
 }
 
@@ -1923,14 +1948,11 @@ void PaintDialog(HWND hwnd, const DialogState& st) {
     DrawLine1px(memDC, st.layout.pageTitleRect.left, st.layout.pageTitleRect.bottom,
                 st.layout.pageTitleRect.right, st.layout.pageTitleRect.bottom, st.pal.border);
 
-    // Content body (scoped Gdiplus::Graphics destroyed before Footer / BitBlt / DeleteDC)
-    {
-        Gdiplus::Graphics gp(memDC);
-        if (st.activeTab != TabId::FileClasses) {
-            DrawSettingsBody(memDC, gp, st);
-        } else {
-            DrawFileClassesBody(memDC, st);
-        }
+    // Content body
+    if (st.activeTab != TabId::FileClasses) {
+        DrawSettingsBody(memDC, st);
+    } else {
+        DrawFileClassesBody(memDC, st);
     }
 
     // Footer drawn after body so nothing can ever overlap the footer bar
@@ -2495,9 +2517,6 @@ POINT ComputeCenteredOrigin(HWND owner, int winW, int winH) {
 }  // namespace
 
 bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode) {
-    GdiplusSession gdiplus;
-    (void)gdiplus;
-
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     constexpr const wchar_t* kClassName = L"NeoSnifferConfigDialogCompact";
 
@@ -2532,12 +2551,20 @@ bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode) {
     state.customColors.fill(RGB(0x4C, 0x9A, 0xFF));
     state.rows = BuildRowsForTab(state.activeTab);
 
-    const int winW = state.m.WindowW();
-    const int winH = state.m.WindowH();
-    POINT origin = ComputeCenteredOrigin(owner, winW, winH);
-
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     const DWORD exStyle = WS_EX_DLGMODALFRAME;
+
+    RECT wr{0, 0, state.m.WindowW(), state.m.WindowH()};
+    using FnAdjustDpi = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    auto fnAdjust = std::bit_cast<FnAdjustDpi>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi"));
+    if (fnAdjust) {
+        fnAdjust(&wr, style, FALSE, exStyle, static_cast<UINT>(state.m.dpi));
+    } else {
+        AdjustWindowRectEx(&wr, style, FALSE, exStyle);
+    }
+    const int winW = wr.right - wr.left;
+    const int winH = wr.bottom - wr.top;
+    POINT origin = ComputeCenteredOrigin(owner, winW, winH);
 
     const bool hasOwner = (owner != nullptr && IsWindow(owner));
     const bool ownerWasEnabled = hasOwner && (IsWindowEnabled(owner) != FALSE);

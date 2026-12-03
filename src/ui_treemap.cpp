@@ -34,7 +34,6 @@ inline T MaxVal(T a, T b) { return (a > b) ? a : b; }
 template <typename T>
 inline T ClampVal(T v, T lo, T hi) { return (v < lo) ? lo : ((v > hi) ? hi : v); }
 
-inline double AbsD(double v) { return (v < 0.0) ? -v : v; }
 
 inline int FloorInt(double v)
 {
@@ -1130,65 +1129,7 @@ inline void DrawFractionalInnerStroke(HDC dc, const RECT& r, COLORREF color,
     }
 }
 
-// 4x4 超采样抗锯齿标签角标圆点
-inline void DrawTagDotAA(HDC dc, int dstX, int dstY, int dia, COLORREF fillCol, COLORREF rimCol)
-{
-    int surfSize = dia + 2;
-    GdiCache& cache = GetGdiCache();
-    if (!cache.EnsureScratch(surfSize, surfSize)) return;
-
-    double cx = 0.5 * static_cast<double>(surfSize);
-    double cy = 0.5 * static_cast<double>(surfSize);
-    double rFill = 0.5 * static_cast<double>(dia) - 0.55;
-    double rRim  = 0.5 * static_cast<double>(dia) + 0.35;
-    double rFill2 = rFill * rFill;
-    double rRim2  = rRim * rRim;
-
-    double fr = GetRValue(fillCol), fg = GetGValue(fillCol), fb = GetBValue(fillCol);
-    double rr = GetRValue(rimCol),  rg = GetGValue(rimCol),  rb = GetBValue(rimCol);
-
-    for (int y = 0; y < surfSize; ++y) {
-        uint32_t* row = cache.scratchBits + y * cache.scratchW;
-        for (int x = 0; x < surfSize; ++x) {
-            int inFill = 0;
-            int inRim  = 0;
-            for (int sy = 0; sy < 4; ++sy) {
-                double py = static_cast<double>(y) + (sy + 0.5) * 0.25 - cy;
-                for (int sx = 0; sx < 4; ++sx) {
-                    double px = static_cast<double>(x) + (sx + 0.5) * 0.25 - cx;
-                    double d2 = px * px + py * py;
-                    if (d2 <= rFill2)     ++inFill;
-                    else if (d2 <= rRim2) ++inRim;
-                }
-            }
-            int total = inFill + inRim;
-            if (total == 0) {
-                row[x] = 0;
-                continue;
-            }
-            double a  = static_cast<double>(total) / 16.0;
-            double wf = static_cast<double>(inFill) / static_cast<double>(total);
-            double wr = 1.0 - wf;
-            BYTE ba = ClampByte(RoundInt(a * 255.0));
-            BYTE br = MinVal(ba, ClampByte(RoundInt((fr * wf + rr * wr) * a)));
-            BYTE bg = MinVal(ba, ClampByte(RoundInt((fg * wf + rg * wr) * a)));
-            BYTE bb = MinVal(ba, ClampByte(RoundInt((fb * wf + rb * wr) * a)));
-            row[x] = (static_cast<uint32_t>(ba) << 24) |
-                     (static_cast<uint32_t>(br) << 16) |
-                     (static_cast<uint32_t>(bg) << 8)  |
-                      static_cast<uint32_t>(bb);
-        }
-    }
-
-    BLENDFUNCTION bf{};
-    bf.BlendOp             = AC_SRC_OVER;
-    bf.BlendFlags          = 0;
-    bf.SourceConstantAlpha = 255;
-    bf.AlphaFormat         = AC_SRC_ALPHA;
-    AlphaBlend(dc, dstX - 1, dstY - 1, surfSize, surfSize,
-               cache.scratchDc, 0, 0, surfSize, surfSize, bf);
-}
-
+// 锐利直角标签角标（GDI 与 Direct2D 像素级一致）
 inline COLORREF TagBadgeColor(int tag)
 {
     switch (tag) {
@@ -1279,100 +1220,54 @@ inline RenderScratch& GetRenderScratch()
 }
 
 // ============================================================================
-// Tooltip 卡片 SDF 圆角 + 柔和阴影渲染 + 时间/年龄格式化
+// Tooltip 路径中间省略 + 时间/年龄格式化
 // ============================================================================
 
-inline double SdRoundBox(double px, double py, double cx, double cy,
-                         double hx, double hy, double r)
+inline std::wstring TruncateMiddlePath(HDC dc, HFONT font, const wchar_t* value, int length, int maxW)
 {
-    double dx = AbsD(px - cx) - (hx - r);
-    double dy = AbsD(py - cy) - (hy - r);
-    double ox = MaxVal(dx, 0.0);
-    double oy = MaxVal(dy, 0.0);
-    double outDist = (ox > 0.0 && oy > 0.0) ? SqrtD(ox * ox + oy * oy) : (ox + oy);
-    double inDist  = MinVal(MaxVal(dx, dy), 0.0);
-    return outDist + inDist - r;
-}
+    if (!value || length <= 0) return {};
+    std::wstring s(value, static_cast<size_t>(length));
+    if (maxW <= 0 || !dc || !font) return s;
 
-inline void DrawTooltipCardSurface(HDC dc, const RECT& cardRect, int radiusPx,
-                                   int borderPx, int shadowPx,
-                                   COLORREF bgCol, COLORREF borderCol, bool dark)
-{
-    int cardW = RectW(cardRect);
-    int cardH = RectH(cardRect);
-    if (cardW <= 0 || cardH <= 0) return;
+    HGDIOBJ old = SelectObject(dc, font);
+    auto measureW = [&](const std::wstring& txt) -> int {
+        SIZE sz{};
+        if (txt.empty() || !GetTextExtentPoint32W(dc, txt.c_str(), static_cast<int>(txt.size()), &sz))
+            return 0;
+        return static_cast<int>(sz.cx);
+    };
 
-    int pad = shadowPx + 3;
-    int surfW = cardW + pad * 2;
-    int surfH = cardH + pad * 2;
-
-    GdiCache& cache = GetGdiCache();
-    if (!cache.EnsureScratch(surfW, surfH)) {
-        FillRectSolid(dc, cardRect, bgCol);
-        DrawSolidFrame(dc, cardRect, borderCol, borderPx);
-        return;
+    if (measureW(s) <= maxW) {
+        SelectObject(dc, old);
+        return s;
     }
 
-    double cx = static_cast<double>(pad) + 0.5 * static_cast<double>(cardW);
-    double cy = static_cast<double>(pad) + 0.5 * static_cast<double>(cardH);
-    double hx = 0.5 * static_cast<double>(cardW);
-    double hy = 0.5 * static_cast<double>(cardH);
-    double rad = MinVal(static_cast<double>(radiusPx), MinVal(hx, hy));
-    double bPx = static_cast<double>(MaxVal(1, borderPx));
-
-    double shOffY = static_cast<double>(MaxVal(1, shadowPx));
-    double shSpread = static_cast<double>(shadowPx) + 2.5;
-    double shMaxAlpha = dark ? 0.42 : 0.22;
-
-    double bgR = GetRValue(bgCol), bgG = GetGValue(bgCol), bgB = GetBValue(bgCol);
-    double bdR = GetRValue(borderCol), bdG = GetGValue(borderCol), bdB = GetBValue(borderCol);
-
-    for (int y = 0; y < surfH; ++y) {
-        uint32_t* row = cache.scratchBits + y * cache.scratchW;
-        double py = static_cast<double>(y) + 0.5;
-        for (int x = 0; x < surfW; ++x) {
-            double px = static_cast<double>(x) + 0.5;
-
-            double sdCard = SdRoundBox(px, py, cx, cy, hx, hy, rad);
-            double cardA = ClampVal(0.5 - sdCard, 0.0, 1.0);
-
-            double sdSh = SdRoundBox(px, py, cx, cy + shOffY, hx, hy, rad);
-            double shA = 0.0;
-            if (sdSh < shSpread) {
-                double t = ClampVal(1.0 - MaxVal(sdSh, 0.0) / shSpread, 0.0, 1.0);
-                shA = shMaxAlpha * t * t;
+    size_t lastSlash = s.find_last_of(L"\\/");
+    std::wstring tail = (lastSlash != std::wstring::npos && lastSlash + 1 < s.size())
+        ? s.substr(lastSlash)
+        : s.substr(s.size() > 16 ? s.size() - 16 : 0);
+    std::wstring prefix;
+    size_t firstSlash = s.find_first_of(L"\\/");
+    if (firstSlash != std::wstring::npos && firstSlash < lastSlash) {
+        prefix = s.substr(0, firstSlash + 1);
+    }
+    std::wstring cand = prefix + L"…" + tail;
+    if (measureW(cand) <= maxW) {
+        size_t p = prefix.size();
+        while (p < lastSlash) {
+            size_t next = s.find_first_of(L"\\/", p);
+            if (next == std::wstring::npos || next >= lastSlash) break;
+            std::wstring grow = s.substr(0, next + 1) + L"…" + tail;
+            if (measureW(grow) <= maxW) {
+                cand = std::move(grow);
+                p = next + 1;
+            } else {
+                break;
             }
-
-            if (cardA <= 0.0 && shA <= 0.0) {
-                row[x] = 0;
-                continue;
-            }
-
-            double borderMix = ClampVal(sdCard + bPx + 0.5, 0.0, 1.0);
-            double cr = bgR * (1.0 - borderMix) + bdR * borderMix;
-            double cg = bgG * (1.0 - borderMix) + bdG * borderMix;
-            double cb = bgB * (1.0 - borderMix) + bdB * borderMix;
-
-            double outA = cardA + shA * (1.0 - cardA);
-            BYTE ba = ClampByte(RoundInt(outA * 255.0));
-            BYTE br = MinVal(ba, ClampByte(RoundInt(cr * cardA)));
-            BYTE bg = MinVal(ba, ClampByte(RoundInt(cg * cardA)));
-            BYTE bb = MinVal(ba, ClampByte(RoundInt(cb * cardA)));
-
-            row[x] = (static_cast<uint32_t>(ba) << 24) |
-                     (static_cast<uint32_t>(br) << 16) |
-                     (static_cast<uint32_t>(bg) << 8)  |
-                      static_cast<uint32_t>(bb);
         }
     }
-
-    BLENDFUNCTION bf{};
-    bf.BlendOp             = AC_SRC_OVER;
-    bf.BlendFlags          = 0;
-    bf.SourceConstantAlpha = 255;
-    bf.AlphaFormat         = AC_SRC_ALPHA;
-    AlphaBlend(dc, cardRect.left - pad, cardRect.top - pad, surfW, surfH,
-               cache.scratchDc, 0, 0, surfW, surfH, bf);
+    SelectObject(dc, old);
+    return cand;
 }
 
 inline void AppendPaddedNum(std::wstring& out, unsigned int val, int width)
@@ -1644,49 +1539,37 @@ struct TreemapPaint
 
     void Tag(int x, int y, int diameter, COLORREF color, COLORREF rim)
     {
-        if (!target) {
-            DrawTagDotAA(dc, x, y, diameter, color, rim);
-            return;
+        RECT outer{ x, y, x + diameter, y + diameter };
+        Fill(outer, rim);
+        if (diameter > 2) {
+            RECT inner{ x + 1, y + 1, x + diameter - 1, y + diameter - 1 };
+            Fill(inner, color);
         }
-        float radius = diameter / 2.0f;
-        auto center = D2D1::Point2F(x + radius, y + radius);
-        target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        SetBrush(rim);
-        target->FillEllipse(D2D1::Ellipse(center, radius, radius), brush);
-        SetBrush(color);
-        target->FillEllipse(D2D1::Ellipse(center, radius - 1, radius - 1), brush);
-        target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
     }
 
-    void TooltipSurface(const RECT& r, int radius, int border, int shadow,
-                        COLORREF background, COLORREF outline, bool dark)
+    void TooltipSurface(const RECT& r, int border, int shadow,
+                        COLORREF background, COLORREF outline, COLORREF accentBar,
+                        int accentW, bool dark)
     {
-        if (!target) {
-            DrawTooltipCardSurface(dc, r, radius, border, shadow, background, outline, dark);
-            return;
-        }
-        target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        auto rect = FloatRect(r);
-        // Layered soft elevation shadow matching GDI's feathered SDF shadow
-        const float spreads[3] = { shadow * 2.2f, shadow * 1.3f, shadow * 0.6f };
-        const BYTE alphas[3]   = { static_cast<BYTE>(dark ? 28 : 12),
-                                   static_cast<BYTE>(dark ? 42 : 18),
-                                   static_cast<BYTE>(dark ? 54 : 24) };
+        // Sharp 0px precision card with identical 3-step elevation shadow in both GDI and Direct2D
+        const int pads[3]   = { shadow * 2, shadow, MaxVal(1, shadow / 2) };
+        const int offYs[3]  = { shadow * 2, shadow, MaxVal(1, shadow / 2) };
+        const BYTE alphas[3] = { static_cast<BYTE>(dark ? 22 : 10),
+                                 static_cast<BYTE>(dark ? 34 : 16),
+                                 static_cast<BYTE>(dark ? 48 : 22) };
         for (int s = 0; s < 3; ++s) {
-            float sp = spreads[s];
-            auto sr = D2D1::RectF(rect.left - sp * 0.6f, rect.top + sp * 0.5f,
-                                  rect.right + sp * 0.6f, rect.bottom + sp * 1.25f);
-            SetBrush(RGB(0, 0, 0), alphas[s]);
-            target->FillRoundedRectangle(D2D1::RoundedRect(sr, radius + sp * 0.35f, radius + sp * 0.35f), brush);
+            int p = pads[s];
+            int oy = offYs[s];
+            RECT sr{ r.left - p / 2, r.top + oy, r.right + p, r.bottom + oy + p / 2 };
+            FillAlpha(sr, RGB(0, 0, 0), alphas[s]);
         }
-        SetBrush(outline);
-        target->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush);
-        auto inner = D2D1::RectF(rect.left + border, rect.top + border,
-                                rect.right - border, rect.bottom - border);
-        float innerRadius = static_cast<float>(MaxVal(0, radius - border));
-        SetBrush(background);
-        target->FillRoundedRectangle(D2D1::RoundedRect(inner, innerRadius, innerRadius), brush);
-        target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        Fill(r, outline);
+        RECT inner{ r.left + border, r.top + border, r.right - border, r.bottom - border };
+        Fill(inner, background);
+        if (accentW > 0) {
+            RECT bar{ inner.left, inner.top, MinVal(inner.right, inner.left + accentW), inner.bottom };
+            Fill(bar, accentBar);
+        }
     }
 
     void Font(HFONT value)
@@ -1722,21 +1605,23 @@ struct TreemapPaint
         format->SetParagraphAlignment(flags & DT_VCENTER ? DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             : DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         SetBrush(textColor);
-        // Preserve the tail of long paths in the tooltip.
+
         if (flags & DT_PATH_ELLIPSIS) {
-            DWRITE_TRIMMING trim{};
-            ComPtr<IDWriteInlineObject> sign;
+            std::wstring clipped = TruncateMiddlePath(dc, font, value, length, RectW(r));
+            target->DrawText(clipped.c_str(), static_cast<UINT32>(clipped.size()), format, FloatRect(r), brush,
+                             D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_GDI_CLASSIC);
+            return;
+        }
+        if (!(flags & DT_END_ELLIPSIS)) {
+            DWRITE_TRIMMING prev{};
             IDWriteInlineObject* rawSign = nullptr;
-            format->GetTrimming(&trim, &rawSign);
-            sign.reset(rawSign);
-            trim.delimiter = L'\\';
-            trim.delimiterCount = 1;
-            if (sign) format->SetTrimming(&trim, sign.get());
+            format->GetTrimming(&prev, &rawSign);
+            ComPtr<IDWriteInlineObject> sign(rawSign);
+            DWRITE_TRIMMING none{ DWRITE_TRIMMING_GRANULARITY_NONE, 0, 0 };
+            format->SetTrimming(&none, nullptr);
             target->DrawText(value, length, format, FloatRect(r), brush,
                              D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_GDI_CLASSIC);
-            trim.delimiter = 0;
-            trim.delimiterCount = 0;
-            if (sign) format->SetTrimming(&trim, sign.get());
+            format->SetTrimming(&prev, sign.get());
             return;
         }
         target->DrawText(value, length, format, FloatRect(r), brush,
@@ -2153,9 +2038,9 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::Tree& t
     const int gap12      = ScalePx(3, dpi);
     const int gap23      = ScalePx(6, dpi);
     const int gap34      = ScalePx(3, dpi);
-    const int radiusPx   = ScalePx(6, dpi);
     const int borderPx   = MaxVal(1, ScalePx(1, dpi));
     const int shadowPx   = MaxVal(1, ScalePx(2, dpi));
+    const int accentBarW = MaxVal(2, ScalePx(2, dpi));
     const int offX       = ScalePx(14, dpi);
     const int offY       = ScalePx(18, dpi);
 
@@ -2175,7 +2060,7 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::Tree& t
     int w4 = MeasureTextWidth(paint.dc, cache.fontTipBody,  line4);
 
     int contentW = MaxVal(MaxVal(w1, w2), MaxVal(w3, w4));
-    int cardW = ClampVal(contentW + padX * 2, MinVal(ScalePx(180, dpi), maxCardW), maxCardW);
+    int cardW = ClampVal(contentW + padX * 2 + accentBarW, MinVal(ScalePx(180, dpi), maxCardW), maxCardW);
 
     int cardH = padY * 2 + cache.hTipTitle;
     if (!line2.empty()) cardH += gap12 + cache.hTipBody;
@@ -2197,20 +2082,25 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::Tree& t
     RECT cardRect{ x, y, x + cardW, y + cardH };
 
     COLORREF panelBg = style.dark
-        ? BlendColor(style.bg, RGB(0x2A, 0x2C, 0x35), 0.78)
-        : BlendColor(style.bg, RGB(0xFF, 0xFF, 0xFF), 0.88);
+        ? RGB(0x22, 0x22, 0x28)
+        : RGB(0xFF, 0xFF, 0xFF);
     COLORREF panelBorder = style.dark
-        ? BlendColor(panelBg, RGB(0xFF, 0xFF, 0xFF), 0.16)
-        : BlendColor(panelBg, RGB(0x00, 0x00, 0x00), 0.16);
+        ? RGB(0x4A, 0x4A, 0x57)
+        : RGB(0xB4, 0xBB, 0xC6);
     COLORREF titleCol = style.text;
     if (ContrastRatio(titleCol, panelBg) < 4.5) {
         titleCol = style.dark ? RGB(0xF4, 0xF4, 0xF7) : RGB(0x16, 0x18, 0x1E);
     }
+    COLORREF dimCol = style.textDim;
+    if (ContrastRatio(dimCol, panelBg) < 4.0) {
+        dimCol = style.dark ? RGB(0xB0, 0xB4, 0xBE) : RGB(0x4A, 0x50, 0x5C);
+    }
+    COLORREF accentCol = showTagDot ? TagBadgeColor(tag) : style.accent;
 
-    paint.TooltipSurface(cardRect, radiusPx, borderPx, shadowPx,
-                           panelBg, panelBorder, style.dark);
+    paint.TooltipSurface(cardRect, borderPx, shadowPx,
+                         panelBg, panelBorder, accentCol, accentBarW, style.dark);
 
-    int textL = cardRect.left + padX;
+    int textL = cardRect.left + padX + accentBarW;
     int textR = cardRect.right - padX;
     int curY  = cardRect.top + padY;
 
@@ -2230,7 +2120,7 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::Tree& t
     if (!line2.empty()) {
         curY += gap12;
         RECT r2{ textL, curY, textR, curY + cache.hTipBody };
-        paint.TextColor(style.textDim);
+        paint.TextColor(dimCol);
         paint.Text(line2.c_str(), static_cast<int>(line2.size()), r2,
                   DT_LEFT | DT_TOP | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_END_ELLIPSIS | DT_NOPREFIX);
         curY += cache.hTipBody;
@@ -2246,7 +2136,7 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::Tree& t
     if (!line4.empty()) {
         curY += gap34;
         RECT r4{ textL, curY, textR, curY + cache.hTipBody };
-        paint.TextColor(style.textDim);
+        paint.TextColor(dimCol);
         paint.Text(line4.c_str(), static_cast<int>(line4.size()), r4,
                   DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
@@ -2589,8 +2479,10 @@ TreemapPresent TreemapRenderer::Draw(HWND canvas, HDC metrics, HWND view, const 
     target_->BeginDraw();
     target_->SetTransform(D2D1::Matrix3x2F::Translation(-static_cast<float>(area.left),
                                                        -static_cast<float>(area.top)));
+    target_->PushAxisAlignedClip(FloatRect(area), D2D1_ANTIALIAS_MODE_ALIASED);
     TreemapPaint paint{ metrics, target_, brush_ };
     PaintFrame(paint, view, area, tree, boxes, style, overlay);
+    target_->PopAxisAlignedClip();
     if (FAILED(target_->EndDraw())) {
         Reset();
         return TreemapPresent::Fallback;
