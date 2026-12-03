@@ -10,7 +10,7 @@ This document covers the local build matrix, automated verification suites, GUI 
 
 ## Build Commands
 
-All builds are driven by [build.ps1](../build.ps1) with `-std=c++20 -O2 -municode -static -Wall -Wextra`:
+All builds are driven by [build.ps1](../build.ps1) with `-std=c++20 -municode -static -ffunction-sections -fdata-sections -fmerge-all-constants -fno-rtti -fno-exceptions -flto=thin -Wl,--gc-sections -Wl,--icf=all -Wl,--strip-all` (`-O2` for hot scanner/core/treemap units, `-Os` for UI/config/i18n units; pass `-Symbols` to keep debug symbols and disable LTO stripping):
 
 ```powershell
 # Build x64 GUI + MCP server -> out\NeoSniffer.exe, out\NeoSniffer.Mcp.exe
@@ -18,6 +18,9 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64
 
 # Build x64 + compile and run unit tests -> out\mfttest.exe
 powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Test
+
+# Build x64 + create portable release archive -> out\NeoSniffer-<ver>-win-x64.zip
+powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Package
 
 # Cross-compile ARM64 binaries -> out\arm64\NeoSniffer.exe, out\arm64\NeoSniffer.Mcp.exe
 powershell -ExecutionPolicy Bypass -File build.ps1 -Target arm64
@@ -52,7 +55,7 @@ powershell -ExecutionPolicy Bypass -File test\ui_smoke.ps1 -Lifecycle
 ```
 
 Coverage:
-- **Baseline mode:** Start page (`StartupMs`, DPI, working set), all 5 Settings dialog tabs, Direct2D dark-mode treemap, folder drill-down + breadcrumb bar, filter `Enter` submission (`*.mkv`), empty filter state, narrow window compact toolbar, Light theme toggle, `proportions = +30` layout containment, and English + GDI fallback rendering.
+- **Baseline mode:** Start page (`StartupMs`, DPI, working set) in Dark & Light themes, all 5 Settings dialog tabs (Dark & Light Appearance), dropdown File menu with selection highlight, About dialog, active loading/scanning state panel, Direct2D dark-mode treemap & tooltip, folder drill-down + breadcrumb bar, filter `Enter` submission (`*.mkv`), empty filter state, narrow window compact toolbar, Light theme toggle, `proportions = +30` layout containment, and English + GDI fallback rendering & tooltip parity.
 - **`-Lifecycle` mode:** Opens 3 views simultaneously (Unicode deep directory, sample folder, and a generated 180,000-file `.du` snapshot), verifies UI responsiveness (`SendMessageTimeout` <= 500 ms), middle-clicks a background tab without switching the active view, tests rapid `Refresh` → `Stop` × 2 cancellation (ensuring cancelled scan does not publish results) → `Retry` → close while scanning, and runs 60 drill-in/back navigation cycles under both Direct2D and forced GDI while sampling Private MiB, OS handles, GDI handles, and USER handles to `resources.csv`.
 
 ### 3. MCP Protocol Smoke (`test/mcp_smoke.ps1`)
@@ -91,5 +94,5 @@ Note: CI currently runs x64 build + `mfttest.exe`. ARM64 cross-compilation, `tes
 Explicitly report when changes affect these areas and real-hardware checks could not be run:
 - **Real NTFS volumes (elevated `$MFT`):** Large production volumes, fragmented `$MFT` with `$ATTRIBUTE_LIST`, WOF-compressed OS files, and native 4Kn sector drives (unit tests use synthetic records).
 - **Unusual paths:** Network UNC shares (`\\server\share\sub`), mounted volume folders, and paths exceeding `MAX_PATH`.
-- **Multi-monitor mixed DPI:** Dragging the main window, Settings, Log, and Help windows between 100% / 150% / 200% displays (`About` dialog does not handle `WM_DPICHANGED`).
+- **Multi-monitor mixed DPI:** Dragging the main window, Settings, Log, Help, and About windows between 100% / 150% / 200% displays.
 - **OS integration & elevation:** UAC accept/decline on `Always run as administrator` and `Restart as Admin`, live Windows theme change (`WM_SETTINGCHANGE`), and Explorer right-click shell integration across folders, folder backgrounds, and drives.

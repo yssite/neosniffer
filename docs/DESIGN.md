@@ -50,7 +50,7 @@ Every view tab transitions cleanly through explicit states rendered either on th
 
 | State | Trigger | UI Representation |
 |---|---|---|
-| **Scanning / Loading** | `v->scanning == true` | Centered panel with target path, live file/folder/byte counters (scans only), indeterminate progress bar, and **Stop Scan** button (switches to stop-requested text once cancelled). Toolbar Refresh swaps to Stop. |
+| **Scanning / Loading** | `v->scanning == true` | Centered panel with 13 pt title, 10 pt live file/folder/byte counters (scans only), smooth 60 FPS cubic-eased sharp indeterminate progress bar, and sharp **Stop Scan** button (switches to stop-requested text once cancelled). Toolbar Refresh swaps to Stop. |
 | **Cancelled** | Scan stopped before completion | Centered **Scan cancelled** panel with **Rescan** button; cancelled workers never publish partial treemap results. |
 | **Failed** | Inaccessible scan target or invalid/truncated snapshot | Centered **Scan failed** / **Could not open snapshot** panel with diagnostic detail and **Rescan** button (scans only). |
 | **Empty Filter Match** | Active filter yields no matching nodes | Centered **No files match the current filter** panel showing the filter expression and a **Clear Filter** button. |
@@ -63,9 +63,10 @@ Every view tab transitions cleanly through explicit states rendered either on th
 - **Nested containers:** Folders reserve a darkened top header band and inner child-well padding; deeper nesting lifts lightness smoothly according to `levelContrast` (`0..50`) and strengthens seams according to `borderContrast` (`0..50`). Label text dynamically blends for WCAG contrast (`>= 4.75:1` primary, `>= 3.8:1` secondary).
 - **Color modes (`Ctrl+T`):** `File Classes` (default) colors files by extension group (`Video/Movies`, `Executables/System files`, `Archives/Disk images`, `Pictures/Images`, `Audio/Music`, customizable in Settings); `Flat Colors` uses the uniform file color.
 - **Proportions bias (`-60..+60`):** Applied inside `SquarifyLayout`'s virtual aspect space so tiles bias taller/wider without ever overflowing or clipping outside the viewport.
-- **Compact toolbar:** Toolbar buttons show icons + labels at normal width and compact gracefully to icon-only mode in narrow windows; detail level displays live inside `[ − | N | + ]`.
-- **Per-Monitor V2 DPI:** Main window, Start page, views, Settings, Log, and Help windows scale dynamically via `WM_DPICHANGED` and `GetDpiForWindow`.
-- **Theme synchronization:** Supports `System` (default, reads `HKCU\...\Personalize\AppsUseLightTheme` and responds to `WM_SETTINGCHANGE` `ImmersiveColorSet`), `Dark`, and `Light`. Applies DWM dark title bar/caption/border attributes (`20`/`19`, `34`, `35`, `36`) and custom-draws menu bar, popups, toolbar, tabs, status bar, tooltips, and dialogs.
+- **Unified sharp precision language:** All chrome, menus, popup selections, toolbar controls, tabs, filter chips, state buttons, Settings controls, treemap tooltips, and tag badges use crisp `0 px` square geometry with 1 px structural borders, a harmonized cool-neutral Dark/Light surface hierarchy, and `DWMWCP_DONOTROUND` window framing — matching the rectangular treemap viewport with zero rounded-rect aliasing artifacts.
+- **Compact toolbar:** Toolbar buttons (`36 px` bar / `26 px` controls at 96 DPI) show icons + labels at normal width and compact gracefully to icon-only mode in narrow windows; detail level displays live inside `[ − | N | + ]` at matching height.
+- **Per-Monitor V2 DPI:** Main window, Start page, views, Settings, Log, Help, and About windows scale dynamically via `WM_DPICHANGED` and `GetDpiForWindow`.
+- **Theme synchronization:** Supports `System` (default, reads `HKCU\...\Personalize\AppsUseLightTheme` and responds to `WM_SETTINGCHANGE` `ImmersiveColorSet`), `Dark`, and `Light`. Applies DWM dark title bar/corner/caption/border attributes (`20`/`19`, `33`, `34`, `35`, `36`) and custom-draws menu bar, popups, toolbar, tabs, status bar, tooltips, and dialogs.
 
 ## Navigation & Interaction Summary
 
