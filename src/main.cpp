@@ -122,21 +122,37 @@ static bool HasGlyph(wchar_t ch, HFONT font)
 // ---------------------------------------------------------------- theme
 struct Palette
 {
-    COLORREF bg = RGB(0x1E, 0x1E, 0x1E);
-    COLORREF panel = RGB(0x25, 0x25, 0x26);
-    COLORREF panelAlt = RGB(0x2D, 0x2D, 0x30);
-    COLORREF border = RGB(0x3F, 0x3F, 0x46);
-    COLORREF text = RGB(0xE6, 0xE6, 0xE6);
-    COLORREF textDim = RGB(0x9A, 0x9A, 0xA0);
+    COLORREF bg = RGB(0x1B, 0x1B, 0x1F);
+    COLORREF panel = RGB(0x22, 0x22, 0x27);
+    COLORREF panelAlt = RGB(0x2A, 0x2A, 0x31);
+    COLORREF inputBg = RGB(0x2A, 0x2A, 0x31);
+    COLORREF hoverBg = RGB(0x31, 0x31, 0x3A);
+    COLORREF pressedBg = RGB(0x26, 0x26, 0x2E);
+    COLORREF border = RGB(0x39, 0x39, 0x43);
+    COLORREF borderStrong = RGB(0x4A, 0x4A, 0x57);
+    COLORREF text = RGB(0xEC, 0xEC, 0xF0);
+    COLORREF textDim = RGB(0xA8, 0xAA, 0xB4);
+    COLORREF textDisabled = RGB(0x62, 0x64, 0x70);
     COLORREF accent = RGB(0x4C, 0x9A, 0xFF);
-    COLORREF canvas = RGB(0x18, 0x18, 0x1A);
+    COLORREF accentHover = RGB(0x66, 0xA9, 0xFF);
+    COLORREF accentPressed = RGB(0x3B, 0x87, 0xEB);
+    COLORREF accentTint = RGB(0x1D, 0x30, 0x48);
+    COLORREF accentTintHover = RGB(0x24, 0x3C, 0x5B);
+    COLORREF accentBorder = RGB(0x35, 0x66, 0xA3);
+    COLORREF dangerBg = RGB(0x35, 0x1D, 0x21);
+    COLORREF dangerHover = RGB(0x46, 0x24, 0x29);
+    COLORREF dangerPressed = RGB(0x2C, 0x17, 0x1B);
+    COLORREF dangerBorder = RGB(0x9E, 0x3E, 0x48);
+    COLORREF dangerText = RGB(0xF3, 0xB7, 0xBE);
+    COLORREF canvas = RGB(0x16, 0x16, 0x1A);
     bool dark = true;
 };
 
 static Palette g_pal;
 static AppConfig g_cfg;
 static bool g_treemapDirect2D = true;
-static HFONT g_fontUI = nullptr, g_fontUIBold = nullptr, g_fontMono = nullptr, g_fontSmall = nullptr;
+static HFONT g_fontUI = nullptr, g_fontUIBold = nullptr, g_fontTitle = nullptr, g_fontBody = nullptr;
+static HFONT g_fontMono = nullptr, g_fontSmall = nullptr;
 static HBRUSH g_editBrush = nullptr;
 static COLORREF g_editBrushColor = CLR_INVALID;
 static HBRUSH g_viewerBrush = nullptr;
@@ -192,6 +208,8 @@ static void CleanupGlobalGdi()
     auto delObj = [](auto& h) { if (h) { DeleteObject(h); h = nullptr; } };
     delObj(g_fontUI);
     delObj(g_fontUIBold);
+    delObj(g_fontTitle);
+    delObj(g_fontBody);
     delObj(g_fontMono);
     delObj(g_fontSmall);
     delObj(g_fontIcon);
@@ -208,35 +226,65 @@ static void InitTheme(bool dark)
     g_pal.dark = dark;
     if (dark)
     {
-        g_pal.bg = RGB(0x1E, 0x1E, 0x1E);
-        g_pal.panel = RGB(0x25, 0x25, 0x26);
-        g_pal.panelAlt = RGB(0x2D, 0x2D, 0x30);
-        g_pal.border = RGB(0x3F, 0x3F, 0x46);
-        g_pal.text = RGB(0xE6, 0xE6, 0xE6);
-        g_pal.textDim = RGB(0x9A, 0x9A, 0xA0);
+        g_pal.bg = RGB(0x1B, 0x1B, 0x1F);
+        g_pal.panel = RGB(0x22, 0x22, 0x27);
+        g_pal.panelAlt = RGB(0x2A, 0x2A, 0x31);
+        g_pal.inputBg = RGB(0x2A, 0x2A, 0x31);
+        g_pal.hoverBg = RGB(0x31, 0x31, 0x3A);
+        g_pal.pressedBg = RGB(0x26, 0x26, 0x2E);
+        g_pal.border = RGB(0x39, 0x39, 0x43);
+        g_pal.borderStrong = RGB(0x4A, 0x4A, 0x57);
+        g_pal.text = RGB(0xEC, 0xEC, 0xF0);
+        g_pal.textDim = RGB(0xA8, 0xAA, 0xB4);
+        g_pal.textDisabled = RGB(0x62, 0x64, 0x70);
         g_pal.accent = RGB(0x4C, 0x9A, 0xFF);
-        g_pal.canvas = RGB(0x18, 0x18, 0x1A);
+        g_pal.accentHover = RGB(0x66, 0xA9, 0xFF);
+        g_pal.accentPressed = RGB(0x3B, 0x87, 0xEB);
+        g_pal.accentTint = RGB(0x1D, 0x30, 0x48);
+        g_pal.accentTintHover = RGB(0x24, 0x3C, 0x5B);
+        g_pal.accentBorder = RGB(0x35, 0x66, 0xA3);
+        g_pal.dangerBg = RGB(0x35, 0x1D, 0x21);
+        g_pal.dangerHover = RGB(0x46, 0x24, 0x29);
+        g_pal.dangerPressed = RGB(0x2C, 0x17, 0x1B);
+        g_pal.dangerBorder = RGB(0x9E, 0x3E, 0x48);
+        g_pal.dangerText = RGB(0xF3, 0xB7, 0xBE);
+        g_pal.canvas = RGB(0x16, 0x16, 0x1A);
     }
     else
     {
-        g_pal.bg = RGB(0xF5, 0xF6, 0xF8);
+        g_pal.bg = RGB(0xF4, 0xF5, 0xF8);
         g_pal.panel = RGB(0xFF, 0xFF, 0xFF);
-        g_pal.panelAlt = RGB(0xEC, 0xEE, 0xF1);
-        g_pal.border = RGB(0xC9, 0xCD, 0xD3);
-        g_pal.text = RGB(0x1E, 0x1E, 0x1E);
-        g_pal.textDim = RGB(0x6B, 0x70, 0x76);
+        g_pal.panelAlt = RGB(0xEC, 0xEE, 0xF2);
+        g_pal.inputBg = RGB(0xFF, 0xFF, 0xFF);
+        g_pal.hoverBg = RGB(0xE3, 0xE6, 0xEC);
+        g_pal.pressedBg = RGB(0xD7, 0xDC, 0xE5);
+        g_pal.border = RGB(0xCF, 0xD4, 0xDC);
+        g_pal.borderStrong = RGB(0xB4, 0xBB, 0xC6);
+        g_pal.text = RGB(0x1B, 0x1D, 0x22);
+        g_pal.textDim = RGB(0x52, 0x58, 0x64);
+        g_pal.textDisabled = RGB(0x9B, 0xA2, 0xAE);
         g_pal.accent = RGB(0x1F, 0x6F, 0xEB);
-        g_pal.canvas = RGB(0xE8, 0xEA, 0xEE);
+        g_pal.accentHover = RGB(0x19, 0x5F, 0xD0);
+        g_pal.accentPressed = RGB(0x16, 0x52, 0xB5);
+        g_pal.accentTint = RGB(0xE0, 0xEC, 0xFC);
+        g_pal.accentTintHover = RGB(0xCF, 0xE2, 0xFB);
+        g_pal.accentBorder = RGB(0x7A, 0xAA, 0xF0);
+        g_pal.dangerBg = RGB(0xFC, 0xEC, 0xEE);
+        g_pal.dangerHover = RGB(0xF9, 0xDA, 0xDF);
+        g_pal.dangerPressed = RGB(0xF4, 0xC7, 0xCE);
+        g_pal.dangerBorder = RGB(0xD6, 0x6B, 0x75);
+        g_pal.dangerText = RGB(0xA1, 0x24, 0x30);
+        g_pal.canvas = RGB(0xE6, 0xE8, 0xEE);
     }
 }
 
 static void RebuildFonts()
 {
-    auto mk = [](int pt, bool bold, const wchar_t* face)
+    auto mkHalfPt = [](int halfPt, int weight, const wchar_t* face)
     {
         LOGFONTW lf{};
-        lf.lfHeight = -MulDiv(pt, g_dpi, 72);
-        lf.lfWeight = bold ? FW_SEMIBOLD : FW_NORMAL;
+        lf.lfHeight = -MulDiv(halfPt, g_dpi, 144);
+        lf.lfWeight = weight;
         lf.lfCharSet = DEFAULT_CHARSET;
         lf.lfQuality = CLEARTYPE_QUALITY;
         wcsncpy_s(lf.lfFaceName, face, _TRUNCATE);
@@ -244,12 +292,16 @@ static void RebuildFonts()
     };
     if (g_fontUI) DeleteObject(g_fontUI);
     if (g_fontUIBold) DeleteObject(g_fontUIBold);
+    if (g_fontTitle) DeleteObject(g_fontTitle);
+    if (g_fontBody) DeleteObject(g_fontBody);
     if (g_fontMono) DeleteObject(g_fontMono);
     if (g_fontSmall) DeleteObject(g_fontSmall);
-    g_fontUI = mk(9, false, L"Segoe UI");
-    g_fontUIBold = mk(9, true, L"Segoe UI");
-    g_fontMono = mk(10, false, L"Consolas");
-    g_fontSmall = mk(8, false, L"Segoe UI");
+    g_fontUI = mkHalfPt(18, FW_NORMAL, L"Segoe UI");        // 9 pt
+    g_fontUIBold = mkHalfPt(18, FW_SEMIBOLD, L"Segoe UI");  // 9 pt semibold
+    g_fontTitle = mkHalfPt(26, FW_SEMIBOLD, L"Segoe UI");   // 13 pt semibold
+    g_fontBody = mkHalfPt(20, FW_NORMAL, L"Segoe UI");      // 10 pt
+    g_fontMono = mkHalfPt(20, FW_NORMAL, L"Consolas");      // 10 pt
+    g_fontSmall = mkHalfPt(17, FW_NORMAL, L"Segoe UI");     // 8.5 pt
     if (g_fontIcon) { DeleteObject(g_fontIcon); g_fontIcon = nullptr; }
     if (g_hasIconFont)
     {
@@ -280,23 +332,11 @@ static void Frame(HDC dc, const RECT& r, COLORREF c)
     FrameRect(dc, &r, b);
 }
 
-static void FillRoundRect(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border, bool drawBorder)
+static void FillFrame(HDC dc, const RECT& r, COLORREF fill, COLORREF border, bool drawBorder)
 {
-    HBRUSH br = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, drawBorder ? border : fill);
-    if (!br || !pen)
-    {
-        if (br) DeleteObject(br);
-        if (pen) DeleteObject(pen);
-        return;
-    }
-    HGDIOBJ oldBr = SelectObject(dc, br);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
-    SelectObject(dc, oldBr);
-    SelectObject(dc, oldPen);
-    DeleteObject(br);
-    DeleteObject(pen);
+    if (r.right <= r.left || r.bottom <= r.top) return;
+    Fill(dc, r, fill);
+    if (drawBorder) Frame(dc, r, border);
 }
 
 static void TextAt(HDC dc, const std::wstring& s, RECT r, COLORREF c, HFONT f, UINT fmt = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
@@ -310,8 +350,8 @@ static void TextAt(HDC dc, const std::wstring& s, RECT r, COLORREF c, HFONT f, U
 
 
 // ---------------------------------------------------------------- window chrome (DWM)
-// DWMWA_USE_IMMERSIVE_DARK_MODE 20/19, DWMWA_BORDER_COLOR 34,
-// DWMWA_CAPTION_COLOR 35, DWMWA_TEXT_COLOR 36  (Windows 11; older builds ignore them)
+// DWMWA_USE_IMMERSIVE_DARK_MODE 20/19, DWMWA_WINDOW_CORNER_PREFERENCE 33,
+// DWMWA_BORDER_COLOR 34, DWMWA_CAPTION_COLOR 35, DWMWA_TEXT_COLOR 36
 static void ApplyDwmChrome(HWND hwnd)
 {
     if (!hwnd) return;
@@ -319,8 +359,11 @@ static void ApplyDwmChrome(HWND hwnd)
     if (FAILED(DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark))))
         DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
 
-    COLORREF border = g_pal.dark ? g_pal.panel : g_pal.border;
-    COLORREF caption = g_pal.dark ? RGB(0x1A, 0x1A, 0x1D) : RGB(0xF2, 0xF4, 0xF8);
+    DWORD cornerPref = 1; // DWMWCP_DONOTROUND
+    DwmSetWindowAttribute(hwnd, 33, &cornerPref, sizeof(cornerPref));
+
+    COLORREF border = g_pal.border;
+    COLORREF caption = g_pal.dark ? RGB(0x18, 0x18, 0x1C) : RGB(0xEC, 0xEE, 0xF2);
     COLORREF text = g_pal.text;
     DwmSetWindowAttribute(hwnd, 34, &border, sizeof(border));
     DwmSetWindowAttribute(hwnd, 35, &caption, sizeof(caption));
@@ -552,7 +595,7 @@ static bool CanStopScan(const ViewState* v)
     return v && v->scanning && v->scanJob && !v->scanJob->progress.CancellationRequested();
 }
 
-static int ViewCanvasTop(const ViewState* v) { return v->filterVisible ? S(68) : S(30); }
+static int ViewCanvasTop(const ViewState* v) { return v->filterVisible ? S(66) : S(30); }
 
 static bool ViewHasTreemapContent(const ViewState* v)
 {
@@ -607,7 +650,7 @@ static void PositionFilterEdit(ViewState* v, int clientW)
     int boxL = S(58);
     int boxR = std::max(boxL + S(80), clientW - S(124));
     int editH = S(18);
-    int editY = S(7) + (S(26) - editH) / 2;
+    int editY = S(5) + (S(26) - editH) / 2;
     SetWindowPos(v->editFilter, nullptr, boxL + S(6), editY,
                  std::max(S(40), boxR - boxL - S(12)), editH, SWP_NOZORDER);
 }
@@ -739,30 +782,29 @@ static void DrawViewButton(HDC dc, const RECT& r, const std::wstring& label,
     COLORREF bg, border, fg;
     if (danger)
     {
-        bg = pressed ? (g_pal.dark ? RGB(0x7F, 0x1D, 0x1D) : RGB(0xB9, 0x1C, 0x1C))
-           : hover   ? (g_pal.dark ? RGB(0xB9, 0x1C, 0x1C) : RGB(0xDC, 0x26, 0x26))
-                     : (g_pal.dark ? RGB(0x4C, 0x1D, 0x24) : RGB(0xFD, 0xE8, 0xE8));
-        border = g_pal.dark ? RGB(0xEF, 0x44, 0x44) : RGB(0xDC, 0x26, 0x26);
-        fg = (hover || pressed) ? RGB(255, 255, 255)
-           : (g_pal.dark ? RGB(0xFC, 0xA5, 0xA5) : RGB(0xB9, 0x1C, 0x1C));
+        bg = pressed ? g_pal.dangerPressed
+           : hover   ? g_pal.dangerHover
+                     : g_pal.dangerBg;
+        border = g_pal.dangerBorder;
+        fg = (hover || pressed) ? (g_pal.dark ? RGB(255, 255, 255) : g_pal.dangerText) : g_pal.dangerText;
     }
     else if (primary)
     {
-        bg = pressed ? (g_pal.dark ? RGB(0x30, 0x74, 0xD6) : RGB(0x14, 0x52, 0xB8))
-           : hover   ? (g_pal.dark ? RGB(0x66, 0xAA, 0xFF) : RGB(0x17, 0x5C, 0xC7))
+        bg = pressed ? g_pal.accentPressed
+           : hover   ? g_pal.accentHover
                      : g_pal.accent;
-        border = hover ? g_pal.text : bg;
+        border = hover ? g_pal.accentHover : bg;
         fg = RGB(255, 255, 255);
     }
     else
     {
-        bg = pressed ? (g_pal.dark ? RGB(0x28, 0x28, 0x2D) : RGB(0xD8, 0xDC, 0xE4))
-           : hover   ? g_pal.panelAlt
+        bg = pressed ? g_pal.pressedBg
+           : hover   ? g_pal.hoverBg
                      : g_pal.panel;
         border = hover ? g_pal.accent : g_pal.border;
         fg = hover ? g_pal.text : g_pal.textDim;
     }
-    FillRoundRect(dc, r, S(3), bg, border, true);
+    FillFrame(dc, r, bg, border, true);
     TextAt(dc, label, r, fg, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
@@ -795,31 +837,30 @@ static void DrawView(ViewState* v, HDC target, RECT rc)
     // ---- filter row (hidden by default; toggled from toolbar / Ctrl+L)
     if (v->filterVisible)
     {
-        RECT barBg{ 0, 0, W, S(38) };
+        RECT barBg{ 0, 0, W, S(36) };
         Fill(mem, barBg, g_pal.panel);
-        Fill(mem, RECT{ 0, S(37), W, S(38) }, g_pal.border);
+        Fill(mem, RECT{ 0, S(35), W, S(36) }, g_pal.border);
 
-        TextAt(mem, T(L"view.filter_label"), RECT{ S(10), S(6), S(52), S(32) }, g_pal.textDim, g_fontUI,
+        TextAt(mem, T(L"view.filter_label"), RECT{ S(10), S(5), S(52), S(31) }, g_pal.textDim, g_fontUI,
                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
         int boxL = S(58);
         int boxR = std::max(boxL + S(80), W - S(124));
-        v->rcFilterEditBox = RECT{ boxL, S(6), boxR, S(32) };
-        COLORREF editBg = g_pal.dark ? RGB(0x2D, 0x2D, 0x32) : RGB(0xFF, 0xFF, 0xFF);
-        FillRoundRect(mem, v->rcFilterEditBox, S(3), editBg,
-                      v->filterFocused ? g_pal.accent : g_pal.border, true);
+        v->rcFilterEditBox = RECT{ boxL, S(5), boxR, S(31) };
+        FillFrame(mem, v->rcFilterEditBox, g_pal.inputBg,
+                  v->filterFocused ? g_pal.accent : g_pal.border, true);
 
-        v->rcFilterApply = RECT{ boxR + S(6), S(6), boxR + S(74), S(32) };
+        v->rcFilterApply = RECT{ boxR + S(6), S(5), boxR + S(74), S(31) };
         DrawViewButton(mem, v->rcFilterApply, T(L"view.filter_btn"), true,
                        v->filterHoverBtn == 1, v->filterPressBtn == 1);
 
-        v->rcFilterClear = RECT{ boxR + S(80), S(6), std::min(W - S(8), boxR + S(112)), S(32) };
+        v->rcFilterClear = RECT{ boxR + S(80), S(5), std::min(W - S(8), boxR + S(112)), S(31) };
         DrawViewButton(mem, v->rcFilterClear, L"×", false,
                        v->filterHoverBtn == 2, v->filterPressBtn == 2);
     }
 
     // ---- breadcrumb + focus size + active filter pill
-    int crumbTop = v->filterVisible ? S(39) : S(2);
+    int crumbTop = v->filterVisible ? S(37) : S(2);
     int crumbBot = crumbTop + S(26);
     int rightEdge = W - S(10);
 
@@ -854,13 +895,14 @@ static void DrawView(ViewState* v, HDC target, RECT rc)
             if (rightEdge - pillW > S(140))
             {
                 RECT pillRc{ rightEdge - pillW, crumbTop + S(3), rightEdge, crumbBot - S(3) };
-                COLORREF pillBg = g_pal.dark ? RGB(0x1E, 0x33, 0x4D) : RGB(0xDE, 0xEB, 0xFC);
-                COLORREF pillBd = g_pal.dark ? RGB(0x2F, 0x5E, 0x99) : RGB(0x88, 0xB5, 0xF2);
-                FillRoundRect(mem, pillRc, S(3), pillBg, pillBd, true);
+                FillFrame(mem, pillRc, g_pal.accentTint, g_pal.accentBorder, true);
                 RECT pTxtRc{ pillRc.left + S(6), pillRc.top, pillRc.right - closeW, pillRc.bottom };
                 TextAt(mem, pillTxt, pTxtRc, g_pal.accent, g_fontSmall,
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 v->rcFilterPillClear = RECT{ pillRc.right - closeW, pillRc.top, pillRc.right, pillRc.bottom };
+                Fill(mem, RECT{ v->rcFilterPillClear.left, pillRc.top + 1, v->rcFilterPillClear.left + 1, pillRc.bottom - 1 }, g_pal.accentBorder);
+                if (v->filterHoverBtn == 3)
+                    Fill(mem, RECT{ v->rcFilterPillClear.left + 1, pillRc.top + 1, pillRc.right - 1, pillRc.bottom - 1 }, g_pal.accentTintHover);
                 COLORREF xCol = (v->filterHoverBtn == 3) ? g_pal.text : g_pal.accent;
                 TextAt(mem, L"×", v->rcFilterPillClear, xCol, g_fontSmall,
                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -938,7 +980,7 @@ static void DrawView(ViewState* v, HDC target, RECT rc)
                 int hitIdx = (int)v->crumbHits.size();
                 bool hot = segs[i].clickable && (hitIdx == v->crumbHoverIdx);
                 if (hot)
-                    FillRoundRect(mem, r, S(3), g_pal.panelAlt, g_pal.border, false);
+                    FillFrame(mem, r, g_pal.hoverBg, g_pal.border, false);
                 COLORREF fg = isLast ? g_pal.text : (hot ? g_pal.accent : g_pal.textDim);
                 HFONT f = isLast ? g_fontUIBold : g_fontSmall;
                 RECT tr{ r.left + S(4), r.top, std::max(r.left + S(4), r.right - S(4)), r.bottom };
@@ -1426,7 +1468,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_CTLCOLOREDIT:
         {
             HDC dc = (HDC)wp;
-            COLORREF bg = g_pal.dark ? RGB(0x2D, 0x2D, 0x32) : RGB(0xFF, 0xFF, 0xFF);
+            COLORREF bg = g_pal.inputBg;
             SetTextColor(dc, g_pal.text);
             SetBkColor(dc, bg);
             return (LRESULT)GetEditBrush(bg);
@@ -1912,7 +1954,7 @@ static void DrawStart(HDC target, const RECT& rc)
     HGDIOBJ oldBmp = SelectObject(dc, bmp);
 
     int rowH = S(34);
-    int totalH = S(74) + S(26) + (int)g_driveRows.size() * (rowH + 1) + S(14) + S(30);
+    int totalH = S(82) + S(26) + (int)g_driveRows.size() * (rowH + 1) + S(14) + S(28);
     if (!g_isElevated && !g_cfg.hideAdminHint)
         totalH += S(16) + S(58);
     totalH += S(20);
@@ -1925,13 +1967,13 @@ static void DrawStart(HDC target, const RECT& rc)
 
     Fill(dc, rc, g_pal.bg);
     TextAt(dc, T(L"start.title"),
-           RECT{ S(22), S(14) - g_startScrollY, rightEdge, S(38) - g_startScrollY },
-           g_pal.text, g_fontUIBold);
+           RECT{ S(20), S(16) - g_startScrollY, rightEdge, S(42) - g_startScrollY },
+           g_pal.text, g_fontTitle);
     TextAt(dc, T(L"start.hint"),
-           RECT{ S(22), S(38) - g_startScrollY, rightEdge, S(58) - g_startScrollY },
-           g_pal.textDim, g_fontSmall);
+           RECT{ S(20), S(44) - g_startScrollY, rightEdge, S(64) - g_startScrollY },
+           g_pal.textDim, g_fontBody);
 
-    int listTop = S(68) - g_startScrollY;
+    int listTop = S(76) - g_startScrollY;
     RECT hdr{ S(20), listTop, rightEdge, listTop + S(26) };
     Fill(dc, hdr, g_pal.panelAlt);
     Frame(dc, RECT{ hdr.left, hdr.bottom - 1, hdr.right, hdr.bottom }, g_pal.border);
@@ -1964,13 +2006,12 @@ static void DrawStart(HDC target, const RECT& rc)
             bool hovered  = ((int)i == g_startHover);
             if (selected)
             {
-                COLORREF selBg = g_pal.dark ? RGB(0x21, 0x32, 0x4A) : RGB(0xE3, 0xEE, 0xFC);
-                Fill(dc, r, selBg);
+                Fill(dc, r, g_pal.accentTint);
                 Fill(dc, RECT{ r.left, r.top, r.left + S(2), r.bottom }, g_pal.accent);
             }
             else if (hovered)
             {
-                Fill(dc, r, g_pal.panelAlt);
+                Fill(dc, r, g_pal.hoverBg);
             }
 
             COLORREF mainFg = dr.ready ? g_pal.text : g_pal.textDim;
@@ -2018,7 +2059,7 @@ static void DrawStart(HDC target, const RECT& rc)
     int browseW = std::max(S(112), MeasureStrW(dc, g_fontUI, browseLabel) + S(28));
     int snapW   = std::max(S(112), MeasureStrW(dc, g_fontUI, snapLabel) + S(28));
     int btnTop = y + S(14);
-    int btnH = S(30);
+    int btnH = S(28);
     g_browseRect   = RECT{ S(20), btnTop, S(20) + browseW, btnTop + btnH };
     g_openSnapRect = RECT{ g_browseRect.right + S(8), btnTop, g_browseRect.right + S(8) + snapW, btnTop + btnH };
 
@@ -2036,19 +2077,16 @@ static void DrawStart(HDC target, const RECT& rc)
         RECT card{ S(20), cardTop, rightEdge, cardTop + cardH };
         if (card.right - card.left > S(220))
         {
-            COLORREF cardBg = g_pal.dark ? RGB(0x1D, 0x3A, 0x5F) : RGB(0xE8, 0xF1, 0xFD);
-            COLORREF cardBorder = g_pal.dark ? RGB(0x2B, 0x52, 0x82) : RGB(0xB8, 0xD2, 0xF5);
-            FillRoundRect(dc, card, S(3), cardBg, cardBorder, true);
-            Fill(dc, RECT{ card.left, card.top + 1, card.left + S(3), card.bottom - 1 }, g_pal.accent);
+            FillFrame(dc, card, g_pal.accentTint, g_pal.accentBorder, true);
+            Fill(dc, RECT{ card.left, card.top, card.left + S(3), card.bottom }, g_pal.accent);
 
-            int dismissSize = S(28);
+            int dismissSize = S(26);
             int dismissY = card.top + (cardH - dismissSize) / 2;
             g_adminDismissRect = RECT{ card.right - S(10) - dismissSize, dismissY,
                                        card.right - S(10), dismissY + dismissSize };
             if (g_adminDismissHover || g_startPressBtn == 4)
             {
-                COLORREF dBg = g_pal.dark ? RGB(0x26, 0x48, 0x73) : RGB(0xD7, 0xE6, 0xFA);
-                FillRoundRect(dc, g_adminDismissRect, S(3), dBg, cardBorder, false);
+                FillFrame(dc, g_adminDismissRect, g_pal.accentTintHover, g_pal.accentBorder, true);
             }
             COLORREF dismissFg = (g_adminDismissHover || g_startPressBtn == 4)
                 ? g_pal.text
@@ -2398,7 +2436,7 @@ static void LayoutMain(HWND hwnd)
 {
     RECT rc;
     GetClientRect(hwnd, &rc);
-    int mbH = S(26), tbH = S(40), tabH = S(30), stH = S(24);
+    int mbH = S(26), tbH = S(36), tabH = S(30), stH = S(24);
     g_rcMenuBar = { 0, 0, rc.right, mbH };
     g_rcToolbar = { 0, mbH, rc.right, mbH + tbH };
     g_rcTabs = { 0, mbH + tbH, rc.right, mbH + tbH + tabH };
@@ -2471,7 +2509,7 @@ static bool IsToolActive(int id)
 
 static COLORREF DisabledFg()
 {
-    return g_pal.dark ? RGB(0x5E, 0x5E, 0x68) : RGB(0xA6, 0xAC, 0xB6);
+    return g_pal.textDisabled;
 }
 
 static void DrawToolbar(HDC dc)
@@ -2496,11 +2534,11 @@ static void DrawToolbar(HDC dc)
     auto measureBar = [&](bool compact) -> int
     {
         int w = S(8);
-        int cell = std::min<int>(g_rcToolbar.bottom - g_rcToolbar.top - S(12), S(28));
+        int cell = std::min<int>(g_rcToolbar.bottom - g_rcToolbar.top - S(10), S(26));
         for (size_t i = 0; i < _countof(kTools); ++i)
         {
             const auto& t = kTools[i];
-            if (!t.textKey) { w += S(12); continue; }
+            if (!t.textKey) { w += S(10); continue; }
             if (t.isLabel)
             {
                 if (!compact) w += MeasureStrW(dc, g_fontUI, ss::i18n::T(t.textKey)) + S(8);
@@ -2511,10 +2549,10 @@ static void DrawToolbar(HDC dc)
             bool hasGlyph = i < 64 ? cachedOk[i] : false;
             bool iconOnly = t.iconOnly || (compact && hasGlyph);
             int textW = iconOnly ? 0 : MeasureStrW(dc, g_fontUI, ss::i18n::T(t.textKey));
-            int iconW = hasGlyph ? S(15) : 0;
-            int gap = (hasGlyph && !iconOnly) ? S(5) : 0;
+            int iconW = hasGlyph ? S(14) : 0;
+            int gap = (hasGlyph && !iconOnly) ? S(4) : 0;
             int contentW = iconOnly ? (hasGlyph ? iconW : MeasureStrW(dc, g_fontUI, ss::i18n::T(t.textKey))) : (iconW + gap + textW);
-            int padX = iconOnly ? S(9) : S(9);
+            int padX = S(7);
             w += contentW + padX * 2 + S(2);
         }
         return w;
@@ -2523,9 +2561,9 @@ static void DrawToolbar(HDC dc)
     bool compactMode = measureBar(false) > (g_rcToolbar.right - g_rcToolbar.left - S(4));
 
     int x = S(6);
-    int y = g_rcToolbar.top + S(6);
-    int h = g_rcToolbar.bottom - g_rcToolbar.top - S(12);
-    int segCell = std::min(h, S(28));
+    int y = g_rcToolbar.top + S(5);
+    int h = g_rcToolbar.bottom - g_rcToolbar.top - S(10);
+    int segCell = std::min(h, S(26));
     int segTop  = y + (h - segCell) / 2;
 
     for (size_t toolIndex = 0; toolIndex < _countof(kTools); ++toolIndex)
@@ -2535,7 +2573,7 @@ static void DrawToolbar(HDC dc)
         {
             RECT sep{ x + S(4), y + S(4), x + S(5), y + h - S(4) };
             Fill(dc, sep, g_pal.border);
-            x += S(12);
+            x += S(10);
             continue;
         }
 
@@ -2561,11 +2599,10 @@ static void DrawToolbar(HDC dc)
             const wchar_t* label = ss::i18n::T(t.textKey);
             RECT r{ x, segTop, x + segCell, segTop + segCell };
 
-            COLORREF bg = pressed ? (g_pal.dark ? RGB(0x28, 0x28, 0x2E) : RGB(0xCB, 0xD7, 0xEC))
-                        : hot     ? (g_pal.dark ? RGB(0x3A, 0x3A, 0x42) : RGB(0xD8, 0xE8, 0xFC))
+            COLORREF bg = pressed ? g_pal.pressedBg
+                        : hot     ? g_pal.hoverBg
                                   : g_pal.panel;
-            Fill(dc, r, bg);
-            Frame(dc, r, g_pal.border);
+            FillFrame(dc, r, bg, hot ? g_pal.accent : g_pal.border, true);
             COLORREF fg = !enabled ? DisabledFg() : (hot ? g_pal.accent : g_pal.text);
             TextAt(dc, label, r, fg, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             g_toolHits.push_back({ t.id, r, label, enabled });
@@ -2575,11 +2612,10 @@ static void DrawToolbar(HDC dc)
             {
                 // Center level readout between − and +
                 RECT valRc{ x - 1, segTop, x + S(24), segTop + segCell };
-                Fill(dc, valRc, g_pal.panelAlt);
-                Frame(dc, valRc, g_pal.border);
+                FillFrame(dc, valRc, g_pal.panelAlt, g_pal.border, true);
                 std::wstring lvl = std::to_wstring(g_cfg.initialDetailLevel);
                 bool anyDet = IsToolEnabled(CMD_DETAIL_MINUS) || IsToolEnabled(CMD_DETAIL_PLUS);
-                TextAt(dc, lvl, valRc, anyDet ? g_pal.text : DisabledFg(), g_fontSmall,
+                TextAt(dc, lvl, valRc, anyDet ? g_pal.text : DisabledFg(), g_fontUI,
                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 x = valRc.right - 1;
             }
@@ -2598,10 +2634,10 @@ static void DrawToolbar(HDC dc)
         bool iconOnly = t.iconOnly || (compactMode && hasGlyph);
 
         int textW = iconOnly ? 0 : MeasureStrW(dc, g_fontUI, label);
-        int iconW = hasGlyph ? S(15) : 0;
-        int gap = (hasGlyph && !iconOnly) ? S(5) : 0;
+        int iconW = hasGlyph ? S(14) : 0;
+        int gap = (hasGlyph && !iconOnly) ? S(4) : 0;
         int contentW = iconOnly ? (hasGlyph ? iconW : MeasureStrW(dc, g_fontUI, label)) : (iconW + gap + textW);
-        int padX = S(9);
+        int padX = S(7);
         RECT r{ x, y, x + contentW + padX * 2, y + h };
 
         bool enabled = IsToolEnabled(effId);
@@ -2612,36 +2648,32 @@ static void DrawToolbar(HDC dc)
 
         if (isStop)
         {
-            COLORREF bg = pressed ? (g_pal.dark ? RGB(0x7F, 0x1D, 0x1D) : RGB(0xB9, 0x1C, 0x1C))
-                        : hot     ? (g_pal.dark ? RGB(0xB9, 0x1C, 0x1C) : RGB(0xDC, 0x26, 0x26))
-                                  : (g_pal.dark ? RGB(0x4C, 0x1D, 0x24) : RGB(0xFD, 0xE8, 0xE8));
-            COLORREF bd = g_pal.dark ? RGB(0xEF, 0x44, 0x44) : RGB(0xDC, 0x26, 0x26);
-            FillRoundRect(dc, r, S(4), bg, bd, true);
+            COLORREF bg = pressed ? g_pal.dangerPressed
+                        : hot     ? g_pal.dangerHover
+                                  : g_pal.dangerBg;
+            FillFrame(dc, r, bg, g_pal.dangerBorder, true);
         }
         else if (active)
         {
-            COLORREF bg = pressed ? (g_pal.dark ? RGB(0x18, 0x2A, 0x40) : RGB(0xC7, 0xDC, 0xFA))
-                        : hot     ? (g_pal.dark ? RGB(0x25, 0x40, 0x62) : RGB(0xCE, 0xE2, 0xFC))
-                                  : (g_pal.dark ? RGB(0x1E, 0x33, 0x4D) : RGB(0xDE, 0xEB, 0xFC));
-            COLORREF bd = g_pal.dark ? RGB(0x2F, 0x5E, 0x99) : RGB(0x88, 0xB5, 0xF2);
-            FillRoundRect(dc, r, S(4), bg, bd, true);
+            COLORREF bg = pressed ? g_pal.pressedBg
+                        : hot     ? g_pal.accentTintHover
+                                  : g_pal.accentTint;
+            FillFrame(dc, r, bg, g_pal.accentBorder, true);
         }
         else if (pressed)
         {
-            FillRoundRect(dc, r, S(4), g_pal.dark ? RGB(0x28, 0x28, 0x2E) : RGB(0xCF, 0xD7, 0xE4),
-                          g_pal.border, false);
+            FillFrame(dc, r, g_pal.pressedBg, g_pal.border, true);
         }
         else if (hot)
         {
-            FillRoundRect(dc, r, S(4), g_pal.dark ? RGB(0x38, 0x38, 0x40) : RGB(0xE0, 0xE5, 0xEE),
-                          g_pal.border, false);
+            FillFrame(dc, r, g_pal.hoverBg, g_pal.border, true);
         }
 
         COLORREF iconFg = !enabled ? DisabledFg()
-                        : isStop   ? ((hot || pressed) ? RGB(255, 255, 255) : (g_pal.dark ? RGB(0xFC, 0xA5, 0xA5) : RGB(0xB9, 0x1C, 0x1C)))
+                        : isStop   ? ((hot || pressed) ? (g_pal.dark ? RGB(255, 255, 255) : g_pal.dangerText) : g_pal.dangerText)
                         : (active || hot) ? g_pal.accent : g_pal.text;
         COLORREF textFg = !enabled ? DisabledFg()
-                        : isStop   ? ((hot || pressed) ? RGB(255, 255, 255) : (g_pal.dark ? RGB(0xFC, 0xA5, 0xA5) : RGB(0xB9, 0x1C, 0x1C)))
+                        : isStop   ? ((hot || pressed) ? (g_pal.dark ? RGB(255, 255, 255) : g_pal.dangerText) : g_pal.dangerText)
                         : active   ? (g_pal.dark ? RGB(0xDC, 0xEC, 0xFF) : RGB(0x12, 0x4B, 0xA6))
                                    : g_pal.text;
 
@@ -2725,7 +2757,7 @@ static void DrawTabs(HDC dc)
         bool active = (i == 0 && g_showStart) || (i > 0 && !g_showStart && g_activeView == i - 1);
         bool hovered = (!active && g_tabHoverIdx == i);
         COLORREF tabBg = active ? g_pal.panel
-                       : hovered ? (g_pal.dark ? RGB(0x33, 0x33, 0x38) : RGB(0xE3, 0xE6, 0xED))
+                       : hovered ? g_pal.hoverBg
                                  : g_pal.panelAlt;
         Fill(dc, r, tabBg);
 
@@ -2740,9 +2772,9 @@ static void DrawTabs(HDC dc)
             bool closePress = (g_tabPressIdx == i && g_tabPressClose);
             if (closeHot || closePress)
             {
-                COLORREF cbBg = closePress ? (g_pal.dark ? RGB(0x52, 0x26, 0x2A) : RGB(0xE8, 0xC6, 0xC9))
-                                           : (g_pal.dark ? RGB(0x45, 0x45, 0x4E) : RGB(0xD3, 0xD8, 0xE2));
-                FillRoundRect(dc, closeBtn, S(3), cbBg, cbBg, false);
+                COLORREF cbBg = closePress ? g_pal.dangerBg : g_pal.hoverBg;
+                COLORREF cbBd = closePress ? g_pal.dangerBorder : g_pal.borderStrong;
+                FillFrame(dc, closeBtn, cbBg, cbBd, true);
             }
             int cx = (closeBtn.left + closeBtn.right) / 2;
             int cy = (closeBtn.top + closeBtn.bottom) / 2;
@@ -2955,7 +2987,7 @@ static LRESULT CALLBACK PopupMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 {
                     HGDIOBJ old = SelectObject(mem, bmp);
                     Fill(mem, rc, g_pal.panel);
-                    Frame(mem, rc, g_pal.border);
+                    Frame(mem, rc, g_pal.borderStrong);
                     if (st->items)
                     {
                         for (size_t i = 0; i < st->items->size() && i < st->itemRects.size(); ++i)
@@ -2971,10 +3003,10 @@ static LRESULT CALLBACK PopupMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             bool hot = ((int)i == st->hoverIdx && it.enabled);
                             if (hot)
                             {
-                                RECT hi{ r.left + S(4), r.top + S(1), r.right - S(4), r.bottom - S(1) };
-                                FillRoundRect(mem, hi, S(3), g_pal.accent, g_pal.accent, false);
+                                RECT hi{ r.left + S(3), r.top + S(1), r.right - S(3), r.bottom - S(1) };
+                                Fill(mem, hi, g_pal.accent);
                             }
-                            COLORREF fg = !it.enabled ? g_pal.textDim : (hot ? RGB(255, 255, 255) : g_pal.text);
+                            COLORREF fg = !it.enabled ? g_pal.textDisabled : (hot ? RGB(255, 255, 255) : g_pal.text);
                             if (it.checked)
                             {
                                 RECT ck{ r.left + S(8), r.top, r.left + S(24), r.bottom };
@@ -3178,6 +3210,10 @@ static int TrackCustomPopupMenu(HWND owner, const std::vector<PopupMenuItem>& it
                                  px, py, st.width, st.height, owner, nullptr,
                                  GetModuleHandleW(nullptr), &st);
     if (!popup) return 0;
+    {
+        DWORD cornerPref = 1; // DWMWCP_DONOTROUND
+        DwmSetWindowAttribute(popup, 33, &cornerPref, sizeof(cornerPref));
+    }
 
     ShowWindow(popup, SW_SHOWNOACTIVATE);
     UpdateWindow(popup);
@@ -3917,15 +3953,15 @@ static void MenuBarPaint(HWND hwnd, HDC target, const RECT& rc)
         GetTextExtentPoint32W(mem, title, (int)wcslen(title), &sz);
         SelectObject(mem, oldf);
         int w = sz.cx + S(24);
-        RECT r{ cx - S(6), S(2), cx - S(6) + w, S(24) };
+        RECT r{ cx - S(6), S(2), cx - S(6) + w, rc.bottom - 1 };
         if (i == g_menuOpen)
         {
-            COLORREF bg = g_pal.dark ? RGB(0x33, 0x33, 0x3B) : RGB(0xE2, 0xE8, 0xF2);
-            FillRoundRect(mem, r, S(3), bg, bg, false);
+            FillFrame(mem, r, g_pal.panelAlt, g_pal.borderStrong, true);
+            Fill(mem, RECT{ r.left + 1, r.bottom - 1, r.right - 1, r.bottom }, g_pal.panelAlt);
         }
         else if (i == hover)
         {
-            FillRoundRect(mem, r, S(3), g_pal.panelAlt, g_pal.panelAlt, false);
+            FillFrame(mem, r, g_pal.hoverBg, g_pal.border, false);
         }
         TextAt(mem, title, r, g_pal.text, g_fontUI,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -5080,16 +5116,16 @@ static void PaintAboutDlg(HWND hwnd, AboutState& st)
     Fill(dc, RECT{ 0, footer.top - 1, rc.right, footer.top }, g_pal.border);
 
     // Header: product name + license / version line
-    RECT headRc{ padX, S(18), rc.right - padX, S(40) };
-    TextAt(dc, T(L"about.heading"), headRc, g_pal.text, g_fontUIBold, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT headRc{ padX, S(16), rc.right - padX, S(42) };
+    TextAt(dc, T(L"about.heading"), headRc, g_pal.text, g_fontTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    RECT licRc{ padX, S(40), rc.right - padX, S(58) };
+    RECT licRc{ padX, S(42), rc.right - padX, S(60) };
     TextAt(dc, T(L"about.license"), licRc, g_pal.textDim, g_fontSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    Fill(dc, RECT{ padX, S(66), rc.right - padX, S(67) }, g_pal.border);
+    Fill(dc, RECT{ padX, S(68), rc.right - padX, S(69) }, g_pal.border);
 
     // Body text
-    RECT bodyRc{ padX, S(78), rc.right - padX, footer.top - S(42) };
+    RECT bodyRc{ padX, S(80), rc.right - padX, footer.top - S(42) };
     TextAt(dc, T(L"about.body"), bodyRc, g_pal.text, g_fontUI, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
 
     // Clickable repository link row
@@ -5123,12 +5159,7 @@ static void PaintAboutDlg(HWND hwnd, AboutState& st)
     int btnH = S(26);
     int btnY = footer.top + (footerH - btnH) / 2;
     st.okRect = RECT{ rc.right - padX - btnW, btnY, rc.right - padX, btnY + btnH };
-    COLORREF okBg = st.okHover
-        ? (g_pal.dark ? RGB(0x66, 0xAA, 0xFF) : RGB(0x17, 0x5C, 0xC7))
-        : g_pal.accent;
-    Fill(dc, st.okRect, okBg);
-    Frame(dc, st.okRect, st.okHover ? g_pal.text : g_pal.accent);
-    TextAt(dc, T(L"about.ok"), st.okRect, RGB(255, 255, 255), g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawViewButton(dc, st.okRect, T(L"about.ok"), true, st.okHover, false);
 
     BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, oldBmp);
@@ -5212,6 +5243,18 @@ static LRESULT CALLBACK AboutProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 st->closed = true;
                 return 0;
             }
+            return 0;
+        }
+        case WM_DPICHANGED:
+        {
+            g_dpi = HIWORD(wp);
+            RebuildFonts();
+            const RECT* nr = (const RECT*)lp;
+            if (nr)
+                SetWindowPos(hwnd, nullptr, nr->left, nr->top,
+                             nr->right - nr->left, nr->bottom - nr->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         case WM_CLOSE:
