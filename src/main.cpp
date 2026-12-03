@@ -422,7 +422,10 @@ struct ViewState
     int64_t lastReportedFiles = -1;
     int64_t lastReportedDirs = 0;
     int64_t lastReportedBytes = 0;
-    uint64_t scanStartTick = 0;
+    double scanStartMs = 0.0;
+    double lastStatsUpdateMs = 0.0;
+    RECT rcProgressBar{};
+    RECT rcScanStats{};
     int lastW = -1, lastH = -1;
     bool filterVisible = false;
     bool filterFocused = false;
@@ -808,7 +811,25 @@ static void DrawViewButton(HDC dc, const RECT& r, const std::wstring& label,
     TextAt(dc, label, r, fg, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
-static void DrawView(ViewState* v, HDC target, RECT rc)
+static void DrawScanProgressBar(HDC mem, const ViewState* v, const RECT& track)
+{
+    COLORREF trackBg = g_pal.dark ? RGB(0x2A, 0x2A, 0x33) : RGB(0xD8, 0xDC, 0xE4);
+    Fill(mem, track, trackBg);
+    int barW = track.right - track.left;
+    if (barW <= 0) return;
+    double elapsed = std::max(0.0, AnimationTimeMs() - v->scanStartMs);
+    double t = std::fmod(elapsed, 1350.0) / 1350.0;
+    double p = t * t * (3.0 - 2.0 * t);
+    double lenFrac = 0.22 + 0.16 * std::sin(t * 3.14159265358979323846);
+    double posFrac = -lenFrac + (1.0 + lenFrac) * p;
+    int segL = track.left + (int)std::round(barW * posFrac);
+    int segR = track.left + (int)std::round(barW * (posFrac + lenFrac));
+    RECT seg{ std::max((int)track.left, segL), track.top,
+              std::min((int)track.right, segR), track.bottom };
+    if (seg.right > seg.left) Fill(mem, seg, g_pal.accent);
+}
+
+static void DrawView(ViewState* v, HDC target, RECT rc, const RECT& paintRc)
 {
     using ss::i18n::T;
     bool hasCanvas = ViewHasTreemapContent(v) && v->canvas != nullptr;
@@ -816,8 +837,37 @@ static void DrawView(ViewState* v, HDC target, RECT rc)
         rc.bottom = std::min<int>(rc.bottom, ViewCanvasTop(v));
     int W = rc.right, H = rc.bottom;
     if (W <= 0 || H <= 0) return;
+
+    RECT dirty{};
+    if (!IntersectRect(&dirty, &rc, &paintRc)) dirty = rc;
+    int paintW = dirty.right - dirty.left;
+    int paintH = dirty.bottom - dirty.top;
+    if (paintW <= 0 || paintH <= 0) return;
+
+    // Fast path: 60 FPS progress-bar-only repaint during active scan
+    if (!hasCanvas && v->scanning &&
+        v->rcProgressBar.right > v->rcProgressBar.left &&
+        dirty.left >= v->rcProgressBar.left && dirty.top >= v->rcProgressBar.top &&
+        dirty.right <= v->rcProgressBar.right && dirty.bottom <= v->rcProgressBar.bottom)
+    {
+        HDC mem = CreateCompatibleDC(target);
+        HBITMAP bmp = CreateCompatibleBitmap(target, paintW, paintH);
+        if (mem && bmp)
+        {
+            HGDIOBJ old = SelectObject(mem, bmp);
+            SetViewportOrgEx(mem, -dirty.left, -dirty.top, nullptr);
+            DrawScanProgressBar(mem, v, v->rcProgressBar);
+            SetViewportOrgEx(mem, 0, 0, nullptr);
+            BitBlt(target, dirty.left, dirty.top, paintW, paintH, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+        }
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        return;
+    }
+
     HDC mem = CreateCompatibleDC(target);
-    HBITMAP bmp = CreateCompatibleBitmap(target, W, H);
+    HBITMAP bmp = CreateCompatibleBitmap(target, paintW, paintH);
     if (!mem || !bmp)
     {
         if (bmp) DeleteObject(bmp);
@@ -825,14 +875,17 @@ static void DrawView(ViewState* v, HDC target, RECT rc)
         return;
     }
     HGDIOBJ old = SelectObject(mem, bmp);
+    SetViewportOrgEx(mem, -dirty.left, -dirty.top, nullptr);
 
-    Fill(mem, rc, g_pal.bg);
+    Fill(mem, dirty, g_pal.bg);
     v->rcFilterEditBox = {};
     v->rcFilterApply = {};
     v->rcFilterClear = {};
     v->rcFilterPillClear = {};
     v->crumbHits.clear();
     v->rcStateAction = {};
+    v->rcProgressBar = {};
+    v->rcScanStats = {};
 
     // ---- filter row (hidden by default; toggled from toolbar / Ctrl+L)
     if (v->filterVisible)
@@ -1013,36 +1066,33 @@ static void DrawView(ViewState* v, HDC target, RECT rc)
             if (v->scanning)
             {
                 std::wstring title = std::wstring(T(v->isSnapshot ? L"view.loading_prefix" : L"view.scanning_prefix")) + v->path;
-                TextAt(mem, title, RECT{ bx, cy - S(58), bx + boxW, cy - S(34) },
-                       g_pal.text, g_fontUIBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
+                TextAt(mem, title, RECT{ bx, cy - S(66), bx + boxW, cy - S(36) },
+                       g_pal.text, g_fontTitle, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
 
-                std::wstring stats = FmtCount(std::max<int64_t>(0, v->lastReportedFiles)) + T(L"view.status.files") +
-                                     FmtCount(std::max<int64_t>(0, v->lastReportedDirs)) + T(L"view.status.dirs") +
-                                     FmtSize(std::max<int64_t>(0, v->lastReportedBytes));
+                v->rcScanStats = RECT{ bx, cy - S(32), bx + boxW, cy - S(8) };
                 if (!v->isSnapshot)
-                    TextAt(mem, stats, RECT{ bx, cy - S(30), bx + boxW, cy - S(10) },
-                           g_pal.textDim, g_fontSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                {
+                    std::wstring stats = FmtCount(std::max<int64_t>(0, v->lastReportedFiles)) + T(L"view.status.files") +
+                                         FmtCount(std::max<int64_t>(0, v->lastReportedDirs)) + T(L"view.status.dirs") +
+                                         FmtSize(std::max<int64_t>(0, v->lastReportedBytes));
+                    TextAt(mem, stats, v->rcScanStats,
+                           g_pal.textDim, g_fontBody, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
 
-                // Indeterminate animated progress bar
-                int barW = std::min(S(320), boxW);
-                RECT track{ cx - barW / 2, cy, cx + barW / 2, cy + S(4) };
-                Fill(mem, track, g_pal.panelAlt);
-                uint64_t elapsed = GetTickCount64() - v->scanStartTick;
-                double phase = (double)(elapsed % 1200) / 1200.0;
-                int segW = std::max(S(40), barW / 3);
-                int segL = track.left + (int)((barW + segW) * phase) - segW;
-                RECT seg{ std::max((int)track.left, segL), track.top,
-                          std::min((int)track.right, segL + segW), track.bottom };
-                if (seg.right > seg.left) Fill(mem, seg, g_pal.accent);
+                // Smooth 60 FPS eased indeterminate progress bar
+                int barW = std::min(S(360), boxW);
+                int barH = std::max(4, S(5));
+                v->rcProgressBar = RECT{ cx - barW / 2, cy + S(2), cx + barW / 2, cy + S(2) + barH };
+                DrawScanProgressBar(mem, v, v->rcProgressBar);
 
-                int btnW = S(108), btnH = S(28);
-                v->rcStateAction = RECT{ cx - btnW / 2, cy + S(20), cx + btnW / 2, cy + S(20) + btnH };
+                int btnW = S(112), btnH = S(30);
+                v->rcStateAction = RECT{ cx - btnW / 2, cy + S(24), cx + btnW / 2, cy + S(24) + btnH };
                 if (CanStopScan(v))
                     DrawViewButton(mem, v->rcStateAction, T(L"view.stop_btn"), false,
                                    v->stateActionHover, v->stateActionPressed, true);
                 else
                 {
-                    TextAt(mem, T(L"log.scan_stop_req"), v->rcStateAction, g_pal.textDim, g_fontSmall,
+                    TextAt(mem, T(L"log.scan_stop_req"), v->rcStateAction, g_pal.textDim, g_fontBody,
                            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     v->rcStateAction = {};
                 }
@@ -1051,28 +1101,31 @@ static void DrawView(ViewState* v, HDC target, RECT rc)
             {
                 const wchar_t* heading = v->scanCancelled ? T(L"view.scan_cancelled_title")
                     : T(v->isSnapshot ? L"view.load_failed_title" : L"view.scan_failed_title");
-                TextAt(mem, heading, RECT{ bx, cy - S(48), bx + boxW, cy - S(24) },
-                       g_pal.text, g_fontUIBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                TextAt(mem, heading, RECT{ bx, cy - S(56), bx + boxW, cy - S(26) },
+                       g_pal.text, g_fontTitle, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 std::wstring sub = v->scanError.empty() ? v->path : v->scanError;
-                TextAt(mem, sub, RECT{ bx, cy - S(20), bx + boxW, cy + S(2) },
-                       g_pal.textDim, g_fontSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
+                TextAt(mem, sub, RECT{ bx, cy - S(22), bx + boxW, cy + S(2) },
+                       g_pal.textDim, g_fontBody, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
                 if (!v->isSnapshot)
                 {
-                    int btnW = S(108), btnH = S(28);
-                    v->rcStateAction = RECT{ cx - btnW / 2, cy + S(14), cx + btnW / 2, cy + S(14) + btnH };
+                    int btnW = S(112), btnH = S(30);
+                    v->rcStateAction = RECT{ cx - btnW / 2, cy + S(16), cx + btnW / 2, cy + S(16) + btnH };
                     DrawViewButton(mem, v->rcStateAction, T(L"view.retry_btn"), true,
                                    v->stateActionHover, v->stateActionPressed);
                 }
             }
             else if (v->usingFiltered && !ActiveTree(v).Valid(v->focus))
             {
-                TextAt(mem, T(L"view.no_match_title"), RECT{ bx, cy - S(48), bx + boxW, cy - S(24) },
-                       g_pal.text, g_fontUIBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                TextAt(mem, T(L"view.no_match_title"), RECT{ bx, cy - S(58), bx + boxW, cy - S(28) },
+                       g_pal.text, g_fontTitle, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 std::wstring expr = std::wstring(T(L"view.filter_active_prefix")) + v->filterText;
-                TextAt(mem, expr, RECT{ bx, cy - S(20), bx + boxW, cy + S(2) },
-                       g_pal.textDim, g_fontMono, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                int btnW = S(116), btnH = S(28);
-                v->rcStateAction = RECT{ cx - btnW / 2, cy + S(14), cx + btnW / 2, cy + S(14) + btnH };
+                int chipW = std::min(boxW, MeasureStrW(mem, g_fontMono, expr) + S(20));
+                RECT chipRc{ cx - chipW / 2, cy - S(22), cx + chipW / 2, cy + S(4) };
+                FillFrame(mem, chipRc, g_pal.panelAlt, g_pal.border, true);
+                TextAt(mem, expr, RECT{ chipRc.left + S(8), chipRc.top, chipRc.right - S(8), chipRc.bottom },
+                       g_pal.text, g_fontMono, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                int btnW = S(120), btnH = S(30);
+                v->rcStateAction = RECT{ cx - btnW / 2, cy + S(18), cx + btnW / 2, cy + S(18) + btnH };
                 DrawViewButton(mem, v->rcStateAction, T(L"view.no_match_btn"), true,
                                v->stateActionHover, v->stateActionPressed);
             }
@@ -1083,7 +1136,7 @@ static void DrawView(ViewState* v, HDC target, RECT rc)
                                       tree.nodes[v->focus].disk > 0;
                 TextAt(mem, T(tooSmall ? L"view.tiles_too_small" : L"view.empty_folder"),
                        RECT{ bx, cy - S(16), bx + boxW, cy + S(16) },
-                       g_pal.textDim, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                       g_pal.textDim, g_fontBody, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
         }
     }
@@ -1094,7 +1147,8 @@ static void DrawView(ViewState* v, HDC target, RECT rc)
                                  t, v->boxes, ViewTreemapStyle(), ViewTreemapOverlay(v));
     }
 
-    BitBlt(target, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+    SetViewportOrgEx(mem, 0, 0, nullptr);
+    BitBlt(target, dirty.left, dirty.top, paintW, paintH, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -1167,7 +1221,10 @@ static void StartScan(ViewState* v, const std::wstring& path, bool snapshot = fa
     v->crumbHoverIdx = -1;
     v->stateActionHover = false;
     v->stateActionPressed = false;
-    v->scanStartTick = GetTickCount64();
+    v->scanStartMs = AnimationTimeMs();
+    v->lastStatsUpdateMs = 0.0;
+    v->rcProgressBar = {};
+    v->rcScanStats = {};
     v->boxes.clear();
     v->lastReportedFiles = 0;
     v->lastReportedDirs = 0;
@@ -1208,7 +1265,7 @@ static void StartScan(ViewState* v, const std::wstring& path, bool snapshot = fa
         v->status = T(snapshot ? L"view.load_failed_title" : L"view.status.scan_failed");
         LogLine(v->status + L" · " + v->path);
     }
-    if (v->scanning) SetTimer(v->hwnd, 1, 60, nullptr);
+    if (v->scanning) SetTimer(v->hwnd, 1, 16, nullptr);
     RefreshMain();
 }
 
@@ -1445,7 +1502,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (v)
             {
                 if (rc.right != v->lastW || rc.bottom != v->lastH) RelayoutView(v);
-                DrawView(v, dc, rc);
+                DrawView(v, dc, rc, ps.rcPaint);
             }
             EndPaint(hwnd, &ps);
             if (v && v->canvas && ViewHasTreemapContent(v)) InvalidateRect(v->canvas, nullptr, FALSE);
@@ -1732,20 +1789,41 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 else
                 {
+                    if (v->rcProgressBar.right > v->rcProgressBar.left)
+                        InvalidateRect(hwnd, &v->rcProgressBar, FALSE);
+                    else
+                        InvalidateRect(hwnd, nullptr, FALSE);
+
+                    double now = AnimationTimeMs();
                     auto& progress = v->scanJob->progress;
-                    int64_t files = InterlockedCompareExchange64(&progress.files, 0, 0);
-                    int64_t dirs  = InterlockedCompareExchange64(&progress.dirs, 0, 0);
-                    int64_t bytes = InterlockedCompareExchange64(&progress.bytes, 0, 0);
-                    v->lastReportedFiles = files;
-                    v->lastReportedDirs = dirs;
-                    v->lastReportedBytes = bytes;
-                    using ss::i18n::T;
-                    if (progress.CancellationRequested()) v->status = T(L"log.scan_stop_req");
-                    else if (v->isSnapshot) v->status = T(L"view.status.loading");
-                    else v->status = std::wstring(T(L"view.status.scanning")) + L" " +
-                                     FmtCount(files) + T(L"view.status.scanning_files") + L" · " + FmtSize(bytes);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    if (g_main) InvalidateRect(g_main, &g_rcStatus, FALSE);
+                    bool cancelling = progress.CancellationRequested();
+                    if (v->lastStatsUpdateMs == 0.0 || now - v->lastStatsUpdateMs >= 80.0 || cancelling)
+                    {
+                        int64_t files = InterlockedCompareExchange64(&progress.files, 0, 0);
+                        int64_t dirs  = InterlockedCompareExchange64(&progress.dirs, 0, 0);
+                        int64_t bytes = InterlockedCompareExchange64(&progress.bytes, 0, 0);
+                        bool changed = (files != v->lastReportedFiles || dirs != v->lastReportedDirs ||
+                                        bytes != v->lastReportedBytes || v->lastStatsUpdateMs == 0.0);
+                        v->lastStatsUpdateMs = now;
+                        if (changed || cancelling)
+                        {
+                            v->lastReportedFiles = files;
+                            v->lastReportedDirs = dirs;
+                            v->lastReportedBytes = bytes;
+                            using ss::i18n::T;
+                            std::wstring nextStatus;
+                            if (cancelling) nextStatus = T(L"log.scan_stop_req");
+                            else if (v->isSnapshot) nextStatus = T(L"view.status.loading");
+                            else nextStatus = std::wstring(T(L"view.status.scanning")) + L" " +
+                                              FmtCount(files) + T(L"view.status.scanning_files") + L" · " + FmtSize(bytes);
+                            bool statusChanged = (nextStatus != v->status);
+                            v->status = std::move(nextStatus);
+                            if (changed && !v->isSnapshot && v->rcScanStats.right > v->rcScanStats.left)
+                                InvalidateRect(hwnd, &v->rcScanStats, FALSE);
+                            if (statusChanged && g_main)
+                                InvalidateRect(g_main, &g_rcStatus, FALSE);
+                        }
+                    }
                 }
             }
             return 0;
@@ -2881,13 +2959,18 @@ static void DrawStatus(HDC dc)
     }
 }
 
-static void PaintMain(HWND hwnd, HDC dc)
+static void PaintMain(HWND hwnd, HDC dc, const RECT& paintRc)
 {
     RECT rc;
     GetClientRect(hwnd, &rc);
     if (rc.right <= 0 || rc.bottom <= 0) return;
+    RECT dirty{};
+    if (!IntersectRect(&dirty, &rc, &paintRc)) dirty = rc;
+    int paintW = dirty.right - dirty.left;
+    int paintH = dirty.bottom - dirty.top;
+    if (paintW <= 0 || paintH <= 0) return;
     HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, paintW, paintH);
     if (!mem || !bmp)
     {
         if (bmp) DeleteObject(bmp);
@@ -2895,11 +2978,14 @@ static void PaintMain(HWND hwnd, HDC dc)
         return;
     }
     HGDIOBJ old = SelectObject(mem, bmp);
-    Fill(mem, rc, g_pal.bg);
-    DrawToolbar(mem);
-    DrawTabs(mem);
-    DrawStatus(mem);
-    BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SetViewportOrgEx(mem, -dirty.left, -dirty.top, nullptr);
+    Fill(mem, dirty, g_pal.bg);
+    RECT hit{};
+    if (IntersectRect(&hit, &dirty, &g_rcToolbar)) DrawToolbar(mem);
+    if (IntersectRect(&hit, &dirty, &g_rcTabs))    DrawTabs(mem);
+    if (IntersectRect(&hit, &dirty, &g_rcStatus))  DrawStatus(mem);
+    SetViewportOrgEx(mem, 0, 0, nullptr);
+    BitBlt(dc, dirty.left, dirty.top, paintW, paintH, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
     DeleteObject(bmp);
     DeleteDC(mem);
@@ -4559,7 +4645,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 g_lastClientH = crc.bottom;
                 LayoutMain(hwnd);
             }
-            PaintMain(hwnd, dc);
+            PaintMain(hwnd, dc, ps.rcPaint);
             EndPaint(hwnd, &ps);
             return 0;
         }
