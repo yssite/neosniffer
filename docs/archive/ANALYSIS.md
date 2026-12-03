@@ -1,6 +1,8 @@
 # SpaceSniffer 1.3.0.2 逆向分析报告
 
-> 目标文件：`%USERPROFILE%\bin\SpaceSniffer.exe`
+> **历史归档资料 — 非当前规范**：本文记录 2026-11-25 针对 SpaceSniffer 1.3.0.2 原版二进制的静态逆向与早期原型笔记。文中第 6 节关于 C# / .NET 10 WinForms、GDI+、`.ssx` JSON+zlib 等描述，以及对仓库外临时分析脚本/目录（`docs/PATCH_ROUTE.md`、`tools/*`、`work/*`）的引用均已过时，**不得作为当前 NeoSniffer 架构或实现依据**。当前真实架构与格式规范请以 [ARCHITECTURE.md](../ARCHITECTURE.md) 与 [FORMATS.md](../FORMATS.md) 为准。
+
+> 目标文件：SpaceSniffer 1.3.0.2 原始可执行文件（独立分析环境）
 > SHA256：`FC0629D450F8A57BC93E1BA1CDEF0BFF49C1A4CF0725C2A1F52116FD67D9FE8E`
 > MD5：`B310E7335EAE66A533E985B377E81612`
 > 时间戳：2016-10-02 08:57:01 UTC　文件版本：1.3.0.2　大小：2,309,632 字节

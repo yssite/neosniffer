@@ -479,7 +479,7 @@ uint32_t AddNodeFilled(Tree& t, std::mutex& mtx, uint32_t parent, const std::wst
 }
 
 
-bool ScanDirectory(const std::wstring& dirPath, std::vector<Entry>& out, DWORD* outErr = nullptr)
+bool ScanDirectory(const std::wstring& dirPath, std::vector<Entry>& out, ScanProgress* progress, DWORD* outErr)
 {
     if (outErr) *outErr = ERROR_SUCCESS;
     std::wstring pattern = ToLongPath(dirPath);
@@ -496,6 +496,7 @@ bool ScanDirectory(const std::wstring& dirPath, std::vector<Entry>& out, DWORD* 
     }
     do
     {
+        if (progress && (out.size() % 128) == 0 && progress->CancellationRequested()) break;
         if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == 0 ||
             (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0)))
             continue;
@@ -571,7 +572,7 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPro
         std::vector<Entry> entries;
         for (;;)
         {
-            if (cancel.load() || (prog && InterlockedCompareExchange(&prog->state, 0, 0) == 2))
+            if (cancel.load() || (prog && prog->CancellationRequested()))
             {
                 cancel = true;
                 return;
@@ -599,7 +600,7 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPro
 
             entries.clear();
             DWORD dirErr = ERROR_SUCCESS;
-            bool ok = ScanDirectory(item.path, entries, &dirErr);
+            bool ok = ScanDirectory(item.path, entries, prog, &dirErr);
             if (!ok)
             {
                 if (item.node == t.root && dirErr != ERROR_FILE_NOT_FOUND)
@@ -609,8 +610,10 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPro
             }
 
             std::vector<WorkItem> subdirs;
+            size_t processed = 0;
             for (auto& e : entries)
             {
+                if (prog && (processed++ % 128) == 0 && prog->CancellationRequested()) return;
                 bool isDir = (e.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 NodeInit init;
                 init.attrs = e.attrs;
@@ -626,26 +629,19 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPro
                 else
                 {
                     init.size = e.size;
-                    bool compressed = (e.attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) != 0;
-                    if (compressed && !opt.fastDiskSize)
+                    init.disk = AlignToCluster(e.size, vi.bytesPerCluster);
+                    const bool specialAllocation = (e.attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) != 0;
+                    if (specialAllocation && !(e.attrs & FILE_ATTRIBUTE_REPARSE_POINT))
                     {
                         std::wstring full = item.path;
                         if (!full.empty() && full.back() != L'\\') full += L'\\';
                         full += e.name;
                         std::wstring longFull = ToLongPath(full);
                         DWORD high = 0;
+                        SetLastError(NO_ERROR);
                         DWORD low = GetCompressedFileSizeW(longFull.c_str(), &high);
-                        init.disk = (low == INVALID_FILE_SIZE && GetLastError() != NO_ERROR)
-                                        ? AlignToCluster(e.size, vi.bytesPerCluster)
-                                        : (int64_t)(((uint64_t)high << 32) | low);
-                    }
-                    else if (compressed)
-                    {
-                        init.disk = e.size;
-                    }
-                    else
-                    {
-                        init.disk = AlignToCluster(e.size, vi.bytesPerCluster);
+                        if (low != INVALID_FILE_SIZE || GetLastError() == NO_ERROR)
+                            init.disk = (int64_t)(((uint64_t)high << 32) | low);
                     }
                     if (prog)
                     {
@@ -658,7 +654,7 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPro
                 if (isDir)
                 {
                     if (prog) InterlockedIncrement64(&prog->dirs);
-                    if (!(e.attrs & FILE_ATTRIBUTE_REPARSE_POINT) || !opt.fastDiskSize)
+                    if (!(e.attrs & FILE_ATTRIBUTE_REPARSE_POINT))
                     {
                         std::wstring sub = item.path;
                         if (!sub.empty() && sub.back() != L'\\') sub += L'\\';
@@ -689,7 +685,7 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPro
     for (int i = 0; i < threads; ++i) pool.emplace_back(worker);
     for (auto& th : pool) th.join();
 
-    if (rootFailed.load() || cancel || (prog && InterlockedCompareExchange(&prog->state, 0, 0) == 2)) return false;
+    if (rootFailed.load() || cancel || (prog && prog->CancellationRequested())) return false;
 
     t.Aggregate();
     if (opt.includePseudo) AddPseudoNodes(t);
@@ -1652,7 +1648,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
         int64_t runOff = 0;
         while (runOff < runBytes)
         {
-            if (prog && InterlockedCompareExchange(&prog->state, 0, 0) == 2)
+            if (prog && prog->CancellationRequested())
             {
                 CloseHandle(h);
                 return false;
@@ -2028,6 +2024,7 @@ bool ScanPath(const std::wstring& path, const ScanOptions& opt, Tree& out,
 {
     if (usedMft) *usedMft = false;
     out.Clear();
+    if (progress && progress->CancellationRequested()) return false;
     // an empty/blank path (e.g. "%V" expanded to nothing) would spin the worker pool forever
     if (path.empty() || path.find_first_not_of(L" \t\r\n") == std::wstring::npos)
         return false;
@@ -2065,7 +2062,7 @@ bool ScanPath(const std::wstring& path, const ScanOptions& opt, Tree& out,
             }
         }
     }
-    if (opt.mode == ScanOptions::Mft) return false;
+    if (opt.mode == ScanOptions::Mft || (progress && progress->CancellationRequested())) return false;
     return ScanFast(path, opt, out, progress);
 }
 

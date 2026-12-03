@@ -57,6 +57,8 @@ void LayoutTreemap(const ss::Tree& tree, uint32_t focusNode,
                    const TreemapLayoutOptions& opt,
                    std::vector<TreemapBox>& outBoxes);
 
+uint32_t HitTestTreemap(const std::vector<TreemapBox>& boxes, POINT point);
+
 struct TreemapOverlay
 {
     uint32_t hover = ss::Node::kNone;

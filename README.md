@@ -2,8 +2,9 @@
 
 **English** | [中文](README_CN.md)
 
-A lightweight native Win32 disk space analyzer with a V-Sync Direct2D treemap,
-Per-Monitor V2 DPI, dark mode, direct NTFS `$MFT` scanning, and a read-only MCP server.
+A lightweight native Win32 disk-space analyzer with a V-Sync Direct2D treemap,
+Per-Monitor V2 DPI, Windows system/dark/light themes, direct NTFS `$MFT` scanning,
+and a standalone read-only MCP server.
 
 [Download NeoSniffer for Windows](https://github.com/yssite/neosniffer/releases/latest)
 
@@ -13,44 +14,43 @@ Per-Monitor V2 DPI, dark mode, direct NTFS `$MFT` scanning, and a read-only MCP 
 
 | Feature | Details |
 |---|---|
-| Extremely Light | The whole app is a **single ~1.7 MB exe** - statically linked, no installer, no runtime, no third-party DLLs. Only Windows system DLLs are used. |
-| High DPI | Per-Monitor V2, layout recalculated per paint |
-| Dark / light theme | Custom-drawn menu bar, popups, tooltips, dialogs |
-| NTFS `$MFT` direct read | Reads the MFT run list directly; needs admin, falls back to a parallel directory walk automatically |
-| Nested treemap | Hardware-accelerated Direct2D and V-Sync by default on supported devices, with GDI fallback |
-| Filter DSL | e.g. `*.iso;>1gb;>2weeks;:red` |
-| Export | Template DSL (`{script}`, `if X ? {a} : {b}`, `leftpad/rightpad`) |
-| Snapshots | `.ssx` (native) / `.sns` (SpaceSniffer-compatible, read) / `.du` (text) |
-| i18n | Chinese / English, follows the system language by default |
-| Shell integration | “Analyze with NeoSniffer” in folder / background / drive context menus |
-| MCP server | stdio JSON-RPC, 11 read-only tools |
+| Portable & lightweight | Single standalone GUI executable (**under 2 MB**), statically linked with no installer, no runtime, and no third-party DLLs — uses Windows system DLLs only |
+| High DPI | Per-Monitor V2 DPI scaling across the main window, views, and Settings/Log/Help windows |
+| System / Dark / Light theme | Follows Windows theme by default; custom-drawn menu bar, popups, toolbar, tabs, tooltips, and dialogs |
+| Dual scan engine | Direct NTFS `$MFT` reading when elevated, with automatic fallback to parallel `FindFirstFileExW` directory enumeration |
+| Nested treemap | Hardware-accelerated Direct2D + DirectWrite with V-Sync by default on supported devices, plus automatic or manual GDI fallback |
+| Filter DSL | Semicolon-separated AND filters with `\|` negation, e.g. `*.iso;>1gb;>2weeks;:red` |
+| Export templates | Built-in templates (`Summary`, `Simple file list`, `File report`, `First level`, `CSV`) using `{script}`, `if`, and `leftpad`/`rightpad` |
+| Snapshots | `.ssx` (native read/write), `.du` (text read/write), `.sns` (SpaceSniffer-compatible read) |
+| Bilingual UI | Simplified Chinese and English, following the Windows UI language by default |
+| Explorer integration | Optional per-user (`HKCU`) “Analyze with NeoSniffer” context menu for folders, directory backgrounds, and drives |
+| MCP server | Standalone `NeoSniffer.Mcp.exe` speaking JSON-RPC 2.0 over stdio with 11 read-only analysis tools |
 
 ## Requirements
 
 - Windows 10 / 11 (x64 or ARM64)
-- To build: [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) 20.x with clang 20 and lld
+- To build from source: [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) 20.x (`clang++` + `windres`/`llvm-rc`)
 
 ## Build
 
 ```powershell
 # x64
-powershell -ExecutionPolicy Bypass -File build.ps1
+powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64
 
 # Windows on ARM (cross-compile on x64)
 powershell -ExecutionPolicy Bypass -File build.ps1 -Target arm64
 
-# unit tests
-powershell -ExecutionPolicy Bypass -File build.ps1 -Test
+# Build and run unit tests
+powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Test
 ```
 
-Output: `out\NeoSniffer.exe`, `out\NeoSniffer.Mcp.exe`.
+Output: `out\NeoSniffer.exe`, `out\NeoSniffer.Mcp.exe`. For full build and test details, see [docs/TESTING.md](docs/TESTING.md).
 
 ## Usage
 
-Double-click the exe and pick a drive, or drop a folder into the window.
-Double-click a box to drill in. Press `Backspace` to go back.
-To switch between Direct2D and GDI, open **Settings → Appearance → Renderer (after restart)**.
-The new selection takes effect the next time you start NeoSniffer.
+- Double-click `NeoSniffer.exe` and pick a drive, click **Browse Folder...** (`Ctrl+O`), or drag and drop folders or `.ssx` / `.sns` / `.du` snapshots directly onto the window.
+- Double-click a box (or press `Enter` on a selected folder) to drill in; press `Backspace`, `Alt+Left`, or the mouse Back button to go back; press `Ctrl+L` to open the filter bar.
+- To switch between Direct2D and GDI, open **Settings → Appearance → Renderer (after restart)** (`Ctrl+,`). The change takes effect the next time NeoSniffer starts.
 
 Command line:
 
@@ -61,39 +61,45 @@ NeoSniffer.exe load snapshot.ssx filter "*.iso;>1gb"
 NeoSniffer.exe scan D:\ export "Summary" "report.txt" autoclose
 ```
 
-## MCP server
+## MCP Server
 
-`NeoSniffer.Mcp.exe` speaks JSON-RPC over stdio. Tools: `scan`, `list_children`,
-`largest_files`, `largest_folders`, `search`, `tree`, `file_types`,
-`duplicates`, `cleanup_candidates`, `volume_info`, `export_report`.
+`NeoSniffer.Mcp.exe` speaks JSON-RPC 2.0 over local stdio and never modifies or deletes files.
+Available tools (11): `scan`, `list_children`, `largest_files`, `largest_folders`,
+`search`, `tree`, `file_types`, `duplicates`, `cleanup_candidates`, `volume_info`, `export_report`.
 
-In 1.1, `export_report` accepts `path`, optional `config` (default `Summary`) and optional
-`max_nodes`. It returns report text and a `truncated` flag through MCP. The former
-`output` argument has been removed. File exports are available from the desktop app or CLI.
-Duplicate and cleanup results are candidates for manual review. Scan totals cover
-discovered files, and used, free, and total volume bytes are reported separately.
+- `export_report` returns bounded report text and a `truncated` flag over stdio (file exports are handled by the desktop app or CLI).
+- `duplicates` and `cleanup_candidates` are heuristic candidates for manual review only.
+- Scanned totals cover discovered files; volume total, used, and free bytes are reported separately.
 
 ```json
 {
   "mcpServers": {
     "neosniffer": {
-      "command": "C:\\Tools\\NeoSniffer\\NeoSniffer.Mcp.exe",
+      "command": "<path-to-neosniffer>\\NeoSniffer.Mcp.exe",
       "args": []
     }
   }
 }
 ```
 
-## Known limitations
+See [docs/MCP.md](docs/MCP.md) for full tool schemas, limits, and caching behavior.
 
-- Cancelling UAC at startup continues in standard-user mode with directory enumeration.
-- NTFS tests use synthetic records. Native 4Kn drives and unusual UNC paths have limited hardware coverage.
+## Known Limitations
+
+- Declining UAC when launching elevated continues in standard-user mode using directory enumeration.
+- Automated NTFS `$MFT` parser tests use synthetic records; native 4Kn drives, unusual UNC paths, and multi-monitor mixed-DPI transitions rely on real-hardware testing.
+- Legacy `.sns` snapshots do not store explicit parent IDs; folder nesting is inferred by aggregate size and can be ambiguous when adjacent folders share the same size.
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md) · [Product & UX Design](docs/DESIGN.md) · [Formats & CLI](docs/FORMATS.md) · [MCP Protocol](docs/MCP.md) · [Building & Testing](docs/TESTING.md)
+- [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## Disclaimer
 
 NeoSniffer is an **unofficial, independent reimplementation**. It contains no code from the
 original SpaceSniffer by Umberto Uderzo and is not affiliated with or endorsed by its author.
-It can read SpaceSniffer snapshot and configuration files for interoperability only.
+It reads SpaceSniffer snapshot and configuration formats for interoperability only.
 
 ## License
 

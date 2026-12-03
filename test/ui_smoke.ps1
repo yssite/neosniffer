@@ -2,7 +2,8 @@
 # Runs an isolated copy of out\NeoSniffer.exe against a synthetic temp folder;
 # never modifies user files or the repository's local NeoSnifferConfig.xml.
 param(
-    [string]$OutDir = (Join-Path ([IO.Path]::GetTempPath()) 'neosniffer-ui-smoke')
+    [string]$OutDir = (Join-Path ([IO.Path]::GetTempPath()) 'neosniffer-ui-smoke'),
+    [switch]$Lifecycle
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,6 +64,9 @@ public static class NeoUiSmoke {
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern uint GetGuiResources(IntPtr process, uint flags);
+    [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr SendMessageTimeout(
+        IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp, uint flags, uint ms, out UIntPtr result);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect r);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
     public struct Rect { public int Left, Top, Right, Bottom; }
@@ -261,6 +265,112 @@ try {
     Start-Sleep -Milliseconds 200
     Capture $main '14_treemap_dark_en_gdi.png'
 } finally { StopApp $p }
+
+if ($Lifecycle) {
+    function Views($main) {
+        $view = [IntPtr]::Zero
+        while ($true) {
+            $view = [NeoUiSmoke]::FindWindowEx($main, $view, 'NeoSnifferViewWindow', [NullString]::Value)
+            if ($view -eq [IntPtr]::Zero) { break }
+            $view
+        }
+    }
+    function Canvas($view) {
+        return [NeoUiSmoke]::FindWindowEx($view, [IntPtr]::Zero, 'NeoSnifferTreemapCanvas', [NullString]::Value)
+    }
+    function Command($main, $id) {
+        [NeoUiSmoke]::PostMessage($main, 0x111, [IntPtr]$id, [IntPtr]::Zero) | Out-Null
+    }
+    function Probe($main) {
+        $result = [UIntPtr]::Zero
+        if ([NeoUiSmoke]::SendMessageTimeout($main, 0, [IntPtr]::Zero, [IntPtr]::Zero, 0x2, 500, [ref]$result) -eq [IntPtr]::Zero) {
+            throw 'Main window did not service a message in 500 ms'
+        }
+    }
+    function SampleResources($process, $cycles, $backend) {
+        $process.Refresh()
+        [pscustomobject]@{
+            Backend = $backend
+            Cycles = $cycles
+            PrivateMiB = [math]::Round($process.PrivateMemorySize64 / 1MB, 2)
+            Handles = $process.HandleCount
+            Gdi = [NeoUiSmoke]::GetGuiResources($process.Handle, 0)
+            User = [NeoUiSmoke]::GetGuiResources($process.Handle, 1)
+        }
+    }
+    $other = Join-Path $OutDir ('other_' + [char]0x6587)
+    $deep = $other
+    foreach ($i in 1..20) { $deep = Join-Path $deep "depth$i" }
+    $null = New-Item -ItemType Directory -Path $deep, (Join-Path $other 'empty') -Force
+    $deepFile = Join-Path $deep 'leaf.bin'
+    [IO.File]::WriteAllBytes($deepFile, [byte[]](1,2,3))
+    $fixture = Join-Path $OutDir 'large.du'
+    $writer = New-Object IO.StreamWriter($fixture, $false, (New-Object Text.UTF8Encoding($false)))
+    try {
+        $writer.WriteLine('<dir> 1005715456 X:\Audit')
+        $writer.WriteLine('268435456 X:\Audit\large.bin')
+        foreach ($i in 1..180000) { $writer.WriteLine("4096 X:\Audit\file-$i.txt") }
+    } finally { $writer.Dispose() }
+
+    WriteCfg $true 'en' $true
+    $p = Start-Process -FilePath $exe -ArgumentList ('scan "{0}" scan "{1}" load "{2}"' -f $other,$sample,$fixture) -PassThru
+    try {
+        $main = WaitHwnd { $p.Refresh(); $p.MainWindowHandle }
+        $visible = WaitHwnd {
+            $views = @(Views $main)
+            if ($views.Count -eq 3) { $views | Where-Object { [NeoUiSmoke]::IsWindowVisible($_) } }
+        }
+        if ($visible -eq [IntPtr]::Zero) { throw 'Three views did not open' }
+        Probe $main
+        [NeoUiSmoke]::PostMessage($main, 0x0208, [IntPtr]::Zero, (Pt $main 85 81)) | Out-Null
+        if ((WaitHwnd { if (@(Views $main).Count -eq 2) { $main } }) -eq [IntPtr]::Zero -or
+            ![NeoUiSmoke]::IsWindowVisible($visible)) { throw 'Closing a background tab changed the active view' }
+        $canvas = WaitHwnd { $c = Canvas $visible; if ([NeoUiSmoke]::IsWindowVisible($c)) { $c } }
+        if ($canvas -eq [IntPtr]::Zero) { throw 'Large snapshot did not finish' }
+        Capture $main '15_large_snapshot.png'
+        Command $main 1031
+        $live = WaitHwnd {
+            $views = @(Views $main)
+            if ($views.Count -eq 1 -and [NeoUiSmoke]::IsWindowVisible((Canvas $views[0]))) { $views[0] }
+        }
+        if ($live -eq [IntPtr]::Zero) { throw 'Could not return to the live scan' }
+        Command $main 1009
+        Command $main 1027
+        Command $main 1027
+        Probe $main
+        Start-Sleep -Milliseconds 220
+        if ([NeoUiSmoke]::IsWindowVisible((Canvas $live))) { throw 'Cancelled scan published results' }
+        Command $main 1009
+        if ((WaitHwnd { $c = Canvas $live; if ([NeoUiSmoke]::IsWindowVisible($c)) { $c } }) -eq [IntPtr]::Zero) {
+            throw 'Retry did not publish a fresh scan'
+        }
+        Command $main 1009
+        Command $main 1031
+        Probe $main
+        if ((WaitHwnd { if (@(Views $main).Count -eq 0) { $main } }) -eq [IntPtr]::Zero) { throw 'Active scanning tab failed to close' }
+    } finally { StopApp $p }
+
+    $samples = foreach ($mode in @($true, $false)) {
+        WriteCfg $false 'en' $mode
+        $p = Start-Process -FilePath $exe -ArgumentList ('scan "{0}"' -f $sample) -PassThru
+        try {
+            $main = WaitHwnd { $p.Refresh(); $p.MainWindowHandle }
+            $view = WaitHwnd { $v = Views $main; if ($v -and [NeoUiSmoke]::IsWindowVisible((Canvas $v))) { $v } }
+            if ($view -eq [IntPtr]::Zero) { throw 'Treemap did not appear for navigation loop' }
+            $backend = if ($mode) { 'Direct2D requested' } else { 'GDI forced' }
+            foreach ($i in 1..60) {
+                [NeoUiSmoke]::PostMessage($view, 0x0203, [IntPtr]::Zero, (Pt $view 60 42)) | Out-Null
+                Start-Sleep -Milliseconds 70
+                Command $main 1005
+                Start-Sleep -Milliseconds 70
+                if ($i % 15 -eq 0) { Probe $main; SampleResources $p $i $backend }
+            }
+        } finally { StopApp $p }
+    }
+    $samples | Export-Csv -NoTypeInformation (Join-Path $OutDir 'resources.csv')
+    $samples | Format-Table -AutoSize
+    Write-Host 'Lifecycle smoke passed (load, background close, Cancel, Retry, scanning close, rapid navigation).'
+}
 
 Write-Host "UI smoke passed. Screenshots written to: $shots"
 Get-ChildItem $shots | Select-Object Name, Length | Format-Table -AutoSize

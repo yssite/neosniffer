@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <io.h>
 #include <ctime>
 #include <cmath>
 #include <list>
@@ -41,7 +43,26 @@ struct Value
     bool AsBool(bool d = false) const { return type == Bool ? b : d; }
 };
 
-static void SkipWs(const std::string& s, size_t& i) { while (i < s.size() && isspace((unsigned char)s[i])) ++i; }
+static void SkipWs(const std::string& s, size_t& i)
+{
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+}
+
+static bool ParseHexQuad(const std::string& s, size_t& i, unsigned& value)
+{
+    if (s.size() - i < 4) return false;
+    value = 0;
+    for (int n = 0; n < 4; ++n)
+    {
+        unsigned char c = s[i++];
+        if (c >= '0' && c <= '9') c -= '0';
+        else if (c >= 'a' && c <= 'f') c = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') c = c - 'A' + 10;
+        else return false;
+        value = (value << 4) | c;
+    }
+    return true;
+}
 
 static bool ParseString(const std::string& s, size_t& i, std::string& out)
 {
@@ -52,6 +73,7 @@ static bool ParseString(const std::string& s, size_t& i, std::string& out)
     {
         char c = s[i++];
         if (c == '"') return true;
+        if ((unsigned char)c < 0x20) return false;
         if (c == '\\' && i < s.size())
         {
             char e = s[i++];
@@ -60,20 +82,36 @@ static bool ParseString(const std::string& s, size_t& i, std::string& out)
                 case 'n': out += '\n'; break;
                 case 't': out += '\t'; break;
                 case 'r': out += '\r'; break;
+                case 'b': out += '\b'; break;
+                case 'f': out += '\f'; break;
                 case '"': out += '"'; break;
                 case '\\': out += '\\'; break;
                 case '/': out += '/'; break;
                 case 'u':
                 {
-                    if (i + 4 > s.size()) return false;
-                    unsigned cp = (unsigned)strtoul(s.substr(i, 4).c_str(), nullptr, 16);
-                    i += 4;
+                    unsigned cp;
+                    if (!ParseHexQuad(s, i, cp)) return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF)
+                    {
+                        if (s.compare(i, 2, "\\u") != 0) return false;
+                        i += 2;
+                        unsigned low;
+                        if (!ParseHexQuad(s, i, low) || low < 0xDC00 || low > 0xDFFF) return false;
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                    }
+                    else if (cp >= 0xDC00 && cp <= 0xDFFF) return false;
                     if (cp < 0x80) out += (char)cp;
                     else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
-                    else { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+                    else
+                    {
+                        if (cp >= 0x10000) out += (char)(0xF0 | (cp >> 18));
+                        out += (char)((cp < 0x10000 ? 0xE0 : 0x80) | ((cp >> 12) & 0x3F));
+                        out += (char)(0x80 | ((cp >> 6) & 0x3F));
+                        out += (char)(0x80 | (cp & 0x3F));
+                    }
                     break;
                 }
-                default: out += e;
+                default: return false;
             }
         }
         else out += c;
@@ -249,6 +287,7 @@ static bool GetTree(const std::wstring& pathIn, Tree** out, std::wstring& error,
 {
     std::wstring path = Trim(pathIn);
     if (path.empty()) { error = L"path is required"; return false; }
+    if (path.find(L'\0') != std::wstring::npos) { error = L"invalid path"; return false; }
     std::wstring normKey = NormalizePathForMatch(path);
     if (normKey.size() == 2 && normKey[1] == L':') {
         normKey += L'\\';
@@ -799,36 +838,25 @@ static bool ReadLineBounded(FILE* in, std::string& out, bool& tooLarge)
 {
     out.clear();
     tooLarge = false;
-    char chunk[8192];
-    bool gotAny = false;
-    while (fgets(chunk, sizeof(chunk), in))
+    for (int c; (c = _fgetc_nolock(in)) != EOF;)
     {
-        gotAny = true;
-        size_t len = strlen(chunk);
-        bool hasNl = (len > 0 && chunk[len - 1] == '\n');
-        if (!tooLarge)
+        if (c == '\n') return true;
+        if (tooLarge) continue;
+        if (out.size() == kMaxRequestBytes)
         {
-            if (out.size() + len > kMaxRequestBytes)
-            {
-                tooLarge = true;
-                out.clear();
-            }
-            else
-            {
-                out.append(chunk, len);
-            }
+            tooLarge = true;
+            out.clear();
         }
-        if (hasNl) break;
+        else out.push_back((char)c);
     }
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r'))
-        out.pop_back();
-    return gotAny;
+    return tooLarge || !out.empty();
 }
 
 int wmain(int argc, wchar_t** argv)
 {
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
+    _setmode(_fileno(stdin), _O_BINARY);
     g_cfg = AppConfig::Default();
     // P0-5: use 4096-wchar buffer and check GetModuleFileNameW return value to avoid MAX_PATH truncation / UB.
     std::wstring exe(4096, L'\0');
@@ -852,7 +880,7 @@ int wmain(int argc, wchar_t** argv)
             WriteLine("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request too large\"}}");
             continue;
         }
-        if (line.empty()) continue;
+        if (line.empty() || line == "\r") continue;
 
         json::Value req;
         size_t i = 0;
@@ -872,15 +900,13 @@ int wmain(int argc, wchar_t** argv)
         const json::Value& idv = req["id"];
         if (idv.type == json::Value::Str) id = json::Escape(idv.str);
         else if (idv.type == json::Value::Num) id = idv.str;
+        else if (idv.type == json::Value::Null && req.obj.contains("id")) id = "null";
 
         std::string method = req["method"].AsString();
-        if (method.empty())
+        if (method.empty() || (id.empty() && req.obj.contains("id")))
         {
-            if (!id.empty())
-            {
-                WriteLine("{\"jsonrpc\":\"2.0\",\"id\":" + id +
-                          ",\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}");
-            }
+            WriteLine("{\"jsonrpc\":\"2.0\",\"id\":" + (id.empty() ? "null" : id) +
+                      ",\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}");
             continue;
         }
 

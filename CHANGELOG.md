@@ -4,6 +4,19 @@ All notable changes to NeoSniffer will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- Keep the window responsive while stopping a scan, closing a busy tab, or opening a snapshot. Closing a background tab keeps the current tab active, and command-line exports stay attached to the requested scan or snapshot.
+- Use the visible treemap geometry for clicks during zoom, hide treemap tooltips while typing a filter, preserve the current breadcrumb in narrow views, and distinguish matches that are too small to draw from a filter with no matches.
+- Keep color tags when changing or clearing filters and update tag-based filters after tagging.
+- Use actual allocated bytes for sparse and compressed files when directory enumeration can query them.
+- Reject incomplete snapshot records, preserve timestamp and attribute fields from legacy SNS file records, and improve DU imports with Unicode paths, a UTF-8 BOM, or tab separators.
+- Preserve the previous configuration if saving fails and report the failure in Settings.
+- Restore file rows and folder headings in built-in exports that use conditional templates.
+- Preserve supplementary Unicode characters in MCP requests and response IDs, and keep malformed requests on their own lines.
+
 ## [1.1.1] - 2026-12-02
 
 ### Added

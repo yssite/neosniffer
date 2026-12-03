@@ -115,7 +115,6 @@ struct ScanOptions
 {
     enum Mode { Auto, Fast, Mft } mode = Auto;
     bool scanAds = false;
-    bool fastDiskSize = true;
     int  threads = 0;             // 0 = auto
     bool includePseudo = true;
 };
@@ -125,8 +124,11 @@ struct ScanProgress
     volatile LONG64 files = 0;
     volatile LONG64 dirs = 0;
     volatile LONG64 bytes = 0;
-    volatile LONG state = 0;      // 0 = running, 1 = done, 2 = cancelled, 3 = failed
+    volatile LONG cancelRequested = 0;
     wchar_t  message[256] = {};
+
+    bool CancellationRequested() { return InterlockedCompareExchange(&cancelRequested, 0, 0) != 0; }
+    void RequestCancel() { InterlockedExchange(&cancelRequested, 1); }
 };
 
 // Runs a scan of `path` into `out`. `progress` may be null.
@@ -249,8 +251,9 @@ struct FilterExpr
     bool Matches(const Tree& t, uint32_t node, const FileClasses& fc) const;
 };
 
-// Returns a projected tree (files not matching dropped, empty folders dropped).
-bool ProjectFilter(const Tree& src, uint32_t node, const FilterExpr& fx, const FileClasses& fc, Tree& out);
+// Returns a projected tree and optionally the source index of each projected node.
+bool ProjectFilter(const Tree& src, uint32_t node, const FilterExpr& fx, const FileClasses& fc,
+                   Tree& out, std::vector<uint32_t>* sourceNodes = nullptr);
 
 // ---------------------------------------------------------------- export
 struct ExportResult { bool ok = false; std::wstring message; int64_t bytes = 0; };

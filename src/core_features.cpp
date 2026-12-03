@@ -1,6 +1,7 @@
 // Config XML, filter DSL, export template engine and snapshot formats.
 #include "core.h"
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -35,8 +36,7 @@ static std::wstring ReadWholeFile(const std::wstring& path)
         total += got;
     }
     CloseHandle(h);
-    buf.resize(total);
-    if (buf.empty()) return L"";
+    if (total != buf.size()) return L"";
     int need = MultiByteToWideChar(CP_UTF8, 0, buf.data(), (int)buf.size(), nullptr, 0);
     if (need <= 0) return L"";
     std::wstring w((size_t)need, L'\0');
@@ -44,7 +44,7 @@ static std::wstring ReadWholeFile(const std::wstring& path)
     return w;
 }
 
-static bool WriteWholeFile(const std::wstring& path, const std::wstring& text)
+static bool WriteWholeFile(const std::wstring& path, const std::wstring& text, bool replaceAtomically = false)
 {
     std::string buf;
     if (!text.empty())
@@ -56,7 +56,14 @@ static bool WriteWholeFile(const std::wstring& path, const std::wstring& text)
     }
     // P0-5: support >MAX_PATH output paths via \\?\ prefix.
     std::wstring lp = ToLongPath(path);
-    HANDLE h = CreateFileW(lp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    std::wstring dest = lp;
+    if (replaceAtomically)
+    {
+        dest += L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                std::to_wstring(GetCurrentThreadId()) + L"." + std::to_wstring(GetTickCount64());
+    }
+    HANDLE h = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr,
+                           replaceAtomically ? CREATE_NEW : CREATE_ALWAYS, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     size_t total = 0;
     bool ok = true;
@@ -67,7 +74,13 @@ static bool WriteWholeFile(const std::wstring& path, const std::wstring& text)
         if (!WriteFile(h, buf.data() + total, want, &wrote, nullptr) || wrote == 0) { ok = false; break; }
         total += wrote;
     }
+    if (ok && replaceAtomically) ok = FlushFileBuffers(h) != FALSE;
     CloseHandle(h);
+    if (replaceAtomically)
+    {
+        if (ok) ok = MoveFileExW(dest.c_str(), lp.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        if (!ok) DeleteFileW(dest.c_str());
+    }
     return ok;
 }
 
@@ -210,9 +223,9 @@ static std::vector<ExportConfig> DefaultExports()
     mk(L"File report", L"NeoSniffer-report", L".txt", L"files", L"size",
        L"{script}{   if {<%isfile%>} == {true}\r\n"
        L"  ? {  [{leftpad{<%disksize%>}{ }{8}}] <%file%>{&br}}\r\n"
-       L"  : {   if {<%containsfiles%>} == {true}\r\n"
+       L"  : {{  if {<%containsfiles%>} == {true}\r\n"
        L"      ? {{&br}<%pathfile%> [<%disksize%>]{&br}}\r\n"
-       L"    }\r\n}");
+       L"    }}\r\n}");
     mk(L"First level", L"NeoSniffer-level1", L".txt", L"name", L"size",
        L"{script}{ if {<%nestinglevel%>} == {1} ? {<%disksize%>\t<%name%>{&br}}}");
     mk(L"CSV", L"NeoSniffer-export", L".csv", L"files", L"size",
@@ -232,7 +245,9 @@ bool AppConfig::Load(const std::wstring& file)
 {
     path = file;
     std::wstring xml = ReadWholeFile(file);
-    if (xml.empty()) return false;
+    const size_t root = xml.find(L"<SpaceSnifferConfig");
+    if (root == std::wstring::npos || xml.find(L"</SpaceSnifferConfig>", root) == std::wstring::npos)
+        return false;
 
     refreshDelayMs = ToInt(XmlValue(xml, L"refreshDelayMs"), refreshDelayMs);
     zoomTimeMs = ToInt(XmlValue(xml, L"zoomTimeMs"), zoomTimeMs);
@@ -370,7 +385,7 @@ bool AppConfig::Save() const
     }
     x += L"  </fileGroups>\r\n";
     x += L"</SpaceSnifferConfig>\r\n";
-    return WriteWholeFile(path, x);
+    return WriteWholeFile(path, x, true);
 }
 
 // ============================================================ filter
@@ -618,7 +633,7 @@ bool FilterExpr::Matches(const Tree& t, uint32_t node, const FileClasses& fc) co
 }
 
 static uint32_t ProjectNode(const Tree& src, uint32_t node, const FilterExpr& fx, const FileClasses& fc,
-                            Tree& out, uint32_t parentOut, int depth)
+                            Tree& out, std::vector<uint32_t>* sourceNodes, uint32_t parentOut, int depth)
 {
     if (!src.Valid(node) || src.nodes[node].IsVirtual() || depth > 512) return kNone;
     const Node& n = src.nodes[node];
@@ -626,20 +641,23 @@ static uint32_t ProjectNode(const Tree& src, uint32_t node, const FilterExpr& fx
     {
         if (!fx.Matches(src, node, fc)) return kNone;
         uint32_t idx = out.AddNode(parentOut, src.Name(node), Kind::File);
+        if (sourceNodes) sourceNodes->push_back(node);
         Node& d = out.nodes[idx];
         d.size = n.size; d.disk = n.disk; d.attrs = n.attrs; d.tag = n.tag;
+        d.group = n.group;
         d.created = n.created; d.modified = n.modified; d.accessed = n.accessed;
         return idx;
     }
 
     size_t namesBefore = out.names.size();
     uint32_t idx = out.AddNode(parentOut, src.Name(node), (Kind)n.kind);
+    if (sourceNodes) sourceNodes->push_back(node);
     out.nodes[idx].attrs = n.attrs; out.nodes[idx].tag = n.tag; out.nodes[idx].created = n.created;
     out.nodes[idx].modified = n.modified; out.nodes[idx].accessed = n.accessed;
     bool any = false;
     for (uint32_t c = n.firstChild; c != kNone; c = src.nodes[c].nextSibling)
     {
-        uint32_t sub = ProjectNode(src, c, fx, fc, out, idx, depth + 1);
+        uint32_t sub = ProjectNode(src, c, fx, fc, out, sourceNodes, idx, depth + 1);
         if (sub != kNone) any = true;
     }
     if (!any && parentOut != kNone)
@@ -647,17 +665,20 @@ static uint32_t ProjectNode(const Tree& src, uint32_t node, const FilterExpr& fx
         out.nodes[parentOut].firstChild = out.nodes[idx].nextSibling;
         out.nodes.pop_back();
         out.names.resize(namesBefore);
+        if (sourceNodes) sourceNodes->pop_back();
         return kNone;
     }
     return idx;
 }
 
-bool ProjectFilter(const Tree& src, uint32_t node, const FilterExpr& fx, const FileClasses& fc, Tree& out)
+bool ProjectFilter(const Tree& src, uint32_t node, const FilterExpr& fx, const FileClasses& fc,
+                   Tree& out, std::vector<uint32_t>* sourceNodes)
 {
     out.Clear();
+    if (sourceNodes) sourceNodes->clear();
     if (!src.Valid(node)) return false;
     out.bytesPerCluster = src.bytesPerCluster;
-    uint32_t idx = ProjectNode(src, node, fx, fc, out, kNone, 0);
+    uint32_t idx = ProjectNode(src, node, fx, fc, out, sourceNodes, kNone, 0);
     if (idx == kNone) return false;
     out.root = idx;
     out.rootPath = src.Path(node);
@@ -957,7 +978,9 @@ private:
         if (opPos == std::wstring::npos) { opPos = cond.find(L"!="); tk.op = L"!="; }
         if (opPos != std::wstring::npos)
         {
-            Parser pl(cond.substr(0, opPos), depth_ + 1), pr(cond.substr(opPos + 2), depth_ + 1);
+            const auto left = cond.substr(0, opPos);
+            const auto right = cond.substr(opPos + 2);
+            Parser pl(left, depth_ + 1), pr(right, depth_ + 1);
             tk.left = pl.ParseSeq(L'\0');
             tk.right = pr.ParseSeq(L'\0');
         }
@@ -1127,17 +1150,20 @@ uint64_t GetU64(const std::string& b, size_t& p)
     for (int i = 0; i < 8 && p < b.size(); ++i) v |= (uint64_t)(uint8_t)b[p++] << (8 * i);
     return v;
 }
-std::wstring GetStr(const std::string& b, size_t& p)
+bool GetStr(const std::string& b, size_t& p, std::wstring* value)
 {
-    uint32_t n = GetU32(b, p);
-    std::wstring s;
-    for (uint32_t i = 0; i < n && p + 1 < b.size(); ++i)
+    if (b.size() - p < 4) return false;
+    const uint32_t n = GetU32(b, p);
+    if (n > (b.size() - p) / 2) return false;
+    if (value)
     {
-        wchar_t c = (wchar_t)(uint8_t)b[p] | ((wchar_t)(uint8_t)b[p + 1] << 8);
-        p += 2;
-        s += c;
+        if (n > UINT16_MAX) return false;
+        value->resize(n);
+        for (size_t i = 0; i < n; ++i)
+            (*value)[i] = (wchar_t)(uint8_t)b[p + i * 2] | ((wchar_t)(uint8_t)b[p + i * 2 + 1] << 8);
     }
-    return s;
+    p += (size_t)n * 2;
+    return true;
 }
 uint64_t FtToU64(const FILETIME& ft) { ULARGE_INTEGER u; u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime; return u.QuadPart; }
 FILETIME U64ToFt(uint64_t v) { FILETIME ft; ULARGE_INTEGER u; u.QuadPart = v; ft.dwLowDateTime = u.LowPart; ft.dwHighDateTime = u.HighPart; return ft; }
@@ -1184,7 +1210,7 @@ bool ReadBinaryFile(const std::wstring& path, std::string& data)
         if (got == 0) break;
         total += got;
     }
-    data.resize(total);
+    ok = ok && total == data.size();
     CloseHandle(h);
     return ok;
 }
@@ -1228,17 +1254,23 @@ void SerializeNode(const Tree& t, uint32_t root, std::string& b)
     }
 }
 
-void DeserializeNode(const std::string& b, size_t& p, Tree& t, uint32_t parent, int depth)
+bool DeserializeNode(const std::string& b, size_t& p, Tree& t, uint32_t parent, int depth)
 {
-    if (depth > kMaxSnapshotDepth || p >= b.size()) return;
-    Kind kind = (Kind)(uint8_t)b[p++];
-    std::wstring name = GetStr(b, p);
-    std::wstring path = GetStr(b, p);
-    if (p + 8 + 8 + 4 + 8 + 8 + 8 + 1 + 2 + 4 > b.size()) return;
-    uint32_t idx = t.AddNode(parent, name, kind);
+    constexpr size_t payloadBytes = 8 + 8 + 4 + 8 + 8 + 8 + 1 + 2 + 4;
+    if (depth > kMaxSnapshotDepth || p >= b.size()) return false;
+    uint8_t kind = (uint8_t)b[p++];
+    if (kind < (uint8_t)Kind::Drive || kind > (uint8_t)Kind::Missing) return false;
+    std::wstring name;
+    if (!GetStr(b, p, &name) || !GetStr(b, p, nullptr) || b.size() - p < payloadBytes)
+        return false;
+    if (name.empty() || name.find(L'\0') != std::wstring::npos) return false;
+    uint64_t size = GetU64(b, p);
+    uint64_t disk = GetU64(b, p);
+    if (size > INT64_MAX || disk > INT64_MAX) return false;
+    uint32_t idx = t.AddNode(parent, name, (Kind)kind);
     Node& n = t.nodes[idx];
-    n.size = (int64_t)GetU64(b, p);
-    n.disk = (int64_t)GetU64(b, p);
+    n.size = (int64_t)size;
+    n.disk = (int64_t)disk;
     n.attrs = GetU32(b, p);
     n.created = U64ToFt(GetU64(b, p));
     n.modified = U64ToFt(GetU64(b, p));
@@ -1247,8 +1279,10 @@ void DeserializeNode(const std::string& b, size_t& p, Tree& t, uint32_t parent, 
     n.group = (int16_t)((uint8_t)b[p] | ((uint8_t)b[p + 1] << 8));
     p += 2;
     uint32_t count = GetU32(b, p);
-    for (uint32_t i = 0; i < count && p < b.size(); ++i) DeserializeNode(b, p, t, idx, depth + 1);
-    (void)path;
+    if ((count && !n.IsFolder()) || count > (b.size() - p) / (1 + 4 + 4 + payloadBytes)) return false;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!DeserializeNode(b, p, t, idx, depth + 1)) return false;
+    return true;
 }
 
 // --- .sns ---------------------------------------------------------------
@@ -1335,17 +1369,15 @@ void PutSnsRecord(std::string& b, const Tree& t, uint32_t root, bool rootFlag)
 
 std::string B64Decode(const std::string& in)
 {
-    static int rev[256];
-    static bool init = false;
-    if (!init)
-    {
-        for (int i = 0; i < 256; ++i) rev[i] = -1;
+    static const auto rev = [] {
+        std::vector<int> table(256, -1);
         const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for (int i = 0; i < 64; ++i) rev[(uint8_t)tbl[i]] = i;
-        init = true;
-    }
+        for (int i = 0; i < 64; ++i) table[(uint8_t)tbl[i]] = i;
+        return table;
+    }();
     std::string out;
-    int val = 0, bits = -8;
+    uint32_t val = 0;
+    int bits = -8;
     for (unsigned char c : in)
     {
         if (c == '=' ) break;
@@ -1421,12 +1453,16 @@ bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error)
     if (!ReadBinaryFile(path, d)) { error = L"无法打开文件"; return false; }
     if (d.empty()) { error = L"空快照"; return false; }
 
-    if (d.size() > 4 && d.compare(0, 4, "SSX1") == 0)
+    if (d.starts_with("SSX1"))
     {
         out.Clear();
         size_t p = 4;
-        DeserializeNode(d, p, out, kNone, 0);
-        if (out.nodes.empty()) { error = L"快照数据损坏"; return false; }
+        if (!DeserializeNode(d, p, out, kNone, 0) || p != d.size())
+        {
+            out.Clear();
+            error = L"Invalid or incomplete SSX snapshot";
+            return false;
+        }
         out.root = 0;
         out.nodes[0].parent = kNone;
         out.Aggregate();
@@ -1436,7 +1472,7 @@ bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error)
 
     if ((uint8_t)d[0] == 2)
     {
-        // legacy .sns: best-effort with size containment
+        // Legacy .sns: reconstruct the hierarchy using size containment.
         struct Flat { uint8_t type; std::wstring name; int64_t size, disk; DWORD attrs; FILETIME c, m, a; };
         std::vector<Flat> flat;
         size_t p = 0;
@@ -1457,17 +1493,26 @@ bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error)
             f.name = name;
             if (type == 2)
             {
-                if (qStart + 46 > d.size()) break;
-                f.size = (int64_t)GetU64(d, q);
+                if (qStart + 46 > d.size()) { error = L"Incomplete SNS file record"; return false; }
+                uint64_t size = GetU64(d, q);
                 uint32_t slack = GetU32(d, q);
+                if (size > uint64_t{INT64_MAX} - slack) { error = L"Invalid SNS file size"; return false; }
+                f.size = (int64_t)size;
                 f.disk = f.size + slack;
+                f.attrs = GetU32(d, q);
+                f.c = U64ToFt(GetU64(d, q));
+                f.m = U64ToFt(GetU64(d, q));
+                f.a = U64ToFt(GetU64(d, q));
                 p = qStart + 46;
             }
             else
             {
-                if (qStart + 48 > d.size()) break;
-                f.size = (int64_t)GetU64(d, q);
-                f.disk = (int64_t)GetU64(d, q);
+                if (qStart + 48 > d.size()) { error = L"Incomplete SNS folder record"; return false; }
+                uint64_t size = GetU64(d, q);
+                uint64_t disk = GetU64(d, q);
+                if (size > INT64_MAX || disk > INT64_MAX) { error = L"Invalid SNS folder size"; return false; }
+                f.size = (int64_t)size;
+                f.disk = (int64_t)disk;
                 p = qStart + 48;
             }
             flat.push_back(std::move(f));
@@ -1489,6 +1534,10 @@ bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error)
             uint32_t idx = out.AddNode(parent, flat[i].name, kind);
             out.nodes[idx].size = flat[i].size;
             out.nodes[idx].disk = flat[i].disk;
+            out.nodes[idx].attrs = flat[i].attrs;
+            out.nodes[idx].created = flat[i].c;
+            out.nodes[idx].modified = flat[i].m;
+            out.nodes[idx].accessed = flat[i].a;
             if (kind != Kind::File) stack.push_back(idx);
         }
         out.Aggregate();
@@ -1497,11 +1546,11 @@ bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error)
     }
 
     // .du text
-    std::wstring text = ReadWholeFile(path);
-    if (text.empty()) { error = L"无法识别快照格式"; return false; }
+    if (d.size() > 256u * 1024 * 1024) { error = L"DU snapshot is too large"; return false; }
+    std::wstring text = Utf8ToW(d);
     out.Clear();
-    std::vector<uint32_t> stack;
-    size_t pos = 0;
+    std::vector<std::pair<uint32_t, std::wstring>> stack;
+    size_t pos = !text.empty() && text.front() == L'\uFEFF' ? 1 : 0;
     while (pos < text.size())
     {
         size_t nl = text.find(L'\n', pos);
@@ -1509,52 +1558,52 @@ bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error)
         pos = (nl == std::wstring::npos) ? text.size() : nl + 1;
         line = Trim(line);
         if (line.empty()) continue;
-        bool isDir = false;
-        uint64_t size = 0;
-        std::wstring pathPart;
-        if (line.rfind(L"<dir>", 0) == 0)
+        bool isDir = line.starts_with(L"<dir>");
+        if (isDir) line = Trim(line.substr(5));
+        wchar_t* end = nullptr;
+        errno = 0;
+        uint64_t size = _wcstoui64(line.c_str(), &end, 10);
+        std::wstring pathPart = Trim(end);
+        if (line.empty() || line[0] < L'0' || line[0] > L'9' || errno == ERANGE || size > INT64_MAX ||
+            (*end != L' ' && *end != L'\t') || pathPart.empty() || pathPart.find(L'\0') != std::wstring::npos)
         {
-            isDir = true;
-            std::wstring rest = Trim(line.substr(5));
-            size = _wcstoui64(rest.c_str(), nullptr, 10);
-            size_t sp = rest.find(L' ');
-            pathPart = sp == std::wstring::npos ? rest : Trim(rest.substr(sp + 1));
+            out.Clear();
+            error = L"Invalid DU snapshot record";
+            return false;
         }
-        else
-        {
-            size = _wcstoui64(line.c_str(), nullptr, 10);
-            size_t sp = line.find(L' ');
-            pathPart = sp == std::wstring::npos ? line : Trim(line.substr(sp + 1));
-        }
-        if (pathPart.empty()) continue;
         uint32_t parent = kNone;
         std::wstring nodeName = pathPart;
-        if (!out.Valid(out.root)) parent = kNone;
-        else
+        if (out.Valid(out.root))
         {
-            for (size_t k = stack.size(); k-- > 0;)
+            while (!stack.empty())
             {
-                std::wstring base = out.Path(stack[k]);
-                if (pathPart.size() > base.size() && pathPart.rfind(base, 0) == 0)
+                const auto& [node, base] = stack.back();
+                if (pathPart.size() > base.size() && _wcsnicmp(pathPart.c_str(), base.c_str(), base.size()) == 0 &&
+                    (base.back() == L'\\' || pathPart[base.size()] == L'\\'))
                 {
-                    if (base.back() == L'\\' || pathPart[base.size()] == L'\\')
-                    {
-                        parent = stack[k];
-                        size_t off = base.size();
-                        while (off < pathPart.size() && pathPart[off] == L'\\') ++off;
-                        nodeName = pathPart.substr(off);
-                        break;
-                    }
+                    size_t off = pathPart.find_first_not_of(L'\\', base.size());
+                    if (off == std::wstring::npos) break;
+                    parent = node;
+                    nodeName = pathPart.substr(off);
+                    if (isDir)
+                        nodeName.erase(nodeName.find_last_not_of(L'\\') + 1);
+                    break;
                 }
+                stack.pop_back();
             }
-            if (nodeName.empty()) nodeName = pathPart;
+            if (parent == kNone || stack.size() > kMaxSnapshotDepth)
+            {
+                out.Clear();
+                error = L"Invalid DU snapshot hierarchy";
+                return false;
+            }
         }
         Kind kind = isDir ? (out.Valid(out.root) ? Kind::Folder : Kind::Drive) : Kind::File;
         uint32_t idx = out.AddNode(parent, nodeName, kind);
         out.nodes[idx].size = (int64_t)size;
         out.nodes[idx].disk = (int64_t)size;
         if (!out.Valid(out.root)) out.root = idx;
-        if (isDir) { while (!stack.empty() && out.Path(stack.back()).size() >= pathPart.size()) stack.pop_back(); stack.push_back(idx); }
+        if (isDir) stack.emplace_back(idx, std::move(pathPart));
     }
     if (!out.Valid(out.root)) { error = L"空快照"; return false; }
     out.Aggregate();

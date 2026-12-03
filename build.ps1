@@ -35,12 +35,6 @@ if ($Target -eq "arm64") {
     $windresTarget = "x86_64-w64-mingw32"
 }
 
-# Stop running copies so the output binaries can be replaced
-foreach ($proc in @("NeoSniffer", "NeoSniffer.Mcp")) {
-    Get-Process $proc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-}
-Start-Sleep -Milliseconds 200
-
 $common = @(
     "-std=c++20", "-O2", "-municode", "-static",
     "-finput-charset=UTF-8", "-fexec-charset=UTF-8",
@@ -82,7 +76,7 @@ function Build-Binary {
     }
     $objs += $ExtraObjs
     $exe = Join-Path $outDir "$Name.exe"
-    if (Test-Path $exe) { Remove-Item $exe -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $exe) { Remove-Item -LiteralPath $exe -Force }
     & $clang @common "-Wl,--subsystem,$Subsystem" -o $exe @objs @Libs
     if ($LASTEXITCODE -ne 0) { throw "link failed: $Name" }
     $len = (Get-Item $exe).Length

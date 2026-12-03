@@ -1744,6 +1744,11 @@ struct TreemapPaint
     }
 };
 
+RECT TreemapPixelRect(const TreemapBox& box)
+{
+    return { RoundInt(box.x), RoundInt(box.y), RoundInt(box.x + box.w), RoundInt(box.y + box.h) };
+}
+
 void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
                  const std::vector<TreemapBox>& boxes, const TreemapStyle& style,
                  uint32_t hoverNode, uint32_t selectedNode)
@@ -1768,12 +1773,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
             continue;
         }
 
-        RECT rc{
-            RoundInt(b.x),
-            RoundInt(b.y),
-            RoundInt(b.x + b.w),
-            RoundInt(b.y + b.h)
-        };
+        RECT rc = TreemapPixelRect(b);
         if (rc.right <= rc.left || rc.bottom <= rc.top) continue;
         if (!RectIntersects(rc, area)) continue;
 
@@ -2440,6 +2440,22 @@ const std::vector<TreemapBox>* TreemapAnimCurrentBoxes(HWND hwnd)
 {
     AnimSession* sess = FindAnimSession(hwnd);
     return sess ? &sess->currentBoxes : nullptr;
+}
+
+uint32_t HitTestTreemap(const std::vector<TreemapBox>& boxes, POINT point)
+{
+    uint32_t hit = ss::Node::kNone;
+    int depth = 0;
+    for (const auto& box : boxes) {
+        const int paintedDepth = MaxVal(1, box.depth);
+        if (paintedDepth < depth) continue;
+        const RECT rc = TreemapPixelRect(box);
+        if (PtInRect(&rc, point)) {
+            hit = box.node;
+            depth = paintedDepth;
+        }
+    }
+    return hit;
 }
 
 namespace {

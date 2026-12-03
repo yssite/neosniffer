@@ -1,0 +1,96 @@
+# NeoSniffer Architecture
+
+This document describes the current implementation of NeoSniffer based directly on the source tree. Historical exploration notes and early prototypes live in [docs/archive/](archive/) and are not current specifications.
+
+## High-Level Structure
+
+NeoSniffer compiles into two independent, statically linked native Windows executables built from C++20 (`clang++`, `llvm-mingw`) with zero third-party runtime dependencies:
+
+| Binary | Subsystem | Sources | System Libraries | Role |
+|---|---|---|---|---|
+| `out/NeoSniffer.exe` | `windows` | `main.cpp`, `core_scan.cpp`, `core_features.cpp`, `ui_treemap.cpp`, `ui_config.cpp`, `i18n.cpp`, `app.rc` | Win32, ComCtl32, DWM, Shell32, OLE, UxTheme, Shlwapi, Advapi32, Msimg32, Version, ComDlg32, GDI+, WinMM, PathCch, UUID, Direct2D (`d2d1`), DirectWrite (`dwrite`) | Portable single-file desktop disk-space analyzer |
+| `out/NeoSniffer.Mcp.exe` | `console` | `core_scan.cpp`, `core_features.cpp`, `mcp_main.cpp` | `advapi32` (plus standard Win32 kernel) | Standalone read-only stdio JSON-RPC 2.0 MCP server |
+
+GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_features.cpp`). Neither links against the other's presentation or transport code.
+
+## Module Responsibilities
+
+| File | Responsibility |
+|---|---|
+| `src/core.h` | Core data model (`Kind`, `Node`, `Tree`, `VolumeInfo`, `ScanOptions`, `ScanProgress`, `FileClasses`, `AppConfig`, `ExportConfig`, `FilterExpr`, snapshot & export APIs) |
+| `src/core_scan.cpp` | Volume queries (`QueryVolume`), `\\?\` extended-length/UNC path normalization (`ToLongPath`), iterative tree aggregation (`Tree::Aggregate`), parallel `FindFirstFileExW` directory scanner (`ScanFast`), direct NTFS `$MFT` reader (`ScanMftEx`), and `SS_TEST_HOOKS` unit-test exports |
+| `src/core_features.cpp` | XML configuration load/atomic save (`AppConfig`), Filter DSL parser/evaluator and filtered tree projection (`FilterExpr`, `ProjectFilter`), Export Template DSL parser/renderer (`ExportPreview`, `ExportRun`), and snapshot serialization/deserialization (`.ssx`, `.sns`, `.du`) |
+| `src/ui_treemap.h`, `src/ui_treemap.cpp` | Squarified nested container layout (`LayoutTreemap`), geometry-matched hit testing (`HitTestTreemap`), Direct2D + DirectWrite hardware renderer with V-Sync (`TreemapRenderer`), GDI double-buffered fallback (`DrawTreemapFrame`), per-view zoom animation (`TreemapAnim*`), and custom treemap tooltips |
+| `src/ui_config.h`, `src/ui_config.cpp` | Custom-drawn modal Settings dialog (`NeoSnifferConfigDialogCompact`, GDI + GDI+ for anti-aliased controls), File Classes inline table editor, live theme/language preview, and `WM_DPICHANGED` handling; also declares the Explorer shell integration interface |
+| `src/i18n.h`, `src/i18n.cpp` | Static bilingual localization table (`zh` / `en`) with system UI language detection (`auto`) and non-empty English fallback |
+| `src/main.cpp` | Win32 application shell, custom chrome (menu bar, toolbar, tab strip, status bar, popup menus), Start page, tabbed scan/snapshot views, background job orchestration, keyboard/mouse/drag-drop dispatch, Explorer context menu invocation, Explorer `HKCU` shell integration implementation, Log/Help/About windows, and CLI parsing |
+| `src/mcp_main.cpp` | Self-contained JSON parser/serializer, bounded stdio line reader, 2-entry LRU scan cache, and 11 read-only MCP tool handlers |
+| `app.rc`, `src/app.ico` | Embedded application icon and `VS_VERSION_INFO` metadata |
+| `build.ps1` | Builds x64 and ARM64 targets (`NeoSniffer.exe`, `NeoSniffer.Mcp.exe`) and optional unit test binary (`mfttest.exe`) |
+
+## Core Data Model
+
+`ss::Tree` stores a flat `std::vector<Node>` and a contiguous `std::vector<wchar_t>` name arena (`names`) so nodes stay compact and avoid per-node heap allocations:
+
+- Hierarchy uses intrusive index links (`parent`, `firstChild`, `nextSibling`) with `Node::kNone = 0xFFFFFFFFu`.
+- `Kind` distinguishes real nodes (`Drive`, `Folder`, `File`) from virtual space nodes (`FreeSpace`, `Unknown`, `Missing`).
+- Each node tracks logical bytes (`size`), allocated bytes (`disk`), `FILETIME` timestamps (`created`, `modified`, `accessed`), Win32 `attrs`, user color `tag` (`0..4`), and cached file class index `group`.
+- `Tree::Aggregate()` computes folder totals bottom-up using an explicit stack (depth cap 1024) with saturating addition, intentionally skipping `IsVirtual()` children so virtual space never inflates scanned totals.
+
+## Dual Scanning Engine (`src/core_scan.cpp`)
+
+`ScanPath()` selects between two backends based on `ScanOptions::mode` (`Auto`, `Fast`, `Mft`) and raw volume access (`CanReadVolume()`):
+
+1. **Direct NTFS `$MFT` Reader (`ScanMftEx`):**
+   - Requires read access to `\\.\X:` (typically administrator privileges); enables `SeBackupPrivilege` / `SeRestorePrivilege` when available.
+   - Queries `FSCTL_GET_NTFS_VOLUME_DATA`, reads Record 0 (`$MFT`), follows `$ATTRIBUTE_LIST` extension records if `$MFT` itself is fragmented, and sequentially reads `$MFT` runs in chunks (up to 8 MiB, carrying partial records across chunk/run boundaries).
+   - Applies 512-byte-stride NTFS update-sequence fixups (`ApplyFixup`), skips torn/free/metadata records, merges `$ATTRIBUTE_LIST` and extension records (`$STANDARD_INFORMATION`, `$FILE_NAME`, `$DATA`, `WofCompressedData`), resolves reachability from Record 5 (keeping `$RECYCLE.BIN`, excluding orphans and `$Extend` internals), builds the tree in O(N), and re-roots cleanly when scanning a subdirectory.
+   - **Whole-volume safety net:** In `Auto` mode on a volume root, if accounted bytes exceed `volumeTotal` or fall below 70% of `volumeTotal - volumeFree`, the MFT result is discarded and `ScanPath` falls back to `ScanFast`.
+2. **Parallel Directory Enumeration (`ScanFast`):**
+   - Uses a worker pool sized to `clamp(hardware_concurrency, 2, 12)` (unless overridden) running `FindFirstFileExW` with `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH` over `ToLongPath()` (`\\?\` / `\\?\UNC\`).
+   - Skips reparse-point recursion to avoid cycles.
+   - Estimates allocated bytes via `AlignToCluster()` for regular files, and queries `GetCompressedFileSizeW` for non-reparse sparse or compressed files (falling back to cluster alignment on failure).
+   - Marks unreadable directories with `0x80000000u` in `attrs` while continuing the scan; fails only if the scan root itself is inaccessible or cancelled.
+
+## Treemap Layout, Hit Testing, and Dual Rendering (`src/ui_treemap.cpp`)
+
+```mermaid
+flowchart LR
+    Tree["Active Tree (source or projected)"] --> Layout["LayoutTreemap (SquarifyLayout + Container Inset)"]
+    Layout --> Boxes["std::vector<TreemapBox>"]
+    Boxes --> Anim["TreemapAnim* (per-HWND ease-out, <=3000 boxes)"]
+    Anim --> Hit["HitTestTreemap (TreemapPixelRect)"]
+    Anim --> Paint["PaintFrame (shared pass order)"]
+    Paint --> D2D["TreemapRenderer (Direct2D + DirectWrite, V-Sync)"]
+    Paint --> GDI["DrawTreemapFrame (double-buffered GDI fallback)"]
+```
+
+- **Shared geometry:** `ComputeContainerGeometry()` defines container header height and inner child-well padding for both layout and painting. `TreemapPixelRect()` snaps boxes identically for both painting and `HitTestTreemap()`. While animating, hit testing reads `TreemapAnimCurrentBoxes()` so clicks match visible geometry.
+- **Direct2D + DirectWrite backend (`TreemapRenderer`):** Uses a shared `ID2D1Factory` and `IDWriteFactory` with a per-view `ID2D1HwndRenderTarget` (`HARDWARE`, 96 DPI because geometry is already in physical pixels, V-Sync via `D2D1_PRESENT_OPTIONS_NONE`). On target/brush/format creation failure it falls back to GDI immediately and sets a 5-second `retryAfter_` cooldown; on `Resize`/`EndDraw` failure it resets and falls back immediately; on `D2D1_WINDOW_STATE_OCCLUDED` it returns `Occluded`.
+- **GDI fallback (`DrawTreemapFrame`):** Double-buffered offscreen DIB/DC with `GdiCache` (4 DPI-scaled font tiers, precomputed ASCII/CJK width tables for fast label fitting, `AlphaBlend` tinting, supersampled tag dots, and SDF rounded tooltip cards).
+- **Backend selection:** `g_treemapDirect2D` is initialized once at startup from `AppConfig::treemapDirect2D`; changing the renderer in Settings takes effect after restart.
+
+## Win32 UI Shell & Concurrency (`src/main.cpp`, `src/ui_config.cpp`)
+
+### Window Hierarchy
+
+- `NeoSnifferMainWindow` (`g_main`): Top-level frame painting the toolbar, tab strip, and status bar; hosts child windows `NeoSnifferMenuBar`, `NeoSnifferStartWindow`, and one `NeoSnifferViewWindow` per open tab.
+- `NeoSnifferViewWindow` (`ViewState::hwnd`): Hosts the filter `EDIT` control (subclassed via `FilterEditSubclassProc`) and child `NeoSnifferTreemapCanvas` (which returns `HTTRANSPARENT` to forward mouse input to `ViewProc`).
+- Auxiliary windows: transient `NeoSnifferPopupMenu`, modeless owned `NeoSnifferLogWindow` and `NeoSnifferHelpWindow`, and modal owned `NeoSnifferAboutWindow` and `NeoSnifferConfigDialogCompact`.
+
+### Threading and Non-Blocking Lifecycle
+
+- Scans and snapshot loads run on worker threads via `std::async(std::launch::async)` inside `ViewState::scanJob`. Workers never touch `HWND`, `ViewState::tree`, or `g_cfg`; they write only to `ScanJob` and atomic `ScanProgress` counters.
+- `ViewProc` polls `scanJob->Ready()` on a 60 ms timer and publishes results on the UI thread in `FinishScan()`.
+- Closing a busy tab or exiting the application calls `RetireScanJob()`, which sets `cancelRequested` and moves the `ScanJob` into `g_closedJobs` so destroying a view never blocks the UI thread. `MainProc` timer ID `9` (400 ms) reaps completed retired jobs; process shutdown drains any remaining jobs after windows close.
+- Canvas zoom animations pace via Direct2D V-Sync (`InvalidateRect` after `EndDraw`) or a 16 ms canvas timer under GDI/occlusion.
+- File exports (`ExportRun`) and snapshot saves (`SaveSnapshot`) run synchronously on the UI thread.
+
+### Explorer Integration and Localization
+
+- Explorer right-click integration is declared in `src/ui_config.h` and implemented in `src/main.cpp` under per-user `HKCU\Software\Classes\{Directory,Directory\Background,Drive}\shell\NeoSniffer`. Writes are idempotent (skipping `SHChangeNotify` when already exact or when no keys were deleted) and roll back partially created keys on failure.
+- `ss::i18n` (`src/i18n.cpp`) resolves every user-facing UI string from a static UTF-16 table supporting `auto`, `zh`, and `en`.
+
+## Standalone MCP Server (`src/mcp_main.cpp`)
+
+`NeoSniffer.Mcp.exe` runs as an independent console process speaking newline-delimited JSON-RPC 2.0 over `stdin`/`stdout`. It reads `NeoSnifferConfig.xml` (falling back to `SpaceSnifferConfig.xml`) next to the executable for file classes and export templates, maintains a 2-entry LRU scan cache, and exposes 11 strictly read-only analysis tools. Full protocol details live in [MCP.md](MCP.md).

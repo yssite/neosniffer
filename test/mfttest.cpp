@@ -3,9 +3,11 @@
 // that name / parent reference / sizes / attributes / data-run decoding are correct.
 // This verifies the algorithm without needing administrator rights or a raw volume read.
 #include "../src/core.h"
+#include <winioctl.h>
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,125 @@ static void Check(bool cond, const char* what)
 {
     if (cond) std::printf("  [ok]   %s\n", what);
     else { std::printf("  [FAIL] %s\n", what); ++g_failures; }
+}
+
+static bool WriteFixture(const std::wstring& path, std::string_view bytes)
+{
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+              written == bytes.size();
+    CloseHandle(file);
+    return ok;
+}
+
+static void CheckSnapshotFixtures(const std::wstring& prefix)
+{
+    // Fixed SSX1 from its wire layout: root X:\, then a 7-byte file named a.
+    const std::string ssx = "SSX1" +
+        std::string("\1\3\0\0\0X\0:\0\\\0\0\0\0\0", 15) + std::string(47, '\0') +
+        std::string("\1\0\0\0", 4) +
+        std::string("\3\1\0\0\0a\0\0\0\0\0\7", 12) + std::string(7, '\0') +
+        std::string("\7", 1) + std::string(42, '\0');
+    // Legacy SNS records from the documented layout. The file has archive and slack fields.
+    const std::string sns = std::string("\2\3\4\0\0\0WDpc", 10) + std::string(48, '\0') +
+        std::string("\2\2\4\0\0\0YQ==\1", 11) + std::string(7, '\0') +
+        std::string("\xff\x0f\0\0\x20\0\0\0\x2a", 9) + std::string(29, '\0') +
+        std::string("\0\0\1\0\1\0", 6);
+    const std::string du = "\xef\xbb\xbf<dir> 11 X:\\\r\n<dir> 7 X:\\Foo\\\r\n"
+                           "7\tX:\\foo\\\xe6\x96\x87.txt\r\n<dir> 4 X:\\Food\r\n4 X:\\Food\\b\r\n";
+    auto check = [&](const wchar_t* name, std::string_view bytes, auto verify, const char* label) {
+        std::wstring path = prefix + name;
+        if (!WriteFixture(path, bytes)) { Check(false, label); return; }
+        ss::Tree loaded;
+        std::wstring error;
+        bool ok = ss::LoadSnapshot(path, loaded, error);
+        Check(verify(ok, loaded), label);
+        DeleteFileW(path.c_str());
+    };
+    check(L"fixed.ssx", ssx, [](bool ok, const ss::Tree& tree) {
+        auto child = tree.FindChild(tree.root, L"a");
+        return ok && tree.Valid(child) && tree.nodes[child].disk == 7;
+    }, "fixed SSX1 preserves file size and hierarchy");
+    check(L"partial.ssx", std::string_view(ssx).substr(0, ssx.size() - 1),
+        [](bool ok, const ss::Tree& tree) { return !ok && tree.nodes.empty(); },
+        "SSX1 with a truncated child is rejected");
+    check(L"fixed.sns", sns, [](bool ok, const ss::Tree& tree) {
+        auto child = tree.FindChild(tree.root, L"a");
+        return ok && tree.Valid(child) && tree.nodes[child].size == 1 && tree.nodes[child].disk == 4096 &&
+               tree.nodes[child].attrs == FILE_ATTRIBUTE_ARCHIVE && tree.nodes[child].created.dwLowDateTime == 42;
+    }, "fixed SNS preserves slack, attributes and timestamps");
+    check(L"partial.sns", std::string_view(sns).substr(0, sns.size() - 9),
+        [](bool ok, const ss::Tree&) { return !ok; }, "SNS with a truncated record is rejected");
+    check(L"fixed.du", du, [](bool ok, const ss::Tree& tree) {
+        auto foo = tree.FindChild(tree.root, L"Foo");
+        auto food = tree.FindChild(tree.root, L"Food");
+        return ok && tree.Valid(tree.FindChild(foo, L"\u6587.txt")) &&
+               tree.Valid(tree.FindChild(food, L"b")) && tree.nodes[tree.root].disk == 11;
+    }, "fixed DU handles BOM, Unicode, separators and prefix-sharing siblings");
+    check(L"partial.du", "<dir> 7 X:\\\r\n7",
+        [](bool ok, const ss::Tree& tree) { return !ok && tree.nodes.empty(); },
+        "DU with a truncated record is rejected");
+}
+
+static void CheckConfigSave(const std::wstring& prefix)
+{
+    std::wstring path = prefix + L"config.xml";
+    auto config = ss::AppConfig::Default();
+    config.path = path;
+    config.fontSize = 13;
+    Check(config.Save(), "configuration saved by replacement");
+    HANDLE locked = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    config.fontSize = 9;
+    Check(locked != INVALID_HANDLE_VALUE && !config.Save(), "locked configuration reports a failed save");
+    if (locked != INVALID_HANDLE_VALUE) CloseHandle(locked);
+    auto restored = ss::AppConfig::Default();
+    Check(restored.Load(path) && restored.fontSize == 13, "failed replacement preserves the previous configuration");
+    DeleteFileW(path.c_str());
+    Check(WriteFixture(path, "<SpaceSnifferConfig><fontSize>16</fontSize>") &&
+          !restored.Load(path) && restored.fontSize == 13,
+          "incomplete XML is rejected before applying any settings");
+    DeleteFileW(path.c_str());
+}
+
+static void CheckSparseAllocation(const std::wstring& directory)
+{
+    const std::wstring path = directory + L"\\sparse.bin";
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    Check(file != INVALID_HANDLE_VALUE, "isolated sparse test file created");
+    if (file == INVALID_HANDLE_VALUE) return;
+    constexpr int64_t logicalSize = 16 * 1024 * 1024;
+    LARGE_INTEGER end{};
+    end.QuadPart = logicalSize;
+    FILE_ZERO_DATA_INFORMATION hole{};
+    hole.FileOffset.QuadPart = 65536;
+    hole.BeyondFinalZero = end;
+    DWORD bytes = 0;
+    bool sparse = DeviceIoControl(file, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &bytes, nullptr) &&
+                  SetFilePointerEx(file, end, nullptr, FILE_BEGIN) && SetEndOfFile(file) &&
+                  DeviceIoControl(file, FSCTL_SET_ZERO_DATA, &hole, sizeof(hole), nullptr, 0, &bytes, nullptr);
+    CloseHandle(file);
+    if (sparse)
+    {
+        DWORD high = 0;
+        DWORD low = GetCompressedFileSizeW(path.c_str(), &high);
+        const int64_t allocated = (int64_t)(((uint64_t)high << 32) | low);
+        ss::ScanOptions options;
+        options.mode = ss::ScanOptions::Fast;
+        ss::Tree tree;
+        bool ok = ss::ScanPath(directory, options, tree, nullptr, nullptr);
+        auto node = tree.FindChild(tree.root, L"sparse.bin");
+        Check(ok && tree.Valid(node) && allocated < logicalSize &&
+              tree.nodes[node].size == logicalSize && tree.nodes[node].disk == allocated,
+              "directory scan uses actual allocation for sparse files");
+        ss::ScanProgress progress;
+        progress.RequestCancel();
+        Check(!ss::ScanPath(directory, options, tree, &progress, nullptr) && tree.nodes.empty(),
+              "a previously cancelled scan produces no tree");
+    }
+    else std::printf("  [skip] sparse allocation unavailable on the test filesystem\n");
+    DeleteFileW(path.c_str());
 }
 
 static void W32(uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); }
@@ -304,8 +425,30 @@ int wmain()
         Check(tree.nodes[tree.root].disk == tree.nodes[file].disk, "volume totals exclude virtual space");
         auto filter = ss::FilterExpr::Parse(L"*.iso;>1gb;>2weeks;:red;:attr:a+h-s");
         Check(filter.Matches(tree, file, classes), "bare size and age filters and inherited tags");
-        Check(ss::ProjectFilter(tree, tree.root, filter, classes, projected) && projected.nodes.size() == 3,
+        std::vector<uint32_t> sourceNodes;
+        Check(ss::ProjectFilter(tree, tree.root, filter, classes, projected, &sourceNodes) && projected.nodes.size() == 3,
               "filter retains only matching files and ancestor folders");
+        Check(sourceNodes == std::vector<uint32_t>{ tree.root, folder, file },
+              "filter maps retained nodes to their source after dropping folders and virtual nodes");
+        auto config = ss::AppConfig::Default();
+        for (const auto& item : config.exports)
+        {
+            if (item.name != L"Simple file list" && item.name != L"File report" && item.name != L"First level")
+                continue;
+            bool truncated = false;
+            auto report = ss::ExportPreview(projected, projected.root, item, classes, 10, 4096, truncated);
+            if (item.name == L"Simple file list")
+                Check(!truncated && report.find(L"X:\\Tagged\\disk.iso") != std::wstring::npos,
+                      "simple file list evaluates its conditional and writes the file path");
+            if (item.name == L"File report")
+                Check(!truncated && report.find(L"disk.iso") != std::wstring::npos &&
+                      report.find(L"if ") == std::wstring::npos,
+                      "file report evaluates its nested conditional");
+            if (item.name == L"First level")
+                Check(!truncated && report.find(L"Tagged") != std::wstring::npos &&
+                      report.find(L"disk.iso") == std::wstring::npos,
+                      "first level export excludes deeper nodes");
+        }
         tree.nodes[file].attrs |= FILE_ATTRIBUTE_SYSTEM;
         Check(!filter.Matches(tree, file, classes), "compact negative attribute excludes system files");
         Check(!ss::FilterExpr::Parse(L":attr:a,h,-s").Matches(tree, file, classes),
@@ -320,9 +463,14 @@ int wmain()
 
         // .du and .ssx snapshot save/load round-trip preserves relative names & full paths.
         wchar_t tmpDir[MAX_PATH]{};
-        if (GetTempPathW(MAX_PATH, tmpDir) > 0) {
-            std::wstring duPath = std::wstring(tmpDir) + L"neosniffer_test_snap.du";
-            std::wstring ssxPath = std::wstring(tmpDir) + L"neosniffer_test_snap.ssx";
+        DWORD tempLength = GetTempPathW(MAX_PATH, tmpDir);
+        std::wstring testDir = std::wstring(tmpDir) + L"neosniffer-test-" +
+            std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+        bool tempReady = tempLength > 0 && tempLength < MAX_PATH && CreateDirectoryW(testDir.c_str(), nullptr);
+        if (tempReady) {
+            std::wstring prefix = testDir + L"\\";
+            std::wstring duPath = prefix + L"roundtrip.du";
+            std::wstring ssxPath = prefix + L"roundtrip.ssx";
             Check(ss::SaveSnapshot(tree, duPath, false), ".du snapshot saved as text");
             ss::Tree duLoaded;
             std::wstring err;
@@ -338,7 +486,12 @@ int wmain()
             Check(ss::LoadSnapshot(ssxPath, ssxLoaded, err) && ssxLoaded.nodes[ssxLoaded.root].disk == tree.nodes[tree.root].disk,
                   ".ssx snapshot round-trip preserves total disk size");
             DeleteFileW(ssxPath.c_str());
+            CheckSnapshotFixtures(prefix);
+            CheckConfigSave(prefix);
+            CheckSparseAllocation(testDir);
+            RemoveDirectoryW(testDir.c_str());
         }
+        else Check(false, "isolated test directory is available");
     }
 
     std::printf("\n%s (%d failure%s)\n", g_failures ? "FAILED" : "ALL PASSED",

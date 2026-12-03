@@ -3,7 +3,7 @@
 [English](README.md) | **中文**
 
 轻量原生 Win32 磁盘空间分析工具，支持 Direct2D 垂直同步矩形图、Per-Monitor V2 高 DPI、
-深色模式、NTFS `$MFT` 直读和只读 MCP 服务。
+跟随系统 / 深色 / 浅色主题、NTFS `$MFT` 直读，以及独立的只读 MCP 服务。
 
 [下载 Windows 版 NeoSniffer](https://github.com/yssite/neosniffer/releases/latest)
 
@@ -13,43 +13,43 @@
 
 | 特性 | 说明 |
 |---|---|
-| 极致轻量 | 整个程序就是**一个约 1.7 MB 的 exe**：静态链接、免安装、无运行库、无第三方 DLL，只调用 Windows 系统 DLL。 |
-| 高 DPI | Per-Monitor V2，每次绘制按当前客户区重算布局 |
-| 深色 / 浅色 | 菜单栏、弹出菜单、提示卡片、对话框全部自绘 |
-| NTFS `$MFT` 直读 | 直接解析 MFT run list；需管理员，失败自动回退到并行目录枚举 |
-| 嵌套矩形图 | 支持硬件加速的设备默认使用 Direct2D 和垂直同步，可回退到 GDI |
-| 过滤器 DSL | 例如 `*.iso;>1gb;>2weeks;:red` |
-| 导出 | 模板 DSL（`{script}`、`if X ? {a} : {b}`、`leftpad/rightpad`） |
-| 快照 | `.ssx`（自有）/ `.sns`（兼容 SpaceSniffer，只读）/ `.du`（文本） |
-| 中英双语 | 默认跟随系统语言 |
-| 资源管理器集成 | 文件夹 / 目录空白处 / 盘符右键「使用 NeoSniffer 分析占用」 |
-| MCP 服务 | stdio JSON-RPC，11 个只读工具 |
+| 便携轻量 | 桌面端为**不足 2 MB 的单个独立 exe**：静态链接、免安装、无运行库、无第三方 DLL，仅调用 Windows 系统 DLL |
+| 高 DPI | Per-Monitor V2 高 DPI 缩放，覆盖主窗口、视图及设置 / 日志 / 帮助窗口 |
+| 系统 / 深色 / 浅色主题 | 默认跟随 Windows 系统主题；菜单栏、弹出菜单、工具栏、标签页、提示卡片与对话框全部自绘 |
+| 双扫描引擎 | 管理员权限下支持 NTFS `$MFT` 直读，无权限或非 NTFS 时自动回退到并行 `FindFirstFileExW` 目录枚举 |
+| 嵌套矩形图 | 支持硬件加速的设备默认使用 Direct2D + DirectWrite 与垂直同步，支持自动或手动回退到 GDI |
+| 过滤器 DSL | 分号分隔的“与”条件与 `\|` 取反，例如 `*.iso;>1gb;>2weeks;:red` |
+| 导出模板 | 内置模板（`Summary`、`Simple file list`、`File report`、`First level`、`CSV`），支持 `{script}`、`if` 与 `leftpad`/`rightpad` |
+| 快照 | `.ssx`（自有读写）、`.du`（文本读写）、`.sns`（兼容 SpaceSniffer，只读） |
+| 中英双语 | 简体中文 / 英文，默认跟随 Windows 系统界面语言 |
+| 资源管理器集成 | 可选的用户级（`HKCU`）右键菜单「使用 NeoSniffer 分析占用」，覆盖文件夹、目录空白处与驱动器 |
+| MCP 服务 | 独立进程 `NeoSniffer.Mcp.exe`，通过 stdio JSON-RPC 2.0 提供 11 个只读分析工具 |
 
 ## 环境要求
 
 - Windows 10 / 11（x64 或 ARM64）
-- 自行编译需要 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) 20.x（clang 20 + lld）
+- 从源码编译需要 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) 20.x（`clang++` + `windres`/`llvm-rc`）
 
 ## 编译
 
 ```powershell
 # x64
-powershell -ExecutionPolicy Bypass -File build.ps1
+powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64
 
-# Windows on ARM（在 x64 上交叉编译）
+# Windows on ARM（在 x64 主机上交叉编译）
 powershell -ExecutionPolicy Bypass -File build.ps1 -Target arm64
 
-# 单元测试
-powershell -ExecutionPolicy Bypass -File build.ps1 -Test
+# 编译并运行单元测试
+powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Test
 ```
 
-产物：`out\NeoSniffer.exe`、`out\NeoSniffer.Mcp.exe`。
+输出产物：`out\NeoSniffer.exe`、`out\NeoSniffer.Mcp.exe`。完整构建与测试说明见 [docs/TESTING.md](docs/TESTING.md)。
 
 ## 使用
 
-双击 exe 后选择驱动器，也可以把文件夹拖进窗口。
-双击方块下钻，按 `Backspace` 返回上一层。
-打开 **设置 → 外观与配色 → 矩形图渲染（重启生效）**，可在 Direct2D 和 GDI 之间切换。
+- 双击 `NeoSniffer.exe` 后选择驱动器、点击**浏览文件夹…**（`Ctrl+O`），或直接将文件夹、`.ssx` / `.sns` / `.du` 快照拖入窗口。
+- 双击方块（或选中目录后按 `Enter`）下钻；按 `Backspace`、`Alt+Left` 或鼠标后退键返回上一层；按 `Ctrl+L` 打开过滤栏。
+- 打开 **设置 → 外观与配色 → 矩形图渲染（重启生效）**（`Ctrl+,`），可在 Direct2D 和 GDI 之间切换，下次启动生效。
 
 命令行：
 
@@ -62,29 +62,37 @@ NeoSniffer.exe scan D:\ export "Summary" "report.txt" autoclose
 
 ## MCP 服务
 
-`NeoSniffer.Mcp.exe` 通过 stdio 提供 JSON-RPC。工具：`scan`、`list_children`、
-`largest_files`、`largest_folders`、`search`、`tree`、`file_types`、
-`duplicates`、`cleanup_candidates`、`volume_info`、`export_report`。
+`NeoSniffer.Mcp.exe` 通过本地 stdio 提供 JSON-RPC 2.0 服务，所有工具均为只读，不会修改或删除文件。
+提供 11 个工具：`scan`、`list_children`、`largest_files`、`largest_folders`、
+`search`、`tree`、`file_types`、`duplicates`、`cleanup_candidates`、`volume_info`、`export_report`。
 
-从 1.1 起，`export_report` 接收 `path`、可选的 `config`（默认 `Summary`）和
-`max_nodes`，通过 MCP 返回报告文本及截断标记 `truncated`。旧版 `output` 参数已移除，文件导出可通过桌面应用或命令行完成。
-重复文件和清理结果仅供人工核对。扫描统计只计入已发现的文件，卷的已用、可用和总容量另行报告。
+- `export_report` 通过 stdio 返回带长度上限的报告文本及 `truncated` 截断标记（文件导出请使用桌面应用或命令行）。
+- `duplicates` 和 `cleanup_candidates` 为启发式候选结果，仅供人工核对。
+- 扫描统计仅计入已发现的文件；卷的总容量、已用空间与可用空间另行报告。
 
 ```json
 {
   "mcpServers": {
     "neosniffer": {
-      "command": "C:\\Tools\\NeoSniffer\\NeoSniffer.Mcp.exe",
+      "command": "<path-to-neosniffer>\\NeoSniffer.Mcp.exe",
       "args": []
     }
   }
 }
 ```
 
+完整工具参数、限制与缓存行为见 [docs/MCP.md](docs/MCP.md)。
+
 ## 已知限制
 
-- 启动时取消 UAC，程序会以普通权限继续，并使用目录枚举。
-- NTFS 解析器使用合成记录测试。原生 4Kn 磁盘和特殊 UNC 路径的实机验证有限。
+- 启动时取消 UAC 提权，程序会以普通权限继续运行并使用目录枚举。
+- NTFS `$MFT` 解析器的自动化测试使用合成记录；原生 4Kn 磁盘、特殊 UNC 路径与多屏混合 DPI 切换仍依赖实机验证。
+- 旧版 `.sns` 快照不包含显式父节点 ID，目录层级按聚合大小推断，相邻目录聚合大小相同时可能存在歧义。
+
+## 文档
+
+- [架构说明](docs/ARCHITECTURE.md) · [产品与交互设计](docs/DESIGN.md) · [格式与命令行规范](docs/FORMATS.md) · [MCP 协议说明](docs/MCP.md) · [构建与测试](docs/TESTING.md)
+- [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [变更日志](CHANGELOG.md)
 
 ## 免责声明
 
