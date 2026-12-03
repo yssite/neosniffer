@@ -168,6 +168,80 @@ try {
     Click96 $dlg 80 136; Start-Sleep -Milliseconds 150
     Capture $dlg '06_cfg_classes.png' -UsePrintWindow
     [NeoUiSmoke]::PostMessage($dlg, 0x111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
+    Start-Sleep -Milliseconds 150
+
+    # Dropdown File menu + About dialog
+    $menuBar = [NeoUiSmoke]::FindWindowEx($main, [IntPtr]::Zero, 'NeoSnifferMenuBar', [NullString]::Value)
+    if ($menuBar -ne [IntPtr]::Zero) {
+        Click96 $menuBar 24 13
+        $popup = WaitHwnd { [NeoUiSmoke]::FindWindow('NeoSnifferPopupMenu', [NullString]::Value) } 2000
+        if ($popup -ne [IntPtr]::Zero) {
+            [NeoUiSmoke]::PostMessage($popup, 0x0100, [IntPtr]0x28, [IntPtr]::Zero) | Out-Null
+            [NeoUiSmoke]::PostMessage($popup, 0x0100, [IntPtr]0x28, [IntPtr]::Zero) | Out-Null
+            Start-Sleep -Milliseconds 120
+            Capture $popup '15_dropdown_menu_dark.png' -UsePrintWindow
+            [NeoUiSmoke]::PostMessage($popup, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero) | Out-Null
+            Start-Sleep -Milliseconds 120
+        }
+    }
+
+    [NeoUiSmoke]::PostMessage($main, 0x111, [IntPtr]1021, [IntPtr]::Zero) | Out-Null
+    $about = WaitHwnd {
+        $h = [NeoUiSmoke]::FindWindow('NeoSnifferAboutWindow', [NullString]::Value)
+        if ($h -ne [IntPtr]::Zero -and [NeoUiSmoke]::GetWindow($h, 4) -eq $main) { $h } else { [IntPtr]::Zero }
+    } 3000
+    if ($about -ne [IntPtr]::Zero) {
+        Start-Sleep -Milliseconds 150
+        Capture $about '19_about_dark.png' -UsePrintWindow
+        [NeoUiSmoke]::PostMessage($about, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        Start-Sleep -Milliseconds 120
+    }
+} finally { StopApp $p }
+
+# 1b. Light theme Start Page & Settings Appearance tab
+WriteCfg $false 'zh' $true
+$p = Start-Process -FilePath $exe -PassThru
+try {
+    $main = WaitHwnd { $p.Refresh(); $p.MainWindowHandle }
+    if ($main -eq [IntPtr]::Zero) { throw 'Light start window did not appear' }
+    $dpi = [NeoUiSmoke]::GetDpiForWindow($main)
+    [NeoUiSmoke]::SetWindowPos($main, [IntPtr](-1), 40, 40, [int](1240*$dpi/96), [int](780*$dpi/96), 0x0040) | Out-Null
+    Start-Sleep -Milliseconds 250
+    Capture $main '17_start_light_zh.png' -UsePrintWindow
+
+    [NeoUiSmoke]::PostMessage($main, 0x111, [IntPtr]1004, [IntPtr]::Zero) | Out-Null
+    $dlg = WaitHwnd {
+        $h = [NeoUiSmoke]::FindWindow('NeoSnifferConfigDialogCompact', [NullString]::Value)
+        if ($h -ne [IntPtr]::Zero -and [NeoUiSmoke]::GetWindow($h, 4) -eq $main) { $h } else { [IntPtr]::Zero }
+    }
+    if ($dlg -ne [IntPtr]::Zero) {
+        [NeoUiSmoke]::SetWindowPos($dlg, [IntPtr](-1), 0, 0, 0, 0, 0x0013) | Out-Null
+        Click96 $dlg 80 108; Start-Sleep -Milliseconds 180
+        Capture $dlg '18_cfg_appearance_light.png' -UsePrintWindow
+        [NeoUiSmoke]::PostMessage($dlg, 0x111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
+    }
+} finally { StopApp $p }
+
+# 1c. Active Loading / Scanning State Panel (title + 60fps sharp progress bar + sharp Stop button)
+$loadingDu = Join-Path $OutDir 'loading_state.du'
+if (!(Test-Path $loadingDu)) {
+    $w = New-Object IO.StreamWriter($loadingDu, $false, (New-Object Text.UTF8Encoding($false)))
+    try {
+        $w.WriteLine('<dir> 1005715456 X:\ScanState')
+        foreach ($i in 1..450000) { $w.WriteLine("4096 X:\ScanState\file-$i.bin") }
+    } finally { $w.Dispose() }
+}
+WriteCfg $true 'zh' $true
+$p = Start-Process -FilePath $exe -ArgumentList ('load "{0}"' -f $loadingDu) -PassThru
+try {
+    $main = WaitHwnd { $p.Refresh(); $p.MainWindowHandle }
+    $view = WaitHwnd { [NeoUiSmoke]::FindWindowEx($main, [IntPtr]::Zero, 'NeoSnifferViewWindow', [NullString]::Value) }
+    if ($main -ne [IntPtr]::Zero -and $view -ne [IntPtr]::Zero) {
+        $dpi = [NeoUiSmoke]::GetDpiForWindow($main)
+        [NeoUiSmoke]::SetWindowPos($main, [IntPtr](-1), 40, 40, [int](1240*$dpi/96), [int](780*$dpi/96), 0x0040) | Out-Null
+        Start-Sleep -Milliseconds 120
+        Capture $main '16_scanning_state_dark.png' -UsePrintWindow
+    }
 } finally { StopApp $p }
 
 # 2. Direct2D Treemap, Drill-down, Filter Enter, Empty Filter, Narrow Window, Light Theme

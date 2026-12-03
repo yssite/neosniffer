@@ -805,7 +805,7 @@ static void DrawViewButton(HDC dc, const RECT& r, const std::wstring& label,
            : hover   ? g_pal.hoverBg
                      : g_pal.panel;
         border = hover ? g_pal.accent : g_pal.border;
-        fg = hover ? g_pal.text : g_pal.textDim;
+        fg = g_pal.text;
     }
     FillFrame(dc, r, bg, border, true);
     TextAt(dc, label, r, fg, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -3103,7 +3103,7 @@ static LRESULT CALLBACK PopupMenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             TextAt(mem, it.label, tr, fg, g_fontUI, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                             if (!it.accel.empty())
                             {
-                                COLORREF afg = hot ? RGB(255, 255, 255) : g_pal.textDim;
+                                COLORREF afg = !it.enabled ? g_pal.textDisabled : (hot ? RGB(255, 255, 255) : g_pal.textDim);
                                 RECT ar{ r.left + S(28), r.top, r.right - S(14), r.bottom };
                                 TextAt(mem, it.accel, ar, afg, g_fontSmall, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                             }
