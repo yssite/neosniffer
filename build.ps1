@@ -1,7 +1,9 @@
 param(
     [ValidateSet("x64", "arm64")]
     [string]$Target = "x64",
-    [switch]$Test
+    [switch]$Test,
+    [switch]$Symbols,
+    [switch]$Package
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,16 +38,31 @@ if ($Target -eq "arm64") {
 }
 
 $common = @(
-    "-std=c++20", "-O2", "-municode", "-static",
+    "-std=c++20", "-municode", "-static",
+    "-ffunction-sections", "-fdata-sections", "-fmerge-all-constants",
+    "-fno-rtti", "-fno-exceptions",
     "-finput-charset=UTF-8", "-fexec-charset=UTF-8",
     "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-missing-field-initializers",
     "-DUNICODE", "-D_UNICODE", "-DNOMINMAX", "-DWIN32_LEAN_AND_MEAN"
 )
+if (-not $Symbols) {
+    $common += "-flto=thin"
+} else {
+    $common += "-g"
+}
+
+$linkFlags = @(
+    "-Wl,--gc-sections",
+    "-Wl,--icf=all"
+)
+if (-not $Symbols) {
+    $linkFlags += "-Wl,--strip-all"
+}
 
 $guiLibs = @(
     "-lgdi32", "-luser32", "-lcomctl32", "-ldwmapi", "-lshell32", "-lole32",
-    "-luxtheme", "-lshlwapi", "-ladvapi32", "-lmsimg32", "-lversion", "-lcomdlg32",
-    "-lgdiplus", "-lwinmm", "-lpathcch", "-luuid", "-ld2d1", "-ldwrite"
+    "-luxtheme", "-ladvapi32", "-lmsimg32", "-lcomdlg32",
+    "-luuid", "-ld2d1", "-ldwrite"
 )
 
 $consoleLibs = @(
@@ -66,18 +83,21 @@ function Build-Binary {
     New-Item -ItemType Directory -Force -Path $objDir | Out-Null
     $objs = @()
     $i = 0
+    $hotNames = @("core_scan", "core_features", "ui_treemap")
     foreach ($s in $Sources) {
         if (-not (Test-Path $s)) { throw "missing source file: $s" }
-        $obj = Join-Path $objDir ("{0:D3}_{1}.o" -f $i, [IO.Path]::GetFileNameWithoutExtension($s))
+        $baseName = [IO.Path]::GetFileNameWithoutExtension($s)
+        $optFlag = if ($hotNames -contains $baseName) { "-O2" } else { "-Os" }
+        $obj = Join-Path $objDir ("{0:D3}_{1}.o" -f $i, $baseName)
         $i++
-        & $clang @common @ExtraFlags -I $srcDir -c $s -o $obj
+        & $clang @common $optFlag @ExtraFlags -I $srcDir -c $s -o $obj
         if ($LASTEXITCODE -ne 0) { throw "compile failed: $s" }
         $objs += $obj
     }
     $objs += $ExtraObjs
     $exe = Join-Path $outDir "$Name.exe"
     if (Test-Path $exe) { Remove-Item -LiteralPath $exe -Force }
-    & $clang @common "-Wl,--subsystem,$Subsystem" -o $exe @objs @Libs
+    & $clang @common "-Wl,--subsystem,$Subsystem" @linkFlags -o $exe @objs @Libs
     if ($LASTEXITCODE -ne 0) { throw "link failed: $Name" }
     $len = (Get-Item $exe).Length
     Write-Host ("  built {0}  ({1:N0} bytes)" -f $exe, $len)
@@ -150,6 +170,26 @@ if ($Test) {
     } else {
         Write-Host "Skipping execution of $Target test binary on $($env:PROCESSOR_ARCHITECTURE) host."
     }
+}
+
+if ($Package) {
+    $ver = "dev"
+    if (Test-Path $rcFile) {
+        $m = Select-String -Path $rcFile -Pattern 'PRODUCTVERSION\s+(\d+),(\d+),(\d+)' | Select-Object -First 1
+        if ($m) { $ver = "{0}.{1}.{2}" -f $m.Matches[0].Groups[1].Value, $m.Matches[0].Groups[2].Value, $m.Matches[0].Groups[3].Value }
+    }
+    $zipPath = Join-Path $outDir ("NeoSniffer-{0}-win-{1}.zip" -f $ver, $Target)
+    if (Test-Path $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+    $pkgItems = @(
+        (Join-Path $outDir "NeoSniffer.exe"),
+        (Join-Path $outDir "NeoSniffer.Mcp.exe"),
+        (Join-Path $root "LICENSE"),
+        (Join-Path $root "README.md"),
+        (Join-Path $root "README_CN.md")
+    ) | Where-Object { Test-Path $_ }
+    Compress-Archive -Path $pkgItems -DestinationPath $zipPath -CompressionLevel Optimal
+    $zipLen = (Get-Item $zipPath).Length
+    Write-Host ("  packaged {0}  ({1:N0} bytes)" -f $zipPath, $zipLen)
 }
 
 Write-Host "Done. Output: $outDir"

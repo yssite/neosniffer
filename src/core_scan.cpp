@@ -2,8 +2,6 @@
 #include "core.h"
 #include <algorithm>
 #include <atomic>
-#include <mutex>
-#include <thread>
 #include <cstdio>
 #include <ctime>
 #include <cwctype>
@@ -434,9 +432,23 @@ struct NodeInit
     FILETIME created{}, modified{}, accessed{};
 };
 
-uint32_t AddNodeLocked(Tree& t, std::mutex& mtx, uint32_t parent, const std::wstring& name, Kind kind)
+struct SrwLock
 {
-    std::lock_guard<std::mutex> lock(mtx);
+    SRWLOCK lock = SRWLOCK_INIT;
+};
+
+struct ScopedSrwLock
+{
+    SRWLOCK* lock;
+    explicit ScopedSrwLock(SrwLock& s) : lock(&s.lock) { AcquireSRWLockExclusive(lock); }
+    ~ScopedSrwLock() { ReleaseSRWLockExclusive(lock); }
+    ScopedSrwLock(const ScopedSrwLock&) = delete;
+    ScopedSrwLock& operator=(const ScopedSrwLock&) = delete;
+};
+
+uint32_t AddNodeLocked(Tree& t, SrwLock& mtx, uint32_t parent, const std::wstring& name, Kind kind)
+{
+    ScopedSrwLock lock(mtx);
     Node n;
     n.kind = (uint8_t)kind;
     n.parent = parent;
@@ -454,9 +466,9 @@ uint32_t AddNodeLocked(Tree& t, std::mutex& mtx, uint32_t parent, const std::wst
 
 // Adds the node and fills all fields under the same lock, so another thread can never
 // reallocate t.nodes while we still hold a Node reference.
-uint32_t AddNodeFilled(Tree& t, std::mutex& mtx, uint32_t parent, const std::wstring& name, Kind kind, const NodeInit& init)
+uint32_t AddNodeFilled(Tree& t, SrwLock& mtx, uint32_t parent, const std::wstring& name, Kind kind, const NodeInit& init)
 {
-    std::lock_guard<std::mutex> lock(mtx);
+    ScopedSrwLock lock(mtx);
     Node n;
     n.kind = (uint8_t)kind;
     n.parent = parent;
@@ -549,20 +561,22 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPro
 
     t.nodes.reserve(1 << 16);
     t.names.reserve(1 << 20);
-    std::mutex treeMutex;
+    SrwLock treeMutex;
     t.root = AddNodeLocked(t, treeMutex, kNone, path, Kind::Drive);
     if (!IsWholeVolumePath(path))
         t.nodes[t.root].kind = (uint8_t)Kind::Folder;
 
     // Keep the machine responsive: one thread per physical core is plenty for an
     // SSD/NVMe walk, and more threads mostly adds scheduler pressure.
-    int hw = (int)std::thread::hardware_concurrency();
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    int hw = (int)si.dwNumberOfProcessors;
     if (hw <= 0) hw = 4;
     int threads = opt.threads > 0 ? opt.threads : std::max<int>(2, std::min<int>(12, hw));
 
     std::vector<WorkItem> queue;
     queue.push_back({ t.root, path });
-    std::mutex queueMutex;
+    SrwLock queueMutex;
     std::atomic<int> pending{ 1 };
     std::atomic<bool> cancel{ false };
     std::atomic<bool> rootFailed{ false };
@@ -579,7 +593,7 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPro
             }
             WorkItem item;
             {
-                std::lock_guard<std::mutex> lock(queueMutex);
+                ScopedSrwLock lock(queueMutex);
                 if (queue.empty())
                 {
                     if (pending.load() == 0) return;
@@ -605,7 +619,7 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPro
             {
                 if (item.node == t.root && dirErr != ERROR_FILE_NOT_FOUND)
                     rootFailed = true;
-                std::lock_guard<std::mutex> lock(treeMutex);
+                ScopedSrwLock lock(treeMutex);
                 if (item.node < t.nodes.size()) t.nodes[item.node].attrs |= 0x80000000u;
             }
 
@@ -666,7 +680,7 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPro
 
             if (!subdirs.empty())
             {
-                std::lock_guard<std::mutex> lock(queueMutex);
+                ScopedSrwLock lock(queueMutex);
                 for (auto& s : subdirs)
                 {
                     queue.push_back(std::move(s));
@@ -675,15 +689,41 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPro
             }
             if (--pending == 0)
             {
-                std::lock_guard<std::mutex> lock(queueMutex);
+                ScopedSrwLock lock(queueMutex);
                 if (queue.empty()) return;
             }
         }
     };
 
-    std::vector<std::thread> pool;
-    for (int i = 0; i < threads; ++i) pool.emplace_back(worker);
-    for (auto& th : pool) th.join();
+    using WorkerFn = decltype(worker);
+    struct ThreadRunner
+    {
+        static DWORD WINAPI Run(LPVOID p)
+        {
+            (*static_cast<WorkerFn*>(p))();
+            return 0;
+        }
+    };
+    std::vector<HANDLE> pool;
+    pool.reserve((size_t)threads);
+    for (int i = 0; i < threads; ++i)
+    {
+        HANDLE h = CreateThread(nullptr, 0, ThreadRunner::Run, &worker, 0, nullptr);
+        if (h) pool.push_back(h);
+    }
+    if (pool.empty())
+    {
+        worker();
+    }
+    else
+    {
+        for (size_t off = 0; off < pool.size(); off += MAXIMUM_WAIT_OBJECTS)
+        {
+            DWORD count = (DWORD)std::min<size_t>(MAXIMUM_WAIT_OBJECTS, pool.size() - off);
+            WaitForMultipleObjects(count, pool.data() + off, TRUE, INFINITE);
+        }
+        for (HANDLE h : pool) CloseHandle(h);
+    }
 
     if (rootFailed.load() || cancel || (prog && prog->CancellationRequested())) return false;
 

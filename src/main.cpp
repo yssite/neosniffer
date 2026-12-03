@@ -15,7 +15,6 @@
 #include <cmath>
 #include <chrono>
 #include <bit>
-#include <future>
 #include <atomic>
 #include <vector>
 #include <string>
@@ -376,11 +375,50 @@ struct ScanJob
     Tree tree;
     ScanProgress progress;
     std::wstring error;
+    std::wstring path;
+    ScanOptions opt{};
+    bool snapshot = false;
+    FileClasses classes;
     bool usedMft = false;
     unsigned classesRevision = 0;
-    std::future<bool> completion;
+    std::atomic<bool> done{ false };
+    bool succeeded = false;
+    HANDLE thread = nullptr;
 
-    bool Ready() const { return completion.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready; }
+    ~ScanJob()
+    {
+        if (thread)
+        {
+            progress.RequestCancel();
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+            thread = nullptr;
+        }
+    }
+
+    bool Ready() const { return done.load(std::memory_order_acquire); }
+
+    void Join()
+    {
+        if (thread)
+        {
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+            thread = nullptr;
+        }
+    }
+
+    static DWORD WINAPI WorkerProc(LPVOID param)
+    {
+        auto* job = static_cast<ScanJob*>(param);
+        bool ok = !job->progress.CancellationRequested() && (job->snapshot
+            ? LoadSnapshot(job->path, job->tree, job->error)
+            : ScanPath(job->path, job->opt, job->tree, &job->progress, &job->usedMft));
+        if (ok && !job->progress.CancellationRequested()) job->tree.ApplyGroups(job->classes);
+        job->succeeded = ok;
+        job->done.store(true, std::memory_order_release);
+        return 0;
+    }
 };
 
 struct CrumbHit
@@ -1245,18 +1283,12 @@ static void StartScan(ViewState* v, const std::wstring& path, bool snapshot = fa
     v->scanJob = std::make_unique<ScanJob>();
     ScanJob* job = v->scanJob.get();
     job->classesRevision = g_classesRevision;
-    try
-    {
-        job->completion = std::async(std::launch::async, [path, opt, snapshot, job, classes = g_cfg.classes]()
-        {
-            bool ok = !job->progress.CancellationRequested() && (snapshot
-                ? LoadSnapshot(path, job->tree, job->error)
-                : ScanPath(path, opt, job->tree, &job->progress, &job->usedMft));
-            if (ok && !job->progress.CancellationRequested()) job->tree.ApplyGroups(classes);
-            return ok;
-        });
-    }
-    catch (const std::exception&)
+    job->path = path;
+    job->opt = opt;
+    job->snapshot = snapshot;
+    job->classes = g_cfg.classes;
+    job->thread = CreateThread(nullptr, 0, ScanJob::WorkerProc, job, 0, nullptr);
+    if (!job->thread)
     {
         v->scanJob.reset();
         v->scanning = false;
@@ -1277,12 +1309,8 @@ static void FinishScan(ViewState* v)
     if (v->hwnd) KillTimer(v->hwnd, 1);
 
     auto job = std::move(v->scanJob);
-    bool ok = false;
-    try
-    {
-        ok = job->completion.get();
-    }
-    catch (const std::exception&) {}
+    job->Join();
+    bool ok = job->succeeded;
     const bool cancelled = job->progress.CancellationRequested();
     if (job->progress.message[0] != 0) LogLine(job->progress.message);
 
