@@ -480,12 +480,12 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
         y += h + st.S(8);
     };
 
-    auto drawKvRow = [&](const std::wstring& key, const std::wstring& desc, bool monoKey = true)
+    auto drawKvRow = [&](const std::wstring& key, const std::wstring& desc, bool monoKey = true, bool pathDesc = false)
     {
-        const int keyColW = std::min(st.S(186), innerW * 40 / 100);
+        const int keyColW = pathDesc ? st.S(104) : std::min(st.S(186), innerW * 40 / 100);
         const int descL = innerL + keyColW + st.S(12);
         const int descW = std::max(st.S(80), innerR - descL);
-        int textH = MeasureWrappedHeight(dc, st.fonts.ui, desc, descW);
+        int textH = pathDesc ? st.S(18) : MeasureWrappedHeight(dc, st.fonts.ui, desc, descW);
         int rowH = std::max(st.S(28), textH + st.S(10));
         if (doDraw)
         {
@@ -498,8 +498,10 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
             FrameRectFast(dc, chipRc, p.border);
             DrawTextBox(dc, kf, p.text, key, RECT{ chipRc.left + st.S(5), chipRc.top, chipRc.right - st.S(5), chipRc.bottom },
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            DrawTextBox(dc, st.fonts.ui, p.textMuted, desc, RECT{ descL, y + st.S(5), innerR, y + rowH - st.S(5) },
-                        DT_LEFT | DT_VCENTER | DT_WORDBREAK);
+            UINT descFlags = pathDesc ? (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS)
+                                      : (DT_LEFT | DT_VCENTER | DT_WORDBREAK);
+            DrawTextBox(dc, pathDesc ? st.fonts.mono : st.fonts.ui, p.textMuted, desc,
+                        RECT{ descL, y + st.S(4), innerR, y + rowH - st.S(4) }, descFlags);
             FillRectFast(dc, RECT{ innerL, y + rowH - 1, innerR, y + rowH }, p.border);
         }
         y += rowH;
@@ -799,8 +801,8 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
             }
 
             if (!st.configPath.empty())
-                drawKvRow(en ? L"Config XML" : L"配置文件", st.configPath, false);
-            drawKvRow(en ? L"MCP Binary" : L"MCP 程序", st.mcpPath, false);
+                drawKvRow(en ? L"Config XML" : L"配置文件", st.configPath, false, true);
+            drawKvRow(en ? L"MCP Binary" : L"MCP 程序", st.mcpPath, false, true);
             break;
         }
     }

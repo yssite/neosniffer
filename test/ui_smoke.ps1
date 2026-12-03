@@ -49,6 +49,8 @@ if (!(Test-Path (Join-Path $sample 'Media'))) {
 $exe = Join-Path $runDir 'NeoSniffer.exe'
 $cfg = Join-Path $runDir 'NeoSnifferConfig.xml'
 Copy-Item $srcExe $exe -Force
+$srcMcp = Join-Path $repoRoot 'out\NeoSniffer.Mcp.exe'
+if (Test-Path $srcMcp) { Copy-Item $srcMcp (Join-Path $runDir 'NeoSniffer.Mcp.exe') -Force }
 
 Add-Type -IgnoreWarnings @'
 using System;
@@ -170,35 +172,27 @@ try {
     [NeoUiSmoke]::PostMessage($dlg, 0x111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
     Start-Sleep -Milliseconds 150
 
-    # Dropdown File menu + About dialog
-    $menuBar = [NeoUiSmoke]::FindWindowEx($main, [IntPtr]::Zero, 'NeoSnifferMenuBar', [NullString]::Value)
-    if ($menuBar -ne [IntPtr]::Zero) {
-        Click96 $menuBar 24 13
-        $popup = WaitHwnd { [NeoUiSmoke]::FindWindow('NeoSnifferPopupMenu', [NullString]::Value) } 2000
-        if ($popup -ne [IntPtr]::Zero) {
-            [NeoUiSmoke]::PostMessage($popup, 0x0100, [IntPtr]0x28, [IntPtr]::Zero) | Out-Null
-            [NeoUiSmoke]::PostMessage($popup, 0x0100, [IntPtr]0x28, [IntPtr]::Zero) | Out-Null
-            Start-Sleep -Milliseconds 120
-            Capture $popup '15_dropdown_menu_dark.png' -UsePrintWindow
-            [NeoUiSmoke]::PostMessage($popup, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero) | Out-Null
-            Start-Sleep -Milliseconds 120
-        }
-    }
-
-    [NeoUiSmoke]::PostMessage($main, 0x111, [IntPtr]1021, [IntPtr]::Zero) | Out-Null
-    $about = WaitHwnd {
-        $h = [NeoUiSmoke]::FindWindow('NeoSnifferAboutWindow', [NullString]::Value)
+    # Unified Help Dialog tabs (Quick Start, Filter & Tags, MCP for AI, About)
+    [NeoUiSmoke]::PostMessage($main, 0x111, [IntPtr]1033, [IntPtr]::Zero) | Out-Null
+    $help = WaitHwnd {
+        $h = [NeoUiSmoke]::FindWindow('NeoSnifferHelpDialog', [NullString]::Value)
         if ($h -ne [IntPtr]::Zero -and [NeoUiSmoke]::GetWindow($h, 4) -eq $main) { $h } else { [IntPtr]::Zero }
     } 3000
-    if ($about -ne [IntPtr]::Zero) {
-        Start-Sleep -Milliseconds 150
-        Capture $about '19_about_dark.png' -UsePrintWindow
-        [NeoUiSmoke]::PostMessage($about, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
-        Start-Sleep -Milliseconds 120
-    }
+    if ($help -eq [IntPtr]::Zero) { throw 'Help dialog did not appear' }
+    [NeoUiSmoke]::SetWindowPos($help, [IntPtr](-1), 0, 0, 0, 0, 0x0013) | Out-Null
+    Start-Sleep -Milliseconds 180
+    Capture $help '15_help_quickstart_dark.png' -UsePrintWindow
+    Click96 $help 80 55; Start-Sleep -Milliseconds 150
+    Capture $help '19_help_filter_dark.png' -UsePrintWindow
+    Click96 $help 80 85; Start-Sleep -Milliseconds 150
+    Capture $help '20_help_mcp_dark.png' -UsePrintWindow
+    Click96 $help 80 145; Start-Sleep -Milliseconds 150
+    Capture $help '22_help_about_dark.png' -UsePrintWindow
+    [NeoUiSmoke]::PostMessage($help, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    Start-Sleep -Milliseconds 120
 } finally { StopApp $p }
 
-# 1b. Light theme Start Page & Settings Appearance tab
+# 1b. Light theme Start Page, Settings Appearance & Help MCP tab
 WriteCfg $false 'zh' $true
 $p = Start-Process -FilePath $exe -PassThru
 try {
@@ -219,6 +213,19 @@ try {
         Click96 $dlg 80 108; Start-Sleep -Milliseconds 180
         Capture $dlg '18_cfg_appearance_light.png' -UsePrintWindow
         [NeoUiSmoke]::PostMessage($dlg, 0x111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
+        Start-Sleep -Milliseconds 120
+    }
+
+    [NeoUiSmoke]::PostMessage($main, 0x111, [IntPtr]1020, [IntPtr]::Zero) | Out-Null
+    $help = WaitHwnd {
+        $h = [NeoUiSmoke]::FindWindow('NeoSnifferHelpDialog', [NullString]::Value)
+        if ($h -ne [IntPtr]::Zero -and [NeoUiSmoke]::GetWindow($h, 4) -eq $main) { $h } else { [IntPtr]::Zero }
+    } 3000
+    if ($help -ne [IntPtr]::Zero) {
+        [NeoUiSmoke]::SetWindowPos($help, [IntPtr](-1), 0, 0, 0, 0, 0x0013) | Out-Null
+        Start-Sleep -Milliseconds 180
+        Capture $help '21_help_mcp_light.png' -UsePrintWindow
+        [NeoUiSmoke]::PostMessage($help, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     }
 } finally { StopApp $p }
 
@@ -396,7 +403,7 @@ if ($Lifecycle) {
         }
         if ($visible -eq [IntPtr]::Zero) { throw 'Three views did not open' }
         Probe $main
-        [NeoUiSmoke]::PostMessage($main, 0x0208, [IntPtr]::Zero, (Pt $main 85 81)) | Out-Null
+        [NeoUiSmoke]::PostMessage($main, 0x0208, [IntPtr]::Zero, (Pt $main 85 55)) | Out-Null
         if ((WaitHwnd { if (@(Views $main).Count -eq 2) { $main } }) -eq [IntPtr]::Zero -or
             ![NeoUiSmoke]::IsWindowVisible($visible)) { throw 'Closing a background tab changed the active view' }
         $canvas = WaitHwnd { $c = Canvas $visible; if ([NeoUiSmoke]::IsWindowVisible($c)) { $c } }
