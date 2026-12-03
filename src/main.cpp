@@ -2,6 +2,7 @@
 #include "core.h"
 #include "ui_treemap.h"
 #include "ui_config.h"
+#include "ui_help.h"
 #include "i18n.h"
 #include <windowsx.h>
 #include <commctrl.h>
@@ -32,8 +33,6 @@ static const wchar_t* kCanvasClass = L"NeoSnifferTreemapCanvas";
 static const wchar_t* kStartClass = L"NeoSnifferStartWindow";
 static const wchar_t* kPopupMenuClass = L"NeoSnifferPopupMenu";
 static const wchar_t* kLogClass = L"NeoSnifferLogWindow";
-static const wchar_t* kHelpClass = L"NeoSnifferHelpWindow";
-static const wchar_t* kAboutClass = L"NeoSnifferAboutWindow";
 static const wchar_t* AppTitle() { return ss::i18n::T(L"app.title"); }
 static bool g_isElevated = false;
 
@@ -485,8 +484,6 @@ static int g_activeView = -1;
 static HWND g_main = nullptr;
 static HWND g_start = nullptr;
 static HWND g_log = nullptr;
-struct HelpWindowEntry { HWND hwnd = nullptr; int which = 0; };
-static std::vector<HelpWindowEntry> g_helpWindows;
 static bool g_showStart = true;
 static int  g_toolHoverId = 0;
 static int  g_toolPressId = 0;
@@ -608,8 +605,6 @@ static void ShowConfigDlg(HWND owner)
 
 static void ShowExportDlg(HWND owner);
 static void ShowLogWindow(HWND owner);
-static void ShowHelpDlg(HWND owner, int which);
-static void ShowAboutDlg(HWND owner);
 
 // ---------------------------------------------------------------- view helpers
 static ViewState* CurrentView()
@@ -4300,12 +4295,12 @@ static void DoCommand(int cmd)
             ApplyEffectiveTheme();
             break;
         case CMD_LOG: ShowLogWindow(g_main); break;
-        case CMD_HELP:
-        case CMD_HELP_FILTER: ShowHelpDlg(g_main, 0); break;
-        case CMD_HELP_TAG: ShowHelpDlg(g_main, 1); break;
-        case CMD_HELP_CLI: ShowHelpDlg(g_main, 2); break;
-        case CMD_HELP_MCP: ShowHelpDlg(g_main, 3); break;
-        case CMD_ABOUT: ShowAboutDlg(g_main); break;
+        case CMD_HELP:        ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::QuickStart, g_dpi, g_pal.dark, g_cfg.path); break;
+        case CMD_HELP_FILTER: ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::Filter,     g_dpi, g_pal.dark, g_cfg.path); break;
+        case CMD_HELP_TAG:    ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::Filter,     g_dpi, g_pal.dark, g_cfg.path); break;
+        case CMD_HELP_CLI:    ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::Cli,        g_dpi, g_pal.dark, g_cfg.path); break;
+        case CMD_HELP_MCP:    ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::Mcp,        g_dpi, g_pal.dark, g_cfg.path); break;
+        case CMD_ABOUT:       ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::About,      g_dpi, g_pal.dark, g_cfg.path); break;
         case CMD_TAG1: case CMD_TAG2: case CMD_TAG3: case CMD_TAG4:
             if (v && !v->scanning)
             {
@@ -4715,12 +4710,6 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_CLOSE:
             for (auto& v : g_views) RetireScanJob(v.get());
             if (g_log && IsWindow(g_log)) DestroyWindow(g_log);
-            {
-                auto helpCopy = g_helpWindows;
-                for (const auto& e : helpCopy)
-                    if (e.hwnd && IsWindow(e.hwnd)) DestroyWindow(e.hwnd);
-                g_helpWindows.clear();
-            }
             DestroyWindow(hwnd);
             g_views.clear();
             g_activeView = -1;
@@ -4735,20 +4724,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// ---------------------------------------------------------------- dialogs (simplified but functional)
-static void GetHelpContent(int which, const wchar_t*& title, const wchar_t*& body)
-{
-    using ss::i18n::T;
-    switch (which)
-    {
-        case 0:  title = T(L"help.filter.title"); body = T(L"help.filter.body"); break;
-        case 1:  title = T(L"help.tag.title");    body = T(L"help.tag.body");    break;
-        case 2:  title = T(L"help.cli.title");    body = T(L"help.cli.body");    break;
-        case 3:  title = T(L"help.mcp.title");    body = T(L"help.mcp.body");    break;
-        default: title = T(L"help.filter.title"); body = T(L"help.filter.body"); break;
-    }
-}
-
+// ---------------------------------------------------------------- dialogs
 static void ApplyThemeToEditWindow(HWND hwnd, HWND edit)
 {
     if (!hwnd || !IsWindow(hwnd)) return;
@@ -4773,396 +4749,11 @@ static void ApplyThemeToEditWindow(HWND hwnd, HWND edit)
 
 static void RefreshAuxWindows(bool updateText)
 {
-    g_helpWindows.erase(
-        std::remove_if(g_helpWindows.begin(), g_helpWindows.end(),
-                       [](const HelpWindowEntry& e) { return !e.hwnd || !IsWindow(e.hwnd); }),
-        g_helpWindows.end());
-
     if (g_log && IsWindow(g_log))
     {
         if (updateText) SetWindowTextW(g_log, ss::i18n::T(L"log.title"));
         ApplyThemeToEditWindow(g_log, g_logEdit);
     }
-    for (const auto& e : g_helpWindows)
-    {
-        HWND edit = GetDlgItem(e.hwnd, 1);
-        if (updateText)
-        {
-            const wchar_t* title = nullptr;
-            const wchar_t* body = nullptr;
-            GetHelpContent(e.which, title, body);
-            SetWindowTextW(e.hwnd, title);
-            if (edit && IsWindow(edit)) SetWindowTextW(edit, body);
-        }
-        ApplyThemeToEditWindow(e.hwnd, edit);
-    }
-}
-
-static LRESULT CALLBACK HelpProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    switch (msg)
-    {
-        case WM_CREATE:
-        {
-            auto* cs = (CREATESTRUCTW*)lp;
-            const wchar_t* text = (cs && cs->lpCreateParams) ? (const wchar_t*)cs->lpCreateParams : L"";
-            HWND edit = CreateWindowExW(0, L"EDIT", text,
-                                        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY,
-                                        0, 0, 100, 100, hwnd, (HMENU)1, GetModuleHandleW(nullptr), nullptr);
-            if (edit)
-            {
-                SetWindowTheme(edit, g_pal.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
-                UpdateViewerFont(hwnd, edit);
-            }
-            return 0;
-        }
-        case WM_SIZE:
-        {
-            HWND edit = GetDlgItem(hwnd, 1);
-            if (edit)
-            {
-                RECT rc;
-                GetClientRect(hwnd, &rc);
-                int pad = ViewerPad(hwnd);
-                int w = std::max(0, (int)rc.right - (pad + 1) * 2);
-                int h = std::max(0, (int)rc.bottom - (pad + 1) * 2);
-                SetWindowPos(edit, nullptr, pad + 1, pad + 1, w, h, SWP_NOZORDER);
-            }
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-        }
-        case WM_DPICHANGED:
-            ResizeViewerForDpi(hwnd, GetDlgItem(hwnd, 1), *reinterpret_cast<const RECT*>(lp));
-            return 0;
-        case WM_CTLCOLOREDIT:
-        case WM_CTLCOLORSTATIC:
-        {
-            HDC dc = (HDC)wp;
-            COLORREF bg = g_pal.panel;
-            SetTextColor(dc, g_pal.text);
-            SetBkColor(dc, bg);
-            return (LRESULT)GetViewerBrush(bg);
-        }
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_PAINT:
-        {
-            PAINTSTRUCT ps;
-            HDC dc = BeginPaint(hwnd, &ps);
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            Fill(dc, rc, g_pal.bg);
-            int pad = ViewerPad(hwnd);
-            if (rc.right > pad * 2 + 2 && rc.bottom > pad * 2 + 2)
-                Frame(dc, RECT{ pad, pad, rc.right - pad, rc.bottom - pad }, g_pal.border);
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-        case WM_DESTROY:
-        {
-            DestroyViewerFont(hwnd, GetDlgItem(hwnd, 1));
-            g_helpWindows.erase(
-                std::remove_if(g_helpWindows.begin(), g_helpWindows.end(),
-                               [hwnd](const HelpWindowEntry& e) { return e.hwnd == hwnd; }),
-                g_helpWindows.end());
-            return 0;
-        }
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-static void ShowHelpDlg(HWND owner, int which)
-{
-    g_helpWindows.erase(
-        std::remove_if(g_helpWindows.begin(), g_helpWindows.end(),
-                       [](const HelpWindowEntry& e) { return !e.hwnd || !IsWindow(e.hwnd); }),
-        g_helpWindows.end());
-
-    for (const auto& e : g_helpWindows)
-    {
-        if (e.which == which)
-        {
-            ApplyThemeToEditWindow(e.hwnd, GetDlgItem(e.hwnd, 1));
-            ShowWindow(e.hwnd, SW_SHOW);
-            SetForegroundWindow(e.hwnd);
-            return;
-        }
-    }
-
-    const wchar_t* title = nullptr;
-    const wchar_t* body = nullptr;
-    GetHelpContent(which, title, body);
-    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW, kHelpClass, title, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                             CW_USEDEFAULT, CW_USEDEFAULT, S(820), S(640), owner, nullptr,
-                             GetModuleHandleW(nullptr), (LPVOID)body);
-    if (h)
-    {
-        g_helpWindows.push_back({ h, which });
-        ApplyDwmChrome(h);
-        ShowWindow(h, SW_SHOW);
-        UpdateWindow(h);
-    }
-}
-
-struct AboutState
-{
-    HWND hwnd = nullptr;
-    RECT linkRect{};
-    RECT okRect{};
-    bool linkHover = false;
-    bool okHover = false;
-    bool trackingMouse = false;
-    bool closed = false;
-};
-
-static void PaintAboutDlg(HWND hwnd, AboutState& st)
-{
-    using ss::i18n::T;
-    PAINTSTRUCT ps{};
-    HDC target = BeginPaint(hwnd, &ps);
-    RECT rc{};
-    GetClientRect(hwnd, &rc);
-    if (rc.right <= 0 || rc.bottom <= 0)
-    {
-        EndPaint(hwnd, &ps);
-        return;
-    }
-
-    HDC dc = CreateCompatibleDC(target);
-    HBITMAP bmp = CreateCompatibleBitmap(target, rc.right, rc.bottom);
-    if (!dc || !bmp)
-    {
-        if (bmp) DeleteObject(bmp);
-        if (dc) DeleteDC(dc);
-        EndPaint(hwnd, &ps);
-        return;
-    }
-    HGDIOBJ oldBmp = SelectObject(dc, bmp);
-
-    Fill(dc, rc, g_pal.bg);
-
-    int padX = S(22);
-    int footerH = S(48);
-    RECT footer{ 0, rc.bottom - footerH, rc.right, rc.bottom };
-    Fill(dc, footer, g_pal.panel);
-    Fill(dc, RECT{ 0, footer.top - 1, rc.right, footer.top }, g_pal.border);
-
-    // Header: product name + license / version line
-    RECT headRc{ padX, S(16), rc.right - padX, S(42) };
-    TextAt(dc, T(L"about.heading"), headRc, g_pal.text, g_fontTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    RECT licRc{ padX, S(42), rc.right - padX, S(60) };
-    TextAt(dc, T(L"about.license"), licRc, g_pal.textDim, g_fontSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    Fill(dc, RECT{ padX, S(68), rc.right - padX, S(69) }, g_pal.border);
-
-    // Body text
-    RECT bodyRc{ padX, S(80), rc.right - padX, footer.top - S(42) };
-    TextAt(dc, T(L"about.body"), bodyRc, g_pal.text, g_fontUI, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-
-    // Clickable repository link row
-    const wchar_t* repoLabel = T(L"about.repo_label");
-    const wchar_t* repoUrl = T(L"about.repo_url");
-    int linkY = footer.top - S(34);
-    int linkH = S(22);
-    SIZE lblSz{}, urlSz{};
-    {
-        HGDIOBJ oldF = SelectObject(dc, g_fontUI);
-        GetTextExtentPoint32W(dc, repoLabel, (int)wcslen(repoLabel), &lblSz);
-        GetTextExtentPoint32W(dc, repoUrl, (int)wcslen(repoUrl), &urlSz);
-        SelectObject(dc, oldF);
-    }
-    RECT lblRc{ padX, linkY, padX + lblSz.cx, linkY + linkH };
-    TextAt(dc, repoLabel, lblRc, g_pal.textDim, g_fontUI, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-    int urlX = lblRc.right;
-    int urlR = std::min((int)(rc.right - padX), urlX + (int)urlSz.cx);
-    st.linkRect = RECT{ urlX, linkY, urlR, linkY + linkH };
-    COLORREF linkCol = st.linkHover
-        ? (g_pal.dark ? RGB(0x74, 0xB4, 0xFF) : RGB(0x0D, 0x4F, 0xB8))
-        : g_pal.accent;
-    TextAt(dc, repoUrl, st.linkRect, linkCol, g_fontUI, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-    // 1px underline below the URL text so clickability is obvious
-    int ulY = st.linkRect.bottom - S(3);
-    Fill(dc, RECT{ st.linkRect.left, ulY, st.linkRect.right, ulY + 1 }, linkCol);
-
-    // Footer OK button
-    int btnW = S(84);
-    int btnH = S(26);
-    int btnY = footer.top + (footerH - btnH) / 2;
-    st.okRect = RECT{ rc.right - padX - btnW, btnY, rc.right - padX, btnY + btnH };
-    DrawViewButton(dc, st.okRect, T(L"about.ok"), true, st.okHover, false);
-
-    BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(dc);
-    EndPaint(hwnd, &ps);
-}
-
-static LRESULT CALLBACK AboutProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    if (msg == WM_NCCREATE)
-    {
-        auto* cs = (CREATESTRUCTW*)lp;
-        if (!cs || !cs->lpCreateParams) return FALSE;
-        auto* st = (AboutState*)cs->lpCreateParams;
-        st->hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)st);
-        return DefWindowProcW(hwnd, msg, wp, lp);
-    }
-    auto* st = (AboutState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    if (!st) return DefWindowProcW(hwnd, msg, wp, lp);
-
-    switch (msg)
-    {
-        case WM_ERASEBKGND: return 1;
-        case WM_PAINT:
-            PaintAboutDlg(hwnd, *st);
-            return 0;
-        case WM_MOUSEMOVE:
-        {
-            if (!st->trackingMouse)
-            {
-                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
-                TrackMouseEvent(&tme);
-                st->trackingMouse = true;
-            }
-            POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            bool overLink = PtInRect(&st->linkRect, pt) != 0;
-            bool overOk = PtInRect(&st->okRect, pt) != 0;
-            if (overLink != st->linkHover || overOk != st->okHover)
-            {
-                st->linkHover = overLink;
-                st->okHover = overOk;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
-        case WM_MOUSELEAVE:
-            st->trackingMouse = false;
-            if (st->linkHover || st->okHover)
-            {
-                st->linkHover = false;
-                st->okHover = false;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-        case WM_SETCURSOR:
-            if (LOWORD(lp) == HTCLIENT)
-            {
-                POINT pt{};
-                GetCursorPos(&pt);
-                ScreenToClient(hwnd, &pt);
-                if (PtInRect(&st->linkRect, pt) || PtInRect(&st->okRect, pt))
-                {
-                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
-                    return TRUE;
-                }
-            }
-            break;
-        case WM_LBUTTONUP:
-        {
-            POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            if (PtInRect(&st->linkRect, pt))
-            {
-                const wchar_t* url = ss::i18n::T(L"about.repo_url");
-                ShellExecuteW(hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
-                return 0;
-            }
-            if (PtInRect(&st->okRect, pt))
-            {
-                st->closed = true;
-                return 0;
-            }
-            return 0;
-        }
-        case WM_DPICHANGED:
-        {
-            g_dpi = HIWORD(wp);
-            RebuildFonts();
-            const RECT* nr = (const RECT*)lp;
-            if (nr)
-                SetWindowPos(hwnd, nullptr, nr->left, nr->top,
-                             nr->right - nr->left, nr->bottom - nr->top,
-                             SWP_NOZORDER | SWP_NOACTIVATE);
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-        }
-        case WM_CLOSE:
-            st->closed = true;
-            return 0;
-        case WM_NCDESTROY:
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            st->hwnd = nullptr;
-            st->closed = true;
-            return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-static void ShowAboutDlg(HWND owner)
-{
-    using ss::i18n::T;
-    AboutState st{};
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    const DWORD exStyle = WS_EX_DLGMODALFRAME;
-    RECT wr{ 0, 0, S(560), S(304) };
-    AdjustWindowRectEx(&wr, style, FALSE, exStyle);
-    int winW = wr.right - wr.left;
-    int winH = wr.bottom - wr.top;
-
-    RECT work{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
-    HMONITOR mon = MonitorFromWindow(owner ? owner : GetDesktopWindow(), MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{ sizeof(mi) };
-    if (GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
-    RECT anchor = work;
-    if (owner && IsWindow(owner)) GetWindowRect(owner, &anchor);
-    int x = std::clamp((int)(anchor.left + ((anchor.right - anchor.left) - winW) / 2),
-                       (int)work.left, std::max((int)work.left, (int)work.right - winW));
-    int y = std::clamp((int)(anchor.top + ((anchor.bottom - anchor.top) - winH) / 2),
-                       (int)work.top, std::max((int)work.top, (int)work.bottom - winH));
-
-    bool hasOwner = (owner != nullptr && IsWindow(owner));
-    bool ownerWasEnabled = hasOwner && (IsWindowEnabled(owner) != FALSE);
-    if (ownerWasEnabled) EnableWindow(owner, FALSE);
-
-    HWND dlg = CreateWindowExW(exStyle, kAboutClass, T(L"about.title"), style,
-                               x, y, winW, winH, owner, nullptr,
-                               GetModuleHandleW(nullptr), &st);
-    if (!dlg)
-    {
-        if (ownerWasEnabled && IsWindow(owner)) EnableWindow(owner, TRUE);
-        return;
-    }
-
-    ApplyDwmChrome(dlg);
-    ShowWindow(dlg, SW_SHOW);
-    UpdateWindow(dlg);
-    SetFocus(dlg);
-
-    MSG msg{};
-    bool gotQuit = false;
-    WPARAM quitCode = 0;
-    while (!st.closed)
-    {
-        BOOL r = GetMessageW(&msg, nullptr, 0, 0);
-        if (r == 0) { gotQuit = true; quitCode = msg.wParam; break; }
-        if (r < 0) break;
-        if (msg.hwnd == dlg && msg.message == WM_KEYDOWN &&
-            (msg.wParam == VK_ESCAPE || msg.wParam == VK_RETURN || msg.wParam == VK_SPACE))
-        {
-            st.closed = true;
-            continue;
-        }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-
-    if (ownerWasEnabled && IsWindow(owner)) EnableWindow(owner, TRUE);
-    if (IsWindow(dlg)) DestroyWindow(dlg);
-    if (hasOwner && IsWindow(owner)) SetActiveWindow(owner);
-    if (gotQuit) PostQuitMessage((int)quitCode);
 }
 
 static void ShowExportDlg(HWND owner)
@@ -5346,14 +4937,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     wc.style = CS_HREDRAW | CS_VREDRAW;
     RegisterClassExW(&wc);
 
-    wc.lpfnWndProc = HelpProc;
-    wc.lpszClassName = kHelpClass;
-    RegisterClassExW(&wc);
-
-    wc.lpfnWndProc = AboutProc;
-    wc.lpszClassName = kAboutClass;
-    RegisterClassExW(&wc);
-
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int winW = std::min((int)(work.right - work.left) - S(40), S(1240));
@@ -5434,7 +5017,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
         else if (a == L"autoclose") autoClose = true;
         else if (a == L"help" || a == L"/?" || a == L"-h")
         {
-            ShowHelpDlg(main, 2);
+            ss::ui::ShowHelpDialog(main, ss::ui::HelpTab::Cli, g_dpi, g_pal.dark, g_cfg.path);
         }
         else if (!a.empty() && a[0] != L'-' && a[0] != L'/')
         {
