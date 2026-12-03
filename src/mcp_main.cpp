@@ -772,7 +772,7 @@ static std::string Dispatch(const std::string& method, const json::Value& params
     if (method == "initialize")
     {
         return "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},"
-               "\"serverInfo\":{\"name\":\"NeoSniffer\",\"version\":\"1.1.1\"}}";
+               "\"serverInfo\":{\"name\":\"NeoSniffer\",\"version\":\"1.1.2\"}}";
     }
     if (method == "tools/list")
     {

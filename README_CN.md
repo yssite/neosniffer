@@ -13,9 +13,9 @@
 
 | 特性 | 说明 |
 |---|---|
-| 便携轻量 | 桌面端为**不足 2 MB 的单个独立 exe**：静态链接、免安装、无运行库、无第三方 DLL，仅调用 Windows 系统 DLL |
+| 便携轻量 | 桌面端为**约 750 KB 的单个独立 exe**（远小于 2 MB 预算）：静态链接、免安装、无运行库、无第三方 DLL，仅调用 Windows 系统 DLL |
 | 高 DPI | Per-Monitor V2 高 DPI 缩放，覆盖主窗口、视图及设置 / 日志 / 帮助窗口 |
-| 系统 / 深色 / 浅色主题 | 默认跟随 Windows 系统主题；菜单栏、弹出菜单、工具栏、标签页、提示卡片与对话框全部自绘 |
+| 系统 / 深色 / 浅色主题 | 默认跟随 Windows 系统主题；保留 Win11 原生窗口圆角，应用内工具栏、标签页、弹出菜单、提示卡片、设置与帮助窗口统一为硬朗直角风格 |
 | 双扫描引擎 | 管理员权限下支持 NTFS `$MFT` 直读，无权限或非 NTFS 时自动回退到并行 `FindFirstFileExW` 目录枚举 |
 | 嵌套矩形图 | 支持硬件加速的设备默认使用 Direct2D + DirectWrite 与垂直同步，支持自动或手动回退到 GDI |
 | 过滤器 DSL | 分号分隔的“与”条件与 `\|` 取反，例如 `*.iso;>1gb;>2weeks;:red` |
@@ -39,8 +39,8 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64
 # Windows on ARM（在 x64 主机上交叉编译）
 powershell -ExecutionPolicy Bypass -File build.ps1 -Target arm64
 
-# 编译并运行单元测试
-powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Test
+# 编译、运行单元测试并打包便携发布 zip
+powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Test -Package
 ```
 
 输出产物：`out\NeoSniffer.exe`、`out\NeoSniffer.Mcp.exe`。完整构建与测试说明见 [docs/TESTING.md](docs/TESTING.md)。
@@ -80,6 +80,8 @@ NeoSniffer.exe scan D:\ export "Summary" "report.txt" autoclose
   }
 }
 ```
+
+- 提示：在 NeoSniffer 中点击工具栏右侧 **帮助 → MCP 接入 AI**，即可一键复制自动填入本机 `NeoSniffer.Mcp.exe` 路径的 AI Agent 提示词或标准 JSON 配置。
 
 完整工具参数、限制与缓存行为见 [docs/MCP.md](docs/MCP.md)。
 

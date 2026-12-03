@@ -4,7 +4,20 @@ All notable changes to NeoSniffer will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [Unreleased]
+## [1.1.2] - 2026-12-03
+
+### Added
+
+- **Unified Tabbed Help & MCP Guide (`NeoSnifferHelpDialog`):** Replaced the four plain-text help windows and separate About dialog with a modern 5-tab guide (**Quick Start**, **Filter & Tags**, **MCP for AI**, **CLI & Snapshots**, **About**) featuring copyable filter/CLI examples and live local `NeoSniffer.Mcp.exe` detection.
+- **One-Click MCP Agent Prompt & JSON Config:** The **MCP for AI** tab generates a ready-to-paste natural-language setup & analysis prompt (bilingual) plus an escaped `mcpServers` JSON snippet pre-filled with the local `NeoSniffer.Mcp.exe` path, each with instant clipboard copy feedback.
+- **Portable Release Packaging:** Added `-Package` and `-Symbols` switches to `build.ps1` to produce compact release `.zip` archives (`NeoSniffer-<ver>-win-<target>.zip`).
+
+### Changed
+
+- **Unified Sharp Precision Design Language:** Removed all un-antialiased GDI `RoundRect` calls across toolbar buttons, popup menus, tabs, filter chips, start page banners, and state panels; unified cool-neutral Dark/Light palettes, crisp `0 px` interior geometry, and native Windows 11 default top-level window corners.
+- **Streamlined Menu-Bar-Free Toolbar:** Removed the redundant top menu bar to give more vertical space to the treemap, added comfortable spacing, and placed a right-aligned utility group (**Theme**, **Settings** | **Log**, **Help**) with automatic compact icon-only mode in narrow windows.
+- **Smooth 60 FPS Scanning Progress & Readability:** Upgraded the scanning/loading progress bar from a 60 ms full-window repaint to a 16 ms (~60 FPS) `steady_clock` cubic-eased sweep with dirty-rect clipping (`ps.rcPaint`), throttled stats refreshes, and larger `13 pt` titles + `10 pt` live counters across all centered state panels.
+- **GDI+ Removal & ~60% Binary Size Reduction:** Replaced GDI+ in Settings with integer-snapped GDI sliders and a lightweight `AlphaBlend` SSAA checkmark; unified sharp `0 px` treemap tooltips and square tag badges across Direct2D and GDI; replaced `std::async`/`std::thread`/`std::mutex` with native Win32 `CreateThread` + `SRWLOCK`; enabled ThinLTO, `--gc-sections`, `--icf=all`, `-fno-rtti`, `-fno-exceptions`, and symbol stripping (`NeoSniffer.exe` reduced from ~1.79 MiB to ~750 KiB).
 
 ### Fixed
 

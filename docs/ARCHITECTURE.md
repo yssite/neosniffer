@@ -8,7 +8,7 @@ NeoSniffer compiles into two independent, statically linked native Windows execu
 
 | Binary | Subsystem | Sources | System Libraries | Role |
 |---|---|---|---|---|
-| `out/NeoSniffer.exe` | `windows` | `main.cpp`, `core_scan.cpp`, `core_features.cpp`, `ui_treemap.cpp`, `ui_config.cpp`, `i18n.cpp`, `app.rc` | Win32, ComCtl32, DWM, Shell32, OLE, UxTheme, Advapi32, Msimg32, ComDlg32, UUID, Direct2D (`d2d1`), DirectWrite (`dwrite`) | Portable single-file desktop disk-space analyzer |
+| `out/NeoSniffer.exe` | `windows` | `main.cpp`, `core_scan.cpp`, `core_features.cpp`, `ui_treemap.cpp`, `ui_config.cpp`, `ui_help.cpp`, `i18n.cpp`, `app.rc` | Win32, ComCtl32, DWM, Shell32, OLE, UxTheme, Advapi32, Msimg32, ComDlg32, UUID, Direct2D (`d2d1`), DirectWrite (`dwrite`) | Portable single-file desktop disk-space analyzer |
 | `out/NeoSniffer.Mcp.exe` | `console` | `core_scan.cpp`, `core_features.cpp`, `mcp_main.cpp` | `advapi32` (plus standard Win32 kernel) | Standalone read-only stdio JSON-RPC 2.0 MCP server |
 
 GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_features.cpp`). Neither links against the other's presentation or transport code.
@@ -22,8 +22,9 @@ GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_featu
 | `src/core_features.cpp` | XML configuration load/atomic save (`AppConfig`), Filter DSL parser/evaluator and filtered tree projection (`FilterExpr`, `ProjectFilter`), Export Template DSL parser/renderer (`ExportPreview`, `ExportRun`), and snapshot serialization/deserialization (`.ssx`, `.sns`, `.du`) |
 | `src/ui_treemap.h`, `src/ui_treemap.cpp` | Squarified nested container layout (`LayoutTreemap`), geometry-matched hit testing (`HitTestTreemap`), Direct2D + DirectWrite hardware renderer with V-Sync (`TreemapRenderer`), GDI double-buffered fallback (`DrawTreemapFrame`), per-view zoom animation (`TreemapAnim*`), and custom treemap tooltips |
 | `src/ui_config.h`, `src/ui_config.cpp` | Custom-drawn modal Settings dialog (`NeoSnifferConfigDialogCompact`, pure GDI + `AlphaBlend` SSAA checkmarks, zero GDI+ dependency), File Classes inline table editor, live theme/language preview, and `WM_DPICHANGED` handling; also declares the Explorer shell integration interface |
+| `src/ui_help.h`, `src/ui_help.cpp` | Custom-drawn modal 5-tab Help & MCP Guide dialog (`NeoSnifferHelpDialog`, pure GDI), live local `NeoSniffer.Mcp.exe` detection, one-click copyable AI Agent prompt & JSON config, copyable filter/CLI examples, and About section |
 | `src/i18n.h`, `src/i18n.cpp` | Static bilingual localization table (`zh` / `en`) with system UI language detection (`auto`) and non-empty English fallback |
-| `src/main.cpp` | Win32 application shell, custom chrome (menu bar, toolbar, tab strip, status bar, popup menus), Start page, tabbed scan/snapshot views, background job orchestration, keyboard/mouse/drag-drop dispatch, Explorer context menu invocation, Explorer `HKCU` shell integration implementation, Log/Help/About windows, and CLI parsing |
+| `src/main.cpp` | Win32 application shell, streamlined toolbar with right-aligned utility group, tab strip, status bar, popup menus, Start page, tabbed scan/snapshot views, background job orchestration, keyboard/mouse/drag-drop dispatch, Explorer context menu invocation, Explorer `HKCU` shell integration implementation, Log window, and CLI parsing |
 | `src/mcp_main.cpp` | Self-contained JSON parser/serializer, bounded stdio line reader, 2-entry LRU scan cache, and 11 read-only MCP tool handlers |
 | `app.rc`, `src/app.ico` | Embedded application icon and `VS_VERSION_INFO` metadata |
 | `build.ps1` | Builds x64 and ARM64 targets (`NeoSniffer.exe`, `NeoSniffer.Mcp.exe`) and optional unit test binary (`mfttest.exe`) |
@@ -74,9 +75,9 @@ flowchart LR
 
 ### Window Hierarchy
 
-- `NeoSnifferMainWindow` (`g_main`): Top-level frame painting the toolbar, tab strip, and status bar; hosts child windows `NeoSnifferMenuBar`, `NeoSnifferStartWindow`, and one `NeoSnifferViewWindow` per open tab.
+- `NeoSnifferMainWindow` (`g_main`): Top-level frame painting the streamlined toolbar, tab strip, and status bar; hosts child windows `NeoSnifferStartWindow` and one `NeoSnifferViewWindow` per open tab.
 - `NeoSnifferViewWindow` (`ViewState::hwnd`): Hosts the filter `EDIT` control (subclassed via `FilterEditSubclassProc`) and child `NeoSnifferTreemapCanvas` (which returns `HTTRANSPARENT` to forward mouse input to `ViewProc`).
-- Auxiliary windows: transient `NeoSnifferPopupMenu`, modeless owned `NeoSnifferLogWindow` and `NeoSnifferHelpWindow`, and modal owned `NeoSnifferAboutWindow` and `NeoSnifferConfigDialogCompact`.
+- Auxiliary windows: transient `NeoSnifferPopupMenu` (export template picker), modeless owned `NeoSnifferLogWindow`, and modal owned `NeoSnifferConfigDialogCompact` and `NeoSnifferHelpDialog`.
 
 ### Threading and Non-Blocking Lifecycle
 

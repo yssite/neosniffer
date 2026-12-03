@@ -23,7 +23,7 @@ Lang g_lang = Lang::Zh;
 
 constexpr Entry kTable[] = {
     // ---- window & dialog titles ----
-    { L"app.title",          L"NeoSniffer 1.1.1",                  L"NeoSniffer 1.1.1" },
+    { L"app.title",          L"NeoSniffer 1.1.2",                  L"NeoSniffer 1.1.2" },
     { L"log.title",          L"NeoSniffer 日志",                   L"NeoSniffer Log" },
     { L"cfg.window_title",   L"设置 - NeoSniffer",                 L"Settings - NeoSniffer" },
     { L"help.filter.title",  L"过滤器帮助",                        L"Filter Help" },
@@ -321,7 +321,7 @@ constexpr Entry kTable[] = {
 
     // ---- about text ----
     { L"about.heading",      L"NeoSniffer",                                L"NeoSniffer" },
-    { L"about.license",      L"MIT License · v1.1.1",                      L"MIT License · v1.1.1" },
+    { L"about.license",      L"MIT License · v1.1.2",                      L"MIT License · v1.1.2" },
     { L"about.repo_label",   L"开源仓库：",                                L"Repository: " },
     { L"about.repo_url",     L"https://github.com/yssite/neosniffer",      L"https://github.com/yssite/neosniffer" },
     { L"about.ok",           L"确定",                                      L"OK" },

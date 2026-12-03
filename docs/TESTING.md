@@ -55,7 +55,7 @@ powershell -ExecutionPolicy Bypass -File test\ui_smoke.ps1 -Lifecycle
 ```
 
 Coverage:
-- **Baseline mode:** Start page (`StartupMs`, DPI, working set) in Dark & Light themes, all 5 Settings dialog tabs (Dark & Light Appearance), dropdown File menu with selection highlight, About dialog, active loading/scanning state panel, Direct2D dark-mode treemap & tooltip, folder drill-down + breadcrumb bar, filter `Enter` submission (`*.mkv`), empty filter state, narrow window compact toolbar, Light theme toggle, `proportions = +30` layout containment, and English + GDI fallback rendering & tooltip parity.
+- **Baseline mode:** Start page (`StartupMs`, DPI, working set) in Dark & Light themes, all 5 Settings dialog tabs (Dark & Light Appearance), unified Help dialog tabs (Quick Start, Filter & Tags, MCP for AI in Dark & Light, About), active loading/scanning state panel, Direct2D dark-mode treemap & tooltip, folder drill-down + breadcrumb bar, filter `Enter` submission (`*.mkv`), empty filter state, narrow window compact toolbar, Light theme toggle, `proportions = +30` layout containment, and English + GDI fallback rendering & tooltip parity.
 - **`-Lifecycle` mode:** Opens 3 views simultaneously (Unicode deep directory, sample folder, and a generated 180,000-file `.du` snapshot), verifies UI responsiveness (`SendMessageTimeout` <= 500 ms), middle-clicks a background tab without switching the active view, tests rapid `Refresh` → `Stop` × 2 cancellation (ensuring cancelled scan does not publish results) → `Retry` → close while scanning, and runs 60 drill-in/back navigation cycles under both Direct2D and forced GDI while sampling Private MiB, OS handles, GDI handles, and USER handles to `resources.csv`.
 
 ### 3. MCP Protocol Smoke (`test/mcp_smoke.ps1`)
