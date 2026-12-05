@@ -165,25 +165,23 @@ std::wstring BuildMcpAgentPrompt(const std::wstring& mcpPath, bool en)
 {
     if (en)
     {
-        return L"Please configure and use my local read-only NeoSniffer MCP server (stdio JSON-RPC 2.0, zero dependencies; strictly read-only, never modifies or deletes files):\r\n\r\n"
+        return L"Please configure my local read-only NeoSniffer MCP server for disk-space analysis (stdio JSON-RPC 2.0, zero external dependencies; strictly read-only, never modifies or deletes files):\r\n\r\n"
                L"- Server name: neosniffer\r\n"
                L"- Command: " + mcpPath + L"\r\n"
                L"- Args: []\r\n\r\n"
-               L"If you can update your MCP configuration directly, please add this server now; otherwise show me where to add it for this client.\r\n"
-               L"Once connected, analyze my disk space in this order:\r\n"
-               L"1. Call volume_info and scan on the target drive or folder;\r\n"
-               L"2. Use largest_folders, largest_files, file_types, cleanup_candidates, or duplicates to pinpoint major space consumers;\r\n"
-               L"3. Summarize findings in a clear table and propose safe cleanup candidates for my confirmation before any deletion.";
+               L"Please follow these steps:\r\n"
+               L"1. If you can update your MCP configuration directly, add this server now; otherwise tell me where to add it for this client.\r\n"
+               L"2. Once configured or connected, do not start scanning automatically — briefly explain how I can use it (e.g. analyzing a drive or folder for largest folders/files, file types, duplicates, or cleanup candidates) and wait for me to specify a target path.\r\n"
+               L"3. Permissions note: standard user mode works out of the box via parallel directory enumeration; for faster whole-volume NTFS $MFT direct reading, the MCP host client or terminal must be launched as Administrator (via Windows UAC). Always list candidates for my confirmation before any cleanup or deletion.";
     }
-    return L"请帮我配置并使用本地的 NeoSniffer 只读磁盘分析 MCP 服务（stdio JSON-RPC 2.0，无外部依赖，所有工具均为只读，不会修改或删除任何文件）：\r\n\r\n"
+    return L"请帮我配置本地的 NeoSniffer 只读磁盘分析 MCP 服务（stdio JSON-RPC 2.0，无外部依赖，所有工具均为只读，不会修改或删除任何文件）：\r\n\r\n"
            L"- 服务名称：neosniffer\r\n"
            L"- 启动命令：" + mcpPath + L"\r\n"
            L"- 启动参数：[]\r\n\r\n"
-           L"如果你支持直接写入 MCP 配置，请将其添加到你的 MCP 设置中；否则请告诉我当前客户端的配置文件位置与添加方式。\r\n"
-           L"连接成功后，请按以下顺序帮我分析磁盘空间占用：\r\n"
-           L"1. 先调用 volume_info 和 scan 扫描目标盘符或目录；\r\n"
-           L"2. 使用 largest_folders、largest_files、file_types、cleanup_candidates 或 duplicates 定位主要空间占用源；\r\n"
-           L"3. 用清晰表格汇总空间分布，并给出安全可清理建议（严禁自动删除，清理前先列出清单让我确认）。";
+           L"请按以下方式处理：\r\n"
+           L"1. 如果你支持直接写入 MCP 配置，请将其添加到你的 MCP 设置中；否则请告诉我当前客户端的配置文件位置与添加方式。\r\n"
+           L"2. 配置完成或连接就绪后，不要自动开始扫描，先简要告诉我接下来可以怎样向你提问（例如分析指定盘符/目录的大文件、类型分布、重复候选或待清理项），并等待我指定目标路径。\r\n"
+           L"3. 权限提示：默认普通用户权限即可通过并行目录枚举正常工作；如需对整盘启用更快的 NTFS $MFT 直读，需要以管理员身份运行承载该 MCP 的客户端或终端（通过系统 UAC 授权）。后续如涉及清理建议，请先列出清单等我确认，严禁自动删除。";
 }
 
 std::wstring BuildMcpConfigJson(const std::wstring& mcpPath)
@@ -706,9 +704,9 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
 
             // Card 1: One-click copyable AI Agent prompt
             drawCopyCard(
-                en ? L"One-Click Prompt for AI Agents" : L"发给 AI Agent 的一键配置与分析提示词",
-                en ? L"Paste directly into Claude Code, Cursor, Codex, Windsurf, Cline, or any MCP-capable agent to auto-configure and start analyzing."
-                   : L"直接粘贴到 Claude Code、Cursor、Codex、Windsurf、Cline 等 AI Agent 对话框，即可让 Agent 自动完成接入并开始只读磁盘分析。",
+                en ? L"One-Click Setup Prompt for AI Agents" : L"发给 AI Agent 的一键配置提示词",
+                en ? L"Paste into Claude Code, Cursor, Codex, Windsurf, Cline, or any MCP-capable agent to configure the server and explain how to use it."
+                   : L"直接粘贴到 Claude Code、Cursor、Codex、Windsurf、Cline 等 AI Agent 对话框，即可引导 Agent 自动接入并说明用法。",
                 en ? L"Copy Agent Prompt" : L"复制 Agent 提示词",
                 st.mcpPrompt,
                 true,

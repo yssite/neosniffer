@@ -4,12 +4,12 @@ All notable changes to NeoSniffer will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [1.1.2] - 2026-12-03
+## [1.1.2] - 2026-12-05
 
 ### Added
 
 - **Unified Tabbed Help & MCP Guide (`NeoSnifferHelpDialog`):** Replaced the four plain-text help windows and separate About dialog with a modern 5-tab guide (**Quick Start**, **Filter & Tags**, **MCP for AI**, **CLI & Snapshots**, **About**) featuring copyable filter/CLI examples and live local `NeoSniffer.Mcp.exe` detection.
-- **One-Click MCP Agent Prompt & JSON Config:** The **MCP for AI** tab generates a ready-to-paste natural-language setup & analysis prompt (bilingual) plus an escaped `mcpServers` JSON snippet pre-filled with the local `NeoSniffer.Mcp.exe` path, each with instant clipboard copy feedback.
+- **One-Click MCP Agent Setup Prompt & JSON Config:** The **MCP for AI** tab generates a ready-to-paste bilingual setup prompt (guiding the agent to configure the server, explain usage without auto-scanning, and clarify standard-user enumeration vs. elevated UAC NTFS `$MFT` direct reading) plus an escaped `mcpServers` JSON snippet pre-filled with the local `NeoSniffer.Mcp.exe` path, each with instant clipboard copy feedback.
 - **Portable Release Packaging:** Added `-Package` and `-Symbols` switches to `build.ps1` to produce compact release `.zip` archives (`NeoSniffer-<ver>-win-<target>.zip`).
 
 ### Changed
