@@ -89,8 +89,10 @@ All integers are little-endian; max tree depth is `512`. Truncated records or tr
 
 - **Location & fallback:** Both `NeoSniffer.exe` and `NeoSniffer.Mcp.exe` look for `NeoSnifferConfig.xml` beside the executable and fall back to reading `SpaceSnifferConfig.xml` if absent.
 - **Atomic save:** `AppConfig::Save()` writes UTF-8 XML to a unique `.tmp.<pid>.<tid>.<tick>` sibling, calls `FlushFileBuffers`, and swaps into place via `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`. If replacement fails (e.g., locked file), the previous file remains intact and Settings reports the failure.
+- **External edits:** The GUI checks whether the configuration changed on disk before saving. An edit made while the GUI is open is loaded at the next launch. `zoomTimeMs` defaults to 220 for new configurations, and a saved value takes precedence.
 - **Validation:** `AppConfig::Load()` requires both `<SpaceSnifferConfig` and closing `</SpaceSnifferConfig>` before applying any values.
 - **Structure:** Root `<SpaceSnifferConfig>` with scalar settings, `<colors>` (`#AARRGGBB` hex colors plus `levelContrast`/`borderContrast`), and `<fileGroups><fileGroup><name/><extensions/><color/></fileGroup></fileGroups>`.
+- **Default file groups:** The 1.2.0 defaults replace the exact earlier built-in preset when loading a configuration. Custom names, membership, colors, and order are preserved.
 - **Compatibility-only keys:** `refreshDelayMs`, `useRealZoom`, `scanADS`, `mouseHover`, `logPopup`, `logIssue`, `logWarning` are preserved on load/save for SpaceSniffer XML compatibility even though they are not shown in Settings UI.
 
 ## 5. GUI Command-Line Interface (`NeoSniffer.exe`)

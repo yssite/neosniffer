@@ -109,6 +109,7 @@ $guiSources = @(
     (Join-Path $srcDir "core_scan.cpp"),
     (Join-Path $srcDir "core_features.cpp"),
     (Join-Path $srcDir "ui_treemap.cpp"),
+    (Join-Path $srcDir "ui_live.cpp"),
     (Join-Path $srcDir "ui_config.cpp"),
     (Join-Path $srcDir "ui_help.cpp"),
     (Join-Path $srcDir "i18n.cpp")

@@ -52,10 +52,15 @@ powershell -ExecutionPolicy Bypass -File test\ui_smoke.ps1
 
 # Include lifecycle, cancellation, background tab close, and 60-cycle Direct2D/GDI resource sampling
 powershell -ExecutionPolicy Bypass -File test\ui_smoke.ps1 -Lifecycle
+
+# Isolated Windows Shell deletion cases
+powershell -ExecutionPolicy Bypass -File test\ui_smoke.ps1 -LiveDeleteOnly
 ```
 
 Coverage:
-- **Baseline mode:** Start page (`StartupMs`, DPI, working set) in Dark & Light themes, all 5 Settings dialog tabs (Dark & Light Appearance), unified Help dialog tabs (Quick Start, Filter & Tags, MCP for AI in Dark & Light, About), active loading/scanning state panel, Direct2D dark-mode treemap & tooltip, folder drill-down + breadcrumb bar, filter `Enter` submission (`*.mkv`), empty filter state, narrow window compact toolbar, Light theme toggle, `proportions = +30` layout containment, and English + GDI fallback rendering & tooltip parity.
+- **Baseline mode:** Captures the Start page in both themes, toolbar tooltip, Settings pages including About, all Help tabs, the loading panel, narrow toolbar and More menu, and treemap screens for Direct2D and GDI. Exercises mouse selection and Escape in the file-type editor, drill-down, filter input, the empty filter state, theme changes from General settings, and layout with `proportions = +30`.
+- **`-FileOpen` mode:** Double-clicks a synthetic script in a live scan. Choosing No leaves the file unrun, and choosing Yes creates a marker in the test folder.
+- **`-LiveDeleteOnly` mode:** Cancels a Windows Shell operation after one of two files is deleted, tries to delete a file with a sharing lock, and invokes the Delete verb from an isolated Explorer folder. It also compares the result of deleting a case-renamed file with a full rescan. The screenshots record the live filtered and scanned totals. The model tests assert surviving IDs, tags, counts, and exact allocated bytes after pruning. Add `-LiveDirect2D` to request the Direct2D backend.
 - **`-Lifecycle` mode:** Opens 3 views simultaneously (Unicode deep directory, sample folder, and a generated 180,000-file `.du` snapshot), verifies UI responsiveness (`SendMessageTimeout` <= 500 ms), middle-clicks a background tab without switching the active view, tests rapid `Refresh` → `Stop` × 2 cancellation (ensuring cancelled scan does not publish results) → `Retry` → close while scanning, and runs 60 drill-in/back navigation cycles under both Direct2D and forced GDI while sampling Private MiB, OS handles, GDI handles, and USER handles to `resources.csv`.
 
 ### 3. MCP Protocol Smoke (`test/mcp_smoke.ps1`)
@@ -94,5 +99,6 @@ Note: CI currently runs x64 build + `mfttest.exe`. ARM64 cross-compilation, `tes
 Explicitly report when changes affect these areas and real-hardware checks could not be run:
 - **Real NTFS volumes (elevated `$MFT`):** Large production volumes, fragmented `$MFT` with `$ATTRIBUTE_LIST`, WOF-compressed OS files, and native 4Kn sector drives (unit tests use synthetic records).
 - **Unusual paths:** Network UNC shares (`\\server\share\sub`), mounted volume folders, and paths exceeding `MAX_PATH`.
-- **Multi-monitor mixed DPI:** Dragging the main window, Settings, Log, Help, and About windows between 100% / 150% / 200% displays.
+- **Multi-monitor mixed DPI:** Dragging the main window, Settings, Log, and Help windows between 100% / 150% / 200% displays.
 - **OS integration & elevation:** UAC accept/decline on `Always run as administrator` and `Restart as Admin`, live Windows theme change (`WM_SETTINGCHANGE`), and Explorer right-click shell integration across folders, folder backgrounds, and drives.
+- **Drive list:** Connect and remove a USB drive with Start open. Check the list updates and preserves the selection of any other drive. Compare mapped drive visibility between standard and elevated sessions.

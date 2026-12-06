@@ -472,14 +472,6 @@ inline COLORREF BlendColor(COLORREF a, COLORREF b, double t)
     return RGB(ClampByte(r), ClampByte(g), ClampByte(bl));
 }
 
-// 将容器基色在 HSL 亮度通道精确加深 deltaL（如 0.08 = 加深 8%）
-inline COLORREF DarkenColorL(COLORREF col, double deltaL)
-{
-    HslColor hsl = RgbToHsl(col);
-    hsl.l = ClampVal(hsl.l - deltaL, 0.04, 0.94);
-    return HslToRgb(hsl);
-}
-
 // sRGB -> 线性亮度查找表（256 项初始化一次）
 inline double SrgbByteToLinear(int ch)
 {
@@ -524,18 +516,38 @@ inline double ContrastRatio(COLORREF c1, COLORREF c2)
     return (hi + 0.05) / (lo + 0.05);
 }
 
-// ----------------------------------------------------------------------------
-// 层级提色公式：
-//   1. 依据节点类型选基色：Free Space 绿、Unknown 土黄、文件夹蓝、文件按分类或默认色。
-//   2. 按深/浅色主题设定第 1 层基准亮度，使父容器偏深沉稳、文件相对明快。
-//   3. 第 n 层（levels = depth - 1 >= 1）在父色基础上逐层提亮：
-//        step = (lc == 0) ? 0.0 : (0.08 + 0.08 * (lc / 50.0))
-//        （默认 levelContrast = 10 时 step = 9.6%，严格满足“8% + levelContrast 调节”）
-//        totalLift = min(0.60, levels * step)   （总提亮幅度上限 60%）
-//        L_n = min(maxL, L_base + totalLift * (1.0 - L_base))
-//   4. 容器标题带再额外加深 8%（DarkenColorL(fill, 0.08)），因此视觉上严格形成：
-//        容器标题带 < 容器外框 < 子项（越深越亮，层次一目了然）。
-// ----------------------------------------------------------------------------
+constexpr COLORREF TileText(bool dark) { return dark ? RGB(246, 248, 252) : RGB(19, 24, 33); }
+constexpr COLORREF TileSizeText(bool dark) { return dark ? RGB(222, 231, 244) : RGB(44, 55, 70); }
+
+// Keep the configured hue and bring only out-of-range fills into the theme's
+// tonal range. The dimmer, smaller size text sets the 4.5:1 contrast floor.
+inline COLORREF FitTileContrast(COLORREF fill, bool dark)
+{
+    static const double darkMax = (RelativeLuminance(TileSizeText(true)) + 0.05) / 4.5 - 0.05;
+    static const double lightMin = (RelativeLuminance(TileSizeText(false)) + 0.05) * 4.5 - 0.05;
+    auto fits = [dark](COLORREF color) {
+        double luminance = RelativeLuminance(color);
+        return dark ? luminance <= darkMax : luminance >= lightMin;
+    };
+    if (fits(fill)) return fill;
+
+    const COLORREF neutral = dark ? RGB(0, 0, 0) : RGB(255, 255, 255);
+    double low = 0.0, high = 1.0;
+    COLORREF best = neutral;
+    for (int i = 0; i < 7; ++i)
+    {
+        double mid = (low + high) * 0.5;
+        COLORREF candidate = BlendColor(fill, neutral, mid);
+        if (fits(candidate))
+        {
+            best = candidate;
+            high = mid;
+        }
+        else low = mid;
+    }
+    return best;
+}
+
 inline COLORREF ComputeBoxColor(const ss::Node& node, int depth, const TreemapStyle& style)
 {
     bool isDrive   = IsKindDrive(node.kind);
@@ -566,108 +578,51 @@ inline COLORREF ComputeBoxColor(const ss::Node& node, int depth, const TreemapSt
 
     HslColor hsl = RgbToHsl(base);
     if (style.dark) {
-        // 深色主题：压低顶层文件夹亮度以形成清晰“盒子底色”，保持文件相对明亮易区分
         if (isFolder || isDrive) {
-            hsl.l = ClampVal(hsl.l * 0.70, 0.24, 0.42);
+            hsl.l = ClampVal(hsl.l * 0.62, 0.20, 0.34);
             hsl.s = ClampVal(hsl.s * 1.04, 0.0, 0.65);
         } else if (isFree || isUnknown) {
-            hsl.l = ClampVal(hsl.l * 1.06, 0.25, 0.40);
+            hsl.l = ClampVal(hsl.l * 0.93, 0.23, 0.36);
             hsl.s = ClampVal(hsl.s * 0.96, 0.0, 0.55);
         } else {
             hsl.s *= 0.88;
-            hsl.l = ClampVal(hsl.l * (usedClassColor ? 0.86 : 0.84), 0.32, 0.54);
+            hsl.l = ClampVal(hsl.l * (usedClassColor ? 0.70 : 0.76), 0.24, 0.40);
         }
     } else {
-        // 浅色主题：整体通透明快，Free Space 与 Unknown 适当提亮避免黑块感
         if (isFolder || isDrive) {
-            hsl.l = ClampVal(hsl.l * 1.00, 0.44, 0.56);
+            hsl.l = ClampVal(hsl.l * 1.30, 0.59, 0.73);
             hsl.s = ClampVal(hsl.s * 1.02, 0.0, 0.68);
         } else if (isFree) {
-            hsl.l = ClampVal(hsl.l * 1.55, 0.38, 0.52);
+            hsl.l = ClampVal(hsl.l * 1.85, 0.56, 0.69);
             hsl.s = ClampVal(hsl.s * 1.10, 0.0, 0.55);
         } else if (isUnknown) {
-            hsl.l = ClampVal(hsl.l * 1.75, 0.44, 0.58);
+            hsl.l = ClampVal(hsl.l * 1.90, 0.60, 0.74);
             hsl.s = ClampVal(hsl.s * 1.10, 0.0, 0.55);
         } else {
-            hsl.l = ClampVal(hsl.l * (usedClassColor ? 1.12 : 1.08), 0.52, 0.68);
+            hsl.l = ClampVal(hsl.l * (usedClassColor ? 1.22 : 1.15), 0.61, 0.78);
         }
     }
 
     int lc = ClampVal(style.levelContrast, 0, 50);
     int levels = ClampVal(depth - 1, 0, 16);
+    if (lc > 0 && (isFolder || isDrive)) {
+        const double contrast = static_cast<double>(lc) / 50.0;
+        const double strength = 0.57 * contrast / (0.12 + contrast);
+        hsl.l += (style.dark ? 0.26 : -0.31) * strength;
+        const COLORREF inner = FitTileContrast(HslToRgb(hsl), style.dark);
+        const COLORREF outer = style.dark ? RGB(0, 0, 0) : RGB(255, 255, 255);
+        // Start with a readable inner shade. Moving toward the theme surface
+        // for outer levels preserves contrast without clipping adjacent bands.
+        return BlendColor(inner, outer, strength / (1.0 + levels * 0.55));
+    }
     if (lc > 0 && levels > 0) {
-        double step = 0.08 + 0.08 * (static_cast<double>(lc) / 50.0);
-        double totalLift = MinVal(0.60, static_cast<double>(levels) * step);
-        double maxL = style.dark ? 0.80 : 0.88;
-        double lifted = hsl.l + totalLift * (1.0 - hsl.l);
-        if (hsl.l < maxL) {
-            hsl.l = MinVal(lifted, maxL);
-        }
+        const double contrast = static_cast<double>(lc) / 50.0;
+        const double strength = MinVal(0.60, levels * (0.08 + 0.08 * contrast));
+        const double ceiling = style.dark ? 0.43 : 0.93;
+        hsl.l += strength * MaxVal(0.0, ceiling - hsl.l);
     }
 
-    return HslToRgb(hsl);
-}
-
-// 自动计算与背景对比度 >= 4.5:1 的主文字色
-inline COLORREF ComputeLabelPrimaryColor(COLORREF fillCol)
-{
-    const COLORREF kWhite = RGB(0xFF, 0xFF, 0xFF);
-    const COLORREF kInk   = RGB(0x12, 0x14, 0x1A);
-    const double kTargetCR = 4.75;
-
-    if (ContrastRatio(kWhite, fillCol) >= 4.5) {
-        double lo = 0.72;
-        double hi = 1.0;
-        COLORREF candLo = BlendColor(fillCol, kWhite, lo);
-        if (ContrastRatio(candLo, fillCol) >= kTargetCR) return candLo;
-        COLORREF best = kWhite;
-        for (int i = 0; i < 6; ++i) {
-            double mid = 0.5 * (lo + hi);
-            COLORREF cand = BlendColor(fillCol, kWhite, mid);
-            if (ContrastRatio(cand, fillCol) >= kTargetCR) {
-                best = cand;
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        return best;
-    }
-
-    double lo = 0.70;
-    double hi = 1.0;
-    COLORREF best = kInk;
-    for (int i = 0; i < 6; ++i) {
-        double mid = 0.5 * (lo + hi);
-        COLORREF cand = BlendColor(fillCol, kInk, mid);
-        if (ContrastRatio(cand, fillCol) >= kTargetCR) {
-            best = cand;
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    return best;
-}
-
-// 次要文字色（大小标签）：与主文字拉开轻微层级，同时保持 >= 3.8:1 可读对比度
-inline COLORREF ComputeLabelSecondaryColor(COLORREF fillCol, COLORREF primaryCol, COLORREF textDim)
-{
-    COLORREF mixed = BlendColor(primaryCol, textDim, 0.45);
-    if (ContrastRatio(mixed, fillCol) >= 3.8) return mixed;
-    double lo = 0.0, hi = 1.0;
-    COLORREF best = primaryCol;
-    for (int i = 0; i < 5; ++i) {
-        double mid = 0.5 * (lo + hi);
-        COLORREF cand = BlendColor(mixed, primaryCol, mid);
-        if (ContrastRatio(cand, fillCol) >= 3.8) {
-            best = cand;
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    return best;
+    return FitTileContrast(HslToRgb(hsl), style.dark);
 }
 
 // ============================================================================
@@ -1338,7 +1293,7 @@ inline int MeasureTextWidth(HDC dc, HFONT font, const std::wstring& s)
 }
 
 // ============================================================================
-// 模块三：缩放动画（180ms ease-out，节点匹配插值，>3000 盒自动跳过）
+// 模块三：缩放动画（ease-out，节点匹配插值，>3000 盒自动跳过）
 //
 // 动画插值与跳过条件说明：
 //   - 跳过条件：durationMs <= 0（用户关闭动画）、旧/新布局为空，或任一侧盒数 > 3000
@@ -1371,7 +1326,7 @@ struct AnimSession
 {
     HWND     hwnd       = nullptr;
     double startMs = 0;
-    int durationMs = 180;
+    int durationMs = ss::kDefaultZoomTimeMs;
     double   easeT      = 0.0;
 
     std::vector<AnimTrack>  activeTracks; // 匹配节点 + 新展开节点
@@ -1671,7 +1626,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
         sb.depth            = depth;
         sb.rc               = rc;
         sb.fill             = fill;
-        sb.headerBg         = DarkenColorL(fill, 0.08); // 标题带背景：容器基色加深 8%
+        sb.headerBg         = BlendColor(fill, style.dark ? RGB(0, 0, 0) : RGB(255, 255, 255), 0.18);
         sb.hasDrawnChildren = false;
         items.push_back(sb);
     }
@@ -1813,7 +1768,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
             }
             if (nameTier < 0) continue;
 
-            COLORREF primaryCol = ComputeLabelPrimaryColor(sb.headerBg);
+            COLORREF primaryCol = TileText(style.dark);
 
             // 检查是否绘制右对齐大小（无 60px 余量时省略）
             int nameRight = rightEdge;
@@ -1831,7 +1786,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
                 if (enoughSpare && szW > 0 && szBoxW < availW - hdrSizeGap) {
                     int szLeft = MaxVal(leftEdge, rightEdge - szBoxW);
                     RECT szRc{ szLeft, hdr.top, rightEdge, hdr.bottom };
-                    COLORREF secCol = ComputeLabelSecondaryColor(sb.headerBg, primaryCol, style.textDim);
+                    COLORREF secCol = TileSizeText(style.dark);
                     paint.Font(cache.regFont[sizeTier]);
                     paint.TextColor(secCol);
                     paint.Text(szText.c_str(), static_cast<int>(szText.size()), szRc,
@@ -1888,7 +1843,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
                                            availW, availH, 0);
         if (nameTier < 0) continue;
 
-        COLORREF primaryCol = ComputeLabelPrimaryColor(sb.fill);
+        COLORREF primaryCol = TileText(style.dark);
         HFONT nameFont = isFolderLeaf ? cache.semiFont[nameTier] : cache.regFont[nameTier];
         int nameH = cache.fontH[nameTier];
 
@@ -1926,7 +1881,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
             RECT r2{ innerL, startY + nameH + lineGap, innerR, startY + totalH };
-            COLORREF secCol = ComputeLabelSecondaryColor(sb.fill, primaryCol, style.textDim);
+            COLORREF secCol = TileSizeText(style.dark);
             paint.Font(cache.regFont[sizeTier]);
             paint.TextColor(secCol);
             paint.Text(szText.c_str(), static_cast<int>(szText.size()), r2,

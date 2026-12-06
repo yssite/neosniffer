@@ -14,7 +14,7 @@ and a standalone read-only MCP server.
 
 | Feature | Details |
 |---|---|
-| Portable & lightweight | Single standalone GUI executable (**~750 KB**, well under 2 MB), statically linked with no installer, no runtime, and no third-party DLLs — uses Windows system DLLs only |
+| Portable & lightweight | Single standalone GUI executable (**under 2 MB**), statically linked with no installer, no runtime, and no third-party DLLs — uses Windows system DLLs only |
 | High DPI | Per-Monitor V2 DPI scaling across the main window, views, Settings, Log, and Help windows |
 | System / Dark / Light theme | Follows Windows theme by default; native Windows 11 window corners with a unified sharp `0 px` interior across toolbar, tabs, popups, tooltips, Settings, and Help |
 | Dual scan engine | Direct NTFS `$MFT` reading when elevated, with automatic fallback to parallel `FindFirstFileExW` directory enumeration |
@@ -48,9 +48,12 @@ Output: `out\NeoSniffer.exe`, `out\NeoSniffer.Mcp.exe`. For full build and test 
 
 ## Usage
 
-- Double-click `NeoSniffer.exe` and pick a drive, click **Browse Folder...** (`Ctrl+O`), or drag and drop folders or `.ssx` / `.sns` / `.du` snapshots directly onto the window.
-- Double-click a box (or press `Enter` on a selected folder) to drill in; press `Backspace`, `Alt+Left`, or the mouse Back button to go back; press `Ctrl+L` to open the filter bar.
-- To switch between Direct2D and GDI, open **Settings → Appearance → Renderer (after restart)** (`Ctrl+,`). The change takes effect the next time NeoSniffer starts.
+- Double-click `NeoSniffer.exe` and pick a drive, click **Browse Folder...** (`Ctrl+O`), or drop a folder or `.ssx` / `.sns` / `.du` snapshot onto the window. Run without administrator access if you need to scan mapped network drives.
+- Double-click a folder tile or press `Enter` on a selected folder to drill in. Use `Backspace`, `Alt+Left`, or the mouse Back button to go back. Press `Ctrl+L` to open the filter bar.
+- Double-click a file tile in live scan results to open it with its Windows association. Executables, scripts, and shortcuts ask for confirmation.
+- Confirmed deletions update live scan results and active filters. Press `F5` to include new files or refresh after a missed change.
+- **Settings → About → Open file** opens the configuration with the Windows default app for XML. Restart NeoSniffer to load edits.
+- To switch between Direct2D and GDI, open **Settings → Treemap → Advanced → Renderer (after restart)** (`Ctrl+,`). The change takes effect the next time NeoSniffer starts.
 
 Command line:
 

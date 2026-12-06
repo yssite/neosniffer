@@ -10,9 +10,11 @@ enum class HelpTab
     Filter     = 1,
     Mcp        = 2,
     Cli        = 3,
-    About      = 4,
 };
 
-void ShowHelpDialog(HWND owner, HelpTab initialTab, int dpi, bool darkMode, const std::wstring& configPath);
+bool CopyTextToClipboard(HWND owner, const std::wstring& text);
+std::wstring ResolveMcpExePath(bool& outExists);
+
+void ShowHelpDialog(HWND owner, HelpTab initialTab, int dpi, bool darkMode);
 
 } // namespace ss::ui

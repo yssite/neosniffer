@@ -7,7 +7,6 @@
 
 #include <windowsx.h>
 #include <dwmapi.h>
-#include <shellapi.h>
 
 #include <algorithm>
 #include <bit>
@@ -17,9 +16,47 @@
 #include <vector>
 
 namespace ss::ui {
+
+bool CopyTextToClipboard(HWND owner, const std::wstring& text)
+{
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!mem) return false;
+    void* dst = GlobalLock(mem);
+    if (!dst)
+    {
+        GlobalFree(mem);
+        return false;
+    }
+    memcpy(dst, text.c_str(), bytes);
+    GlobalUnlock(mem);
+    bool copied = false;
+    if (OpenClipboard(owner))
+    {
+        copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem);
+        CloseClipboard();
+    }
+    if (!copied) GlobalFree(mem);
+    return copied;
+}
+
+std::wstring ResolveMcpExePath(bool& outExists)
+{
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)_countof(buf));
+    std::wstring dir(buf, n);
+    size_t slash = dir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) dir.resize(slash + 1);
+    else dir.clear();
+    std::wstring mcp = dir + L"NeoSniffer.Mcp.exe";
+    DWORD attr = GetFileAttributesW(mcp.c_str());
+    outExists = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
+    return mcp;
+}
+
 namespace {
 
-constexpr int kTabCount = 5;
+constexpr int kTabCount = 4;
 constexpr UINT_PTR kCopyResetTimerId = 101;
 
 struct HelpPalette
@@ -106,46 +143,6 @@ void ApplyDwm(HWND hwnd, bool dark)
     DwmSetWindowAttribute(hwnd, 34, &border, sizeof(border));
     DwmSetWindowAttribute(hwnd, 35, &caption, sizeof(caption));
     DwmSetWindowAttribute(hwnd, 36, &text, sizeof(text));
-}
-
-bool CopyTextToClipboard(HWND owner, const std::wstring& text)
-{
-    if (!OpenClipboard(owner)) return false;
-    EmptyClipboard();
-    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (!mem)
-    {
-        CloseClipboard();
-        return false;
-    }
-    void* dst = GlobalLock(mem);
-    if (dst)
-    {
-        memcpy(dst, text.c_str(), bytes);
-        GlobalUnlock(mem);
-        SetClipboardData(CF_UNICODETEXT, mem);
-    }
-    else
-    {
-        GlobalFree(mem);
-    }
-    CloseClipboard();
-    return true;
-}
-
-std::wstring ResolveMcpExePath(bool& outExists)
-{
-    wchar_t buf[MAX_PATH * 2]{};
-    DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)_countof(buf));
-    std::wstring dir(buf, n);
-    size_t slash = dir.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) dir.resize(slash + 1);
-    else dir.clear();
-    std::wstring mcp = dir + L"NeoSniffer.Mcp.exe";
-    DWORD attr = GetFileAttributesW(mcp.c_str());
-    outExists = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
-    return mcp;
 }
 
 std::wstring EscapeJsonPath(const std::wstring& path)
@@ -251,12 +248,11 @@ struct HelpFonts
     HFONT heading = nullptr;
     HFONT small = nullptr;
     HFONT mono = nullptr;
-    HFONT aboutBrand = nullptr;
 
     void Destroy()
     {
         auto del = [](HFONT& f) { if (f) { DeleteObject(f); f = nullptr; } };
-        del(ui); del(uiBold); del(title); del(heading); del(small); del(mono); del(aboutBrand);
+        del(ui); del(uiBold); del(title); del(heading); del(small); del(mono);
     }
 
     void Create(int dpi)
@@ -277,7 +273,6 @@ struct HelpFonts
         heading    = mk(21, FW_SEMIBOLD, L"Segoe UI"); // 10.5 pt semibold
         small      = mk(17, FW_NORMAL,   L"Segoe UI"); // 8.5 pt
         mono       = mk(18, FW_NORMAL,   L"Consolas"); // 9 pt mono
-        aboutBrand = mk(30, FW_SEMIBOLD, L"Segoe UI"); // 15 pt semibold
     }
 
     ~HelpFonts() { Destroy(); }
@@ -285,8 +280,6 @@ struct HelpFonts
 
 struct InteractiveHit
 {
-    enum class Kind { CopyBtn, Link };
-    Kind kind = Kind::CopyBtn;
     int id = 0;
     RECT rect{};
     std::wstring payload;
@@ -302,7 +295,6 @@ struct HelpState
     HelpFonts fonts;
     HelpTab activeTab = HelpTab::QuickStart;
 
-    std::wstring configPath;
     std::wstring mcpPath;
     bool mcpExists = false;
     std::wstring mcpPrompt;
@@ -399,16 +391,16 @@ struct HelpState
 
 const wchar_t* TabLabel(int idx, bool en)
 {
-    static const wchar_t* kZh[kTabCount] = { L"快速上手", L"过滤与标签", L"MCP 接入 AI", L"命令行与快照", L"关于" };
-    static const wchar_t* kEn[kTabCount] = { L"Quick Start", L"Filter & Tags", L"MCP for AI", L"CLI & Snapshots", L"About" };
+    static const wchar_t* kZh[kTabCount] = { L"快速上手", L"过滤与标签", L"MCP 接入 AI", L"命令行与快照" };
+    static const wchar_t* kEn[kTabCount] = { L"Quick Start", L"Filter & Tags", L"MCP for AI", L"CLI & Snapshots" };
     if (idx < 0 || idx >= kTabCount) return L"";
     return en ? kEn[idx] : kZh[idx];
 }
 
 const wchar_t* TabHeading(int idx, bool en)
 {
-    static const wchar_t* kZh[kTabCount] = { L"快速上手与快捷键", L"过滤器语法与颜色标签", L"MCP 接入 AI Agent", L"命令行自动化与快照格式", L"关于 NeoSniffer" };
-    static const wchar_t* kEn[kTabCount] = { L"Quick Start & Shortcuts", L"Filter DSL & Color Tags", L"MCP Server for AI Agents", L"Command Line & Snapshots", L"About NeoSniffer" };
+    static const wchar_t* kZh[kTabCount] = { L"快速上手与快捷键", L"过滤器语法与颜色标签", L"MCP 接入 AI Agent", L"命令行自动化与快照格式" };
+    static const wchar_t* kEn[kTabCount] = { L"Quick Start & Shortcuts", L"Filter DSL & Color Tags", L"MCP Server for AI Agents", L"Command Line & Snapshots" };
     if (idx < 0 || idx >= kTabCount) return L"";
     return en ? kEn[idx] : kZh[idx];
 }
@@ -528,7 +520,7 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
             bool copied = (st.copiedHitId == hitId);
             std::wstring lbl = copied ? (en ? L"Copied ✓" : L"已复制 ✓") : (en ? L"Copy" : L"复制");
             DrawButton(dc, st, btnRc, lbl, false, st.hoverHitId == hitId, st.pressHitId == hitId, copied);
-            st.hits.push_back({ InteractiveHit::Kind::CopyBtn, hitId, btnRc, expr });
+            st.hits.push_back({ hitId, btnRc, expr });
             FillRectFast(dc, RECT{ innerL, y + rowH - 1, innerR, y + rowH }, p.border);
         }
         y += rowH;
@@ -563,7 +555,7 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
             int btnH = st.S(24);
             RECT btnRc{ cardRc.right - cardPad - btnW, cardRc.top + cardPad, cardRc.right - cardPad, cardRc.top + cardPad + btnH };
             DrawButton(dc, st, btnRc, effectiveLbl, primaryBtn, st.hoverHitId == hitId, st.pressHitId == hitId, copied);
-            st.hits.push_back({ InteractiveHit::Kind::CopyBtn, hitId, btnRc, bodyText });
+            st.hits.push_back({ hitId, btnRc, bodyText });
 
             RECT titleR{ cardRc.left + cardPad + (primaryBtn ? st.S(3) : 0), cardRc.top + cardPad, btnRc.left - st.S(10), cardRc.top + cardPad + headerH };
             DrawTextBox(dc, st.fonts.heading, p.text, cardTitle, titleR, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -593,6 +585,8 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
             drawHeading(en ? L"Navigation & Interaction" : L"视图导航与鼠标交互");
             drawKvRow(en ? L"Double-click / Enter" : L"双击 / Enter",
                       en ? L"Drill into the selected folder tile" : L"进入选中的文件夹视图", false);
+            drawKvRow(en ? L"Double-click a file" : L"双击文件",
+                      en ? L"Open a file from a live scan. Programs and scripts ask first." : L"打开实时扫描中的文件。程序和脚本需先确认。", false);
             drawKvRow(en ? L"Backspace / Side buttons" : L"Backspace / 鼠标侧键",
                       en ? L"Navigate Back / Forward (Shift+Backspace or Alt+Left/Right)" : L"后退 / 前进（Shift+Backspace 或 Alt+左右方向键）", false);
             drawKvRow(en ? L"Alt+Up / Ctrl+Home" : L"Alt+Up / Ctrl+Home",
@@ -757,52 +751,7 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
             drawKvRow(L".du",         en ? L"Portable UTF-8 text snapshot (read & write)" : L"便携 UTF-8 文本格式快照（支持读写）");
             break;
         }
-        case HelpTab::About:
-        {
-            if (doDraw)
-            {
-                DrawTextBox(dc, st.fonts.aboutBrand, p.text, L"NeoSniffer", RECT{ innerL, y, innerR, y + st.S(30) },
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            }
-            y += st.S(32);
-            if (doDraw)
-            {
-                DrawTextBox(dc, st.fonts.small, p.textMuted, ss::i18n::T(L"about.license"),
-                            RECT{ innerL, y, innerR, y + st.S(18) }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            }
-            y += st.S(24);
-            if (doDraw) FillRectFast(dc, RECT{ innerL, y, innerR, y + 1 }, p.border);
-            y += st.S(14);
 
-            drawParagraph(ss::i18n::T(L"about.body"), p.text);
-
-            drawHeading(en ? L"Project & Environment" : L"项目与环境");
-            // Clickable repository link row
-            {
-                const int hitId = nextHitId++;
-                const int rowH = st.S(28);
-                std::wstring lbl = ss::i18n::T(L"about.repo_label");
-                std::wstring url = ss::i18n::T(L"about.repo_url");
-                if (doDraw)
-                {
-                    int lblW = MeasureTextW(dc, st.fonts.ui, lbl);
-                    int urlW = MeasureTextW(dc, st.fonts.ui, url);
-                    DrawTextBox(dc, st.fonts.ui, p.textMuted, lbl, RECT{ innerL, y, innerL + lblW, y + rowH },
-                                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                    RECT urlRc{ innerL + lblW, y, std::min(innerR, innerL + lblW + urlW), y + rowH };
-                    COLORREF lc = (st.hoverHitId == hitId) ? p.accentHover : p.accent;
-                    DrawTextBox(dc, st.fonts.ui, lc, url, urlRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                    FillRectFast(dc, RECT{ urlRc.left, urlRc.bottom - st.S(4), urlRc.right, urlRc.bottom - st.S(3) }, lc);
-                    st.hits.push_back({ InteractiveHit::Kind::Link, hitId, urlRc, url });
-                }
-                y += rowH + st.S(4);
-            }
-
-            if (!st.configPath.empty())
-                drawKvRow(en ? L"Config XML" : L"配置文件", st.configPath, false, true);
-            drawKvRow(en ? L"MCP Binary" : L"MCP 程序", st.mcpPath, false, true);
-            break;
-        }
     }
 
     return (y - yStart) + st.S(16);
@@ -1110,17 +1059,10 @@ LRESULT CALLBACK HelpDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 {
                     if (h.id == pressed && PtInRect(&h.rect, pt))
                     {
-                        if (h.kind == InteractiveHit::Kind::CopyBtn)
+                        if (CopyTextToClipboard(hwnd, h.payload))
                         {
-                            if (CopyTextToClipboard(hwnd, h.payload))
-                            {
-                                st->copiedHitId = h.id;
-                                SetTimer(hwnd, kCopyResetTimerId, 1800, nullptr);
-                            }
-                        }
-                        else if (h.kind == InteractiveHit::Kind::Link)
-                        {
-                            ShellExecuteW(hwnd, L"open", h.payload.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                            st->copiedHitId = h.id;
+                            SetTimer(hwnd, kCopyResetTimerId, 1800, nullptr);
                         }
                         break;
                     }
@@ -1145,7 +1087,7 @@ LRESULT CALLBACK HelpDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 } // namespace
 
-void ShowHelpDialog(HWND owner, HelpTab initialTab, int dpi, bool darkMode, const std::wstring& configPath)
+void ShowHelpDialog(HWND owner, HelpTab initialTab, int dpi, bool darkMode)
 {
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     constexpr const wchar_t* kClassName = L"NeoSnifferHelpDialog";
@@ -1175,7 +1117,6 @@ void ShowHelpDialog(HWND owner, HelpTab initialTab, int dpi, bool darkMode, cons
     st.pal = MakeHelpPalette(darkMode);
     st.fonts.Create(st.dpi);
     st.activeTab = initialTab;
-    st.configPath = configPath;
     st.mcpPath = ResolveMcpExePath(st.mcpExists);
     st.mcpPrompt = BuildMcpAgentPrompt(st.mcpPath, st.en);
     st.mcpJson = BuildMcpConfigJson(st.mcpPath);

@@ -9,7 +9,7 @@ NeoSniffer is a lightweight, portable, native Windows disk-space analyzer built 
 Core UX priorities:
 - **Zero-friction portability:** Single GUI executable under 2 MB with no installer or external runtime dependencies; standard-user mode works out of the box.
 - **Immediate, predictable feedback:** Non-blocking scan cancellation, tab closing, and snapshot loading; consistent control states (normal, hover, pressed, active toggle, disabled) that activate on button release.
-- **Spatial clarity over decoration:** Animations communicate zoom/focus transitions (`180 ms` cubic ease-out, auto-skipped above `3,000` boxes); high-frequency actions stay on the toolbar while low-frequency configuration lives in Settings.
+- **Spatial clarity over decoration:** Animations communicate zoom/focus transitions (`220 ms` cubic ease-out by default, auto-skipped above `3,000` boxes). High-frequency actions stay on the toolbar and configuration lives in Settings.
 - **Honest accounting:** Never conflate logical bytes, allocated bytes, scanned totals, free space, unknown space, or volume capacity.
 
 ## Space Accounting Semantics
@@ -31,7 +31,7 @@ NeoSniffer enforces strict separation across five space concepts:
   - Left: clickable ancestor chain from scan root to current focus (collapsing middle segments to `…` in narrow windows while preserving the current focus segment).
   - Right: focused node's **Disk** and **Logical** sizes side-by-side (`Disk X · Logical Y`), plus an active filter pill with one-click `×` clear when filtered.
 - **Status bar:**
-  - Left priority: active scan/error state → hovered toolbar tooltip → hovered tab full path → timed notice (e.g. copied path / saved snapshot, 3.5 s) → Start ready hint or view summary (`<files> files · <folders> folders · <disk> · <MFT Direct | Dir Enum | Snapshot>`).
+  - Left priority: active scan/error state → hovered tab full path → timed notice (e.g. copied path / saved snapshot, 3.5 s) → stale view hint, Start ready hint, or view summary (`<files> files · <folders> folders · <disk> · <MFT Direct | Dir Enum | Snapshot>`).
   - Right: when filtered, `Filtered · <matched disk> / <unfiltered root disk>`; when unfiltered on a volume with known capacity, `Scanned <root disk> · Free <volumeFree> / Volume <volumeTotal>`; otherwise `Scanned <root disk>`.
   - Log messages write to the Log window and never overwrite the view summary.
 - **Treemap tooltip:**
@@ -43,6 +43,8 @@ NeoSniffer enforces strict separation across five space concepts:
 - **Filter projection (`ProjectFilter`):** Builds a projected tree containing only matching files and their ancestor folders, always stripping virtual nodes (`FreeSpace`, `Unknown`, `Missing`). If zero files match, the projected tree retains an empty root and the UI shows a dedicated no-match state rather than silently falling back to the unfiltered tree. Exports run against `ActiveTree(v)`, respecting the active filter.
 - **Color tags (`Ctrl+1..4`, `Ctrl+0`):** Toggling a tag on a filtered view propagates back to the underlying source node (`filterSources`) so tags survive filter changes, and re-projects immediately if the active filter contains a `:tag:` term.
 - **Tag inheritance rule:** Descendants inherit ancestor tags during `:tag:` filter evaluation, while treemap rendering draws tag dots only on directly tagged nodes to avoid visual noise.
+- **Live removals:** Only confirmed missing paths are removed. Existing files stay visible after a partial or failed delete. Source and filtered usage update together, and an open folder that is removed returns to the nearest remaining ancestor. For whole-volume views, free space is queried from Windows to account for Recycle Bin and same-volume moves.
+- A notification overflow or an inaccessible watch retains the last known entries and offers an F5 rescan. New files, new locations of renamed items, and in-place changes are included on rescan. Snapshot tabs stay static.
 
 ## View State Semantics
 
@@ -50,7 +52,7 @@ Every view tab transitions cleanly through explicit states rendered either on th
 
 | State | Trigger | UI Representation |
 |---|---|---|
-| **Scanning / Loading** | `v->scanning == true` | Centered panel with 13 pt title, 10 pt live file/folder/byte counters (scans only), smooth 60 FPS cubic-eased sharp indeterminate progress bar, and sharp **Stop Scan** button (switches to stop-requested text once cancelled). Toolbar Refresh swaps to Stop. |
+| **Scanning / Loading** | `v->scanning == true` | Centered panel shows the current stage. MFT reading shows percentage of the record stream processed, followed by directory tree construction and result preparation. Directory scans show counts as entries are discovered. The **Stop Scan** button switches to stop-requested text after cancellation. Toolbar Refresh swaps to Stop. |
 | **Cancelled** | Scan stopped before completion | Centered **Scan cancelled** panel with **Rescan** button; cancelled workers never publish partial treemap results. |
 | **Failed** | Inaccessible scan target or invalid/truncated snapshot | Centered **Scan failed** / **Could not open snapshot** panel with diagnostic detail and **Rescan** button (scans only). |
 | **Empty Filter Match** | Active filter yields no matching nodes | Centered **No files match the current filter** panel showing the filter expression and a **Clear Filter** button. |
@@ -60,12 +62,13 @@ Every view tab transitions cleanly through explicit states rendered either on th
 
 ## Visual Hierarchy, DPI, and Theme Rules
 
-- **Nested containers:** Folders reserve a darkened top header band and inner child-well padding; deeper nesting lifts lightness smoothly according to `levelContrast` (`0..50`) and strengthens seams according to `borderContrast` (`0..50`). Label text dynamically blends for WCAG contrast (`>= 4.75:1` primary, `>= 3.8:1` secondary).
-- **Color modes (`Ctrl+T`):** `File Classes` (default) colors files by extension group (`Video/Movies`, `Executables/System files`, `Archives/Disk images`, `Pictures/Images`, `Audio/Music`, customizable in Settings); `Flat Colors` uses the uniform file color.
+- **Nested containers:** Folders reserve a tinted header band and inner child-well padding. From outside to inside, folder fills lighten in dark mode and darken in light mode. The first few steps are controlled by `levelContrast` (`0..50`) and taper at deeper levels. `borderContrast` (`0..50`) controls the seams. Dark uses light labels and Light uses dark labels. Tile fills adapt to preserve at least 4.5:1 contrast against size labels.
+- **Color modes (`Ctrl+T`):** Type Colors (default) colors files by extension group, which users can edit in **Settings → File Types**. Turning it off uses the uniform file color.
 - **Proportions bias (`-60..+60`):** Applied inside `SquarifyLayout`'s virtual aspect space so tiles bias taller/wider without ever overflowing or clipping outside the viewport.
+- **Zoom:** The default duration is 220 ms for new configurations. Existing configurations retain their saved duration.
 - **Unified sharp precision language:** All in-app chrome, toolbar controls, tabs, popup menus, filter chips, state buttons, Settings controls, Help dialog, treemap tooltips, and tag badges use crisp `0 px` square geometry with 1 px structural borders and a harmonized cool-neutral Dark/Light surface hierarchy, while top-level windows preserve Windows 11's native default outer corners.
-- **Streamlined toolbar:** No redundant top menu bar; workspace controls sit on the left (`40 px` bar / `28 px` controls at 96 DPI, detail level live inside `[ − | N | + ]`) while app utilities (`Theme`, `Settings` | `Log`, `Help`) align to the right, compacting automatically to icon-only mode in narrow windows.
-- **Unified Help & MCP Guide:** Clicking **Help** (or pressing `F1`) opens a 5-tab modal guide (**Quick Start**, **Filter & Tags**, **MCP for AI**, **CLI & Snapshots**, **About**) with copyable filter/CLI examples and a one-click copyable AI Agent prompt + escaped `mcpServers` JSON pre-filled with the local `NeoSniffer.Mcp.exe` path.
+- **Toolbar:** Log and Help follow the workspace controls, and the Settings gear stays at the right edge. A **More** menu (`Alt+Down`) holds secondary commands when space runs short. Toolbar tips appear below their buttons after a short delay.
+- **Help & MCP Guide:** Help opens **Quick Start**, with tabs for **Filter & Tags**, **MCP for AI**, and **CLI & Snapshots**. `F1` opens Quick Start, or Filter & Tags while the filter editor has focus. The MCP tab provides copyable setup instructions and JSON for the local MCP program.
 - **Per-Monitor V2 DPI:** Main window, Start page, views, Settings, Log, and Help windows scale dynamically via `WM_DPICHANGED` and `GetDpiForWindow`.
 - **Theme synchronization:** Supports `System` (default, reads `HKCU\...\Personalize\AppsUseLightTheme` and responds to `WM_SETTINGCHANGE` `ImmersiveColorSet`), `Dark`, and `Light`. Applies DWM dark title bar/caption/border attributes (`20`/`19`, `34`, `35`, `36`) and custom-draws toolbar, popups, tabs, status bar, tooltips, and dialogs.
 
@@ -74,6 +77,7 @@ Every view tab transitions cleanly through explicit states rendered either on th
 | Action | Input |
 |---|---|
 | Drill into folder | Double-click folder tile, or `Enter` on selected folder |
+| Open file from a live scan | Double-click file tile to use its Windows association. Executables, scripts, and shortcuts prompt for confirmation. |
 | Navigate Back / Forward | `Backspace` / `Shift+Backspace`, `Alt+Left` / `Alt+Right`, or Mouse `XBUTTON1` / `XBUTTON2` |
 | Navigate Up / Root | `Ctrl+Up` or `Alt+Up` / `Ctrl+Home`, or click ancestor in breadcrumb bar |
 | Open Start / Browse / Settings | `Ctrl+N` / `Ctrl+O` / `Ctrl+,` |
@@ -82,17 +86,18 @@ Every view tab transitions cleanly through explicit states rendered either on th
 | Detail level | `Ctrl++` / `Ctrl+-` (`1..15`) |
 | Toggles | `Ctrl+T` File Classes, `Ctrl+F` Free Space, `Ctrl+U` Unknown Space |
 | Tags & Clipboard | `Ctrl+1..4` toggle Red/Yellow/Green/Blue, `Ctrl+0` clear view tags, `Ctrl+C` copy selected/focused path |
-| Refresh / Stop / Help | `F5` rescan, `Esc` stop active scan, `F1` Filter Help |
+| Toolbar / Refresh / Stop / Help | `F6` focus Settings, `Alt+Down` open More when present, `F5` rescan, `Esc` stop active scan, `F1` open context-sensitive Help |
 | Explorer menu & Drag-Drop | Right-click non-virtual tile for native Shell context menu; drop folders or `.ssx`/`.sns`/`.du` snapshots onto window |
 | Start page keyboard | `Up` / `Down` select drive, `Enter` scan selected ready drive |
 
+The Start page refreshes drive data in the background after Windows reports a volume arrival or removal. Windows can hide mapped network drives in an elevated session. Run without administrator access to use those mappings.
+
 ## Settings Scope vs. Legacy XML Compatibility
 
-The Settings dialog exposes only controls wired to active runtime behavior:
-- **Geometry:** Min element size (`3..20 px`), Initial detail level (`1..15`), Tile font size (`7..16 pt`), Tile proportion bias (`-60..+60`), Level brightness contrast (`0..50`), Border contrast (`0..50`).
-- **Animation:** Enable zoom animation (`useDynaSmooth`), Zoom animation duration (`0..600 ms`, default `180 ms`).
-- **Behavior:** Use fast NTFS `$MFT` scanner, Show free space, Show unknown space, Sort items by size, Hide administrator prompt, Always run as administrator, Integrate into Explorer context menu (with live Registered / error-code badge), Show modified date in tooltip, Show file age in tooltip.
-- **Appearance:** Theme (`System` / `Dark` / `Light`), Language (`System` / `中文` / `English`), Initial view style (`Flat Colors` / `File Classes`), Renderer (`Direct2D` / `GDI`, after restart), and 5 element color swatches.
-- **File Classes:** Editable name, semicolon-separated extensions, and color table.
+- **General** contains theme, language, and Explorer context menu integration.
+- **Scanning** contains the preference for local NTFS MFT reads and the administrator startup and prompt options.
+- **Treemap** contains virtual space visibility, sorting, file colors, tooltip contents, layout, animation, and the renderer selection under Advanced. Renderer changes apply after restart.
+- **File Types** contains names, semicolon-separated extensions, and colors. Double-click a text cell to position the caret, click or drag to select text, use Tab to switch columns, and use Enter or Esc to finish editing or cancel.
+- **About** contains the version, license, repository link, a button to open the configuration in the Windows default XML app, and a copyable MCP executable path. Restart to apply external XML edits.
 
 Legacy SpaceSniffer XML fields that are not exposed in Settings (`refreshDelayMs`, `useRealZoom`, `scanADS`, `mouseHover`, `logPopup`, `logIssue`, `logWarning`) remain parsed and preserved in XML for configuration compatibility (see [FORMATS.md](FORMATS.md)).

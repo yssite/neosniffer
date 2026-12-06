@@ -165,7 +165,7 @@ static std::wstring ColorText(COLORREF c)
 }
 
 // ============================================================ file classes
-FileClasses FileClasses::Default()
+static FileClasses BuiltInFileClasses(bool expanded)
 {
     FileClasses fc;
     auto add = [&](const wchar_t* name, COLORREF color, std::vector<std::wstring> exts)
@@ -184,15 +184,38 @@ FileClasses FileClasses::Default()
     add(L"Audio/Music", RGB(0x9F, 0x5F, 0xBF),
         { L"mp2", L"mp3", L"wav", L"ogg", L"aif", L"alp", L"au", L"3gp", L"ac3", L"amr", L"aac", L"m4a",
           L"wma", L"aiff", L"flac", L"voc", L"opus" });
+    if (expanded)
+    {
+        const auto extend = [&](size_t index, std::initializer_list<const wchar_t*> extensions) {
+            auto& group = fc.items[index].extensions;
+            group.insert(group.end(), extensions.begin(), extensions.end());
+        };
+        extend(0, { L"m4v", L"m2v", L"m2ts", L"webm", L"flv", L"asf", L"rmvb", L"ogv", L"3g2" });
+        extend(1, { L"com", L"scr", L"ocx", L"cpl", L"msp", L"msix", L"msixbundle", L"appx", L"appxbundle" });
+        extend(2, { L"tgz", L"tbz", L"tbz2", L"txz", L"zst", L"lz", L"lz4", L"lzma", L"br",
+                    L"cab", L"img", L"cue", L"dmg", L"wim", L"esd", L"swm", L"vhd", L"vhdx", L"vmdk",
+                    L"vdi", L"qcow", L"qcow2", L"ova", L"ovf" });
+        extend(3, { L"avif", L"heic", L"heif", L"jxl", L"jp2", L"j2k", L"ico", L"dng", L"arw",
+                    L"cr3", L"raf", L"orf", L"psb", L"xcf" });
+        extend(4, { L"m4b", L"m4p", L"mka", L"oga", L"weba", L"alac", L"ape", L"dsf", L"dff",
+                    L"wv", L"mid", L"midi", L"caf" });
+        auto& audio = fc.items[4].extensions;
+        std::erase(audio, L"3gp"); // The 3GP container already belongs to Video.
+        add(L"Documents/Office", RGB(0x39, 0x9C, 0x9C),
+            { L"pdf", L"txt", L"rtf", L"md", L"doc", L"docx", L"docm", L"odt",
+              L"xls", L"xlsx", L"xlsm", L"ods", L"csv", L"tsv", L"ppt", L"pptx", L"pptm",
+              L"odp", L"epub", L"mobi", L"azw", L"azw3", L"chm" });
+    }
     return fc;
 }
 
+FileClasses FileClasses::Default() { return BuiltInFileClasses(true); }
+
 int FileClasses::IndexOf(const std::wstring& ext) const
 {
-    std::wstring low = Lowercase(ext);
     for (size_t i = 0; i < items.size(); ++i)
-        for (auto& e : items[i].extensions)
-            if (Lowercase(e) == low) return (int)i;
+        for (const auto& e : items[i].extensions)
+            if (_wcsicmp(e.c_str(), ext.c_str()) == 0) return (int)i;
     return -1;
 }
 
@@ -319,7 +342,8 @@ bool AppConfig::Load(const std::wstring& file)
             if (!c.name.empty()) fc.items.push_back(std::move(c));
             p = e + 12;
         }
-        if (!fc.items.empty()) classes = std::move(fc);
+        if (!fc.items.empty())
+            classes = fc.items == BuiltInFileClasses(false).items ? FileClasses::Default() : std::move(fc);
     }
     return true;
 }

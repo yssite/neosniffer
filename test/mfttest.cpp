@@ -134,14 +134,28 @@ static void CheckSparseAllocation(const std::wstring& directory)
         ss::ScanOptions options;
         options.mode = ss::ScanOptions::Fast;
         ss::Tree tree;
-        bool ok = ss::ScanPath(directory, options, tree, nullptr, nullptr);
+        ss::ScanProgress progress;
+        bool ok = ss::ScanPath(directory, options, tree, &progress, nullptr);
         auto node = tree.FindChild(tree.root, L"sparse.bin");
         Check(ok && tree.Valid(node) && allocated < logicalSize &&
               tree.nodes[node].size == logicalSize && tree.nodes[node].disk == allocated,
               "directory scan uses actual allocation for sparse files");
-        ss::ScanProgress progress;
-        progress.RequestCancel();
-        Check(!ss::ScanPath(directory, options, tree, &progress, nullptr) && tree.nodes.empty(),
+        Check(progress.GetStage() == ss::ScanProgress::Stage::Enumerating &&
+              progress.files == 1 && progress.bytes == logicalSize && progress.mftBytesTotal == 0,
+              "directory progress reports enumerated files and bytes");
+        if (!ss::CanReadVolume(directory))
+        {
+            options.mode = ss::ScanOptions::Auto;
+            ss::ScanProgress fallback;
+            bool usedMft = true;
+            Check(ss::ScanPath(directory, options, tree, &fallback, &usedMft) && !usedMft &&
+                  fallback.GetStage() == ss::ScanProgress::Stage::Enumerating && fallback.files == 1,
+                  "auto scan reports directory progress without raw volume access");
+        }
+        ss::ScanProgress cancelled;
+        cancelled.RequestCancel();
+        Check(!ss::ScanPath(directory, options, tree, &cancelled, nullptr) && tree.nodes.empty() &&
+              cancelled.GetStage() == ss::ScanProgress::Stage::Preparing,
               "a previously cancelled scan produces no tree");
     }
     else std::printf("  [skip] sparse allocation unavailable on the test filesystem\n");
@@ -405,6 +419,59 @@ int wmain()
         Check(ss::test::MftAlignForTest(1, 4096) == 4096, "align(1) = 4096");
         Check(ss::test::MftAlignForTest(4096, 4096) == 4096, "align(4096) = 4096");
         Check(ss::test::MftAlignForTest(200002, 4096) == 200704, "align(200002) = 200704");
+    }
+
+    {
+        const auto classes = ss::FileClasses::Default();
+        Check(classes.IndexOf(L"WEBM") == classes.IndexOfName(L"Video/Movies") &&
+              classes.IndexOf(L"HEIC") == classes.IndexOfName(L"Pictures/Images") &&
+              classes.IndexOf(L"VHDX") == classes.IndexOfName(L"Archives/Disk images") &&
+              classes.IndexOf(L"FLAC") == classes.IndexOfName(L"Audio/Music") &&
+              classes.IndexOf(L"DOCX") == classes.IndexOfName(L"Documents/Office") &&
+              classes.IndexOf(L"TS") == -1, "expanded file classes match case-insensitively and avoid ambiguous TS");
+    }
+
+    // Live removal preserves surviving identities and independently accounts
+    // for the visible projection and unfiltered tree.
+    {
+        ss::Tree tree, projection;
+        const auto root = tree.root = tree.AddNode(ss::Node::kNone, L"X:\\", ss::Kind::Drive);
+        const auto docs = tree.AddNode(root, L"Docs", ss::Kind::Folder);
+        const auto gone = tree.AddNode(docs, L"gone.txt", ss::Kind::File);
+        const auto locked = tree.AddNode(docs, L"locked.txt", ss::Kind::File);
+        const auto bin = tree.AddNode(root, L"keep.bin", ss::Kind::File);
+        const auto empty = tree.AddNode(root, L"Empty", ss::Kind::Folder);
+        const auto freeNode = tree.AddNode(root, L"Free Space", ss::Kind::FreeSpace);
+        tree.nodes[gone].disk = 4096;
+        tree.nodes[locked].disk = 8192;
+        tree.nodes[locked].tag = 2;
+        tree.nodes[bin].disk = 16384;
+        tree.nodes[freeNode].disk = 65536;
+        tree.Aggregate();
+        std::vector<uint32_t> sources;
+        ss::ProjectFilter(tree, root, ss::FilterExpr::Parse(L"*.txt"), {}, projection, &sources);
+        const auto projectedDocs = projection.FindChild(projection.root, L"Docs");
+        const auto projectedLocked = projection.FindChild(projectedDocs, L"locked.txt");
+        const std::vector<std::wstring> partial{L"Docs\\gone.txt", L"Docs\\gone.txt", L"never existed"};
+        const auto removed = tree.Prune(partial);
+        projection.Prune(partial, true);
+        Check(removed.files == 1 && !removed.folders && !tree.Attached(gone) && tree.Attached(locked) &&
+              tree.nodes[locked].tag == 2 && sources[projectedLocked] == locked,
+              "partial removal leaves other entries, tags, and projected identities intact");
+        Check(tree.nodes[root].disk == 24576 && projection.nodes[projection.root].disk == 8192 &&
+              tree.nodes[freeNode].disk == 65536,
+              "raw and filtered usage update without counting virtual free space");
+
+        const auto filteredLast = projection.Prune({L"Docs\\locked.txt"}, true);
+        const auto realLast = tree.Prune({L"Docs\\locked.txt"});
+        Check(filteredLast.files == 1 && filteredLast.folders == 1 &&
+              !projection.Attached(projectedDocs) && projection.nodes[projection.root].firstChild == ss::Node::kNone &&
+              realLast.files == 1 && realLast.folders == 0 && tree.Attached(docs),
+              "last match drops projected folders but keeps real directories");
+        const auto batch = tree.Prune({L"Docs\\gone.txt", L"Docs", L"Empty"});
+        Check(batch.folders == 2 && !batch.files && !tree.Attached(empty) && !tree.Attached(docs) &&
+              tree.nodes[root].disk == 16384,
+              "overlapping parent and child removals update the tree only once");
     }
 
     // Folder totals and filters share the same tree model as the UI and MCP.

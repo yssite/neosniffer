@@ -96,7 +96,7 @@ private:
 };
 
 // ----------------------------------------------------------------------------
-// 焦点缩放平滑动画接口（180ms ease-out，>3000 盒自动跳过，按 HWND 隔离多标签）
+// 焦点缩放平滑动画接口（ease-out，>3000 盒自动跳过，按 HWND 隔离多标签）
 // ----------------------------------------------------------------------------
 
 // 启动一次焦点切换动画；若被跳过（如关闭动画或盒数 > 3000）返回 false。
@@ -105,7 +105,7 @@ bool TreemapAnimStart(HWND hwnd, const ss::Tree& tree,
                       const RECT& layoutArea,
                       const std::vector<TreemapBox>& oldBoxes,
                       const std::vector<TreemapBox>& newBoxes,
-                      double nowMs, int durationMs = 180);
+                      double nowMs, int durationMs = ss::kDefaultZoomTimeMs);
 
 // 绘制前按当前时间采样动画，返回是否还需下一帧。
 bool TreemapAnimTick(HWND hwnd, double nowMs);

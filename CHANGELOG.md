@@ -4,6 +4,32 @@ All notable changes to NeoSniffer will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+## [1.2.0] - 2026-12-06
+
+### Changed
+
+- Clarified toolbar labels, moved Log and Help next to the workspace commands, and kept an icon-only Settings button at the right edge. Narrow windows use a More menu, and command tips open beside the button.
+- Organized settings into General, Scanning, Treemap, File Types, and About. About opens the repository or the configuration in the Windows default app, and can copy the MCP executable path.
+- Expanded the default file types for video, audio, images, installers, archives, virtual disks, and documents. Upgrades preserve customized file classes.
+- Matched treemap label colors to the theme across Direct2D and GDI. Nested folders get lighter in dark mode and darker in light mode, with more visible steps near the outside.
+- Explained the trade-off between faster local NTFS scans and access to mapped network drives in the administrator prompt and scanning settings.
+- Double-clicking a file in live scan results opens it through Windows. Executables, scripts, and shortcuts require confirmation.
+- Set the default treemap zoom duration to 220 ms. Values in existing configuration files still apply.
+
+### Added
+
+- Live scan tabs remove files and folders after Windows reports a removal and NeoSniffer verifies that the path is gone. Filtered results and space totals update together. Press F5 to pick up newly added items or recover from missed notifications.
+
+### Fixed
+
+- Direct NTFS scans report MFT reading progress and subsequent processing stages. Directory scans show live counts as files are found.
+- The Start drive list updates when Windows reports a volume arriving or leaving, keeping the selected drive when it is still available.
+- Preserve external configuration edits when a running instance would otherwise overwrite them.
+- Apply toolbar detail and space visibility changes when switching back to an already-open tab.
+- File Types cells now support mouse caret placement, text selection, and standard Windows editing commands.
+
 ## [1.1.2] - 2026-12-05
 
 ### Added

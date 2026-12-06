@@ -8,7 +8,7 @@ NeoSniffer compiles into two independent, statically linked native Windows execu
 
 | Binary | Subsystem | Sources | System Libraries | Role |
 |---|---|---|---|---|
-| `out/NeoSniffer.exe` | `windows` | `main.cpp`, `core_scan.cpp`, `core_features.cpp`, `ui_treemap.cpp`, `ui_config.cpp`, `ui_help.cpp`, `i18n.cpp`, `app.rc` | Win32, ComCtl32, DWM, Shell32, OLE, UxTheme, Advapi32, Msimg32, ComDlg32, UUID, Direct2D (`d2d1`), DirectWrite (`dwrite`) | Portable single-file desktop disk-space analyzer |
+| `out/NeoSniffer.exe` | `windows` | `main.cpp`, `core_scan.cpp`, `core_features.cpp`, `ui_treemap.cpp`, `ui_live.cpp`, `ui_config.cpp`, `ui_help.cpp`, `i18n.cpp`, `app.rc` | Win32, ComCtl32, DWM, Shell32, OLE, UxTheme, Advapi32, Msimg32, ComDlg32, UUID, Direct2D (`d2d1`), DirectWrite (`dwrite`) | Portable single-file desktop disk-space analyzer |
 | `out/NeoSniffer.Mcp.exe` | `console` | `core_scan.cpp`, `core_features.cpp`, `mcp_main.cpp` | `advapi32` (plus standard Win32 kernel) | Standalone read-only stdio JSON-RPC 2.0 MCP server |
 
 GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_features.cpp`). Neither links against the other's presentation or transport code.
@@ -22,9 +22,10 @@ GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_featu
 | `src/core_features.cpp` | XML configuration load/atomic save (`AppConfig`), Filter DSL parser/evaluator and filtered tree projection (`FilterExpr`, `ProjectFilter`), Export Template DSL parser/renderer (`ExportPreview`, `ExportRun`), and snapshot serialization/deserialization (`.ssx`, `.sns`, `.du`) |
 | `src/ui_treemap.h`, `src/ui_treemap.cpp` | Squarified nested container layout (`LayoutTreemap`), geometry-matched hit testing (`HitTestTreemap`), Direct2D + DirectWrite hardware renderer with V-Sync (`TreemapRenderer`), GDI double-buffered fallback (`DrawTreemapFrame`), per-view zoom animation (`TreemapAnim*`), and custom treemap tooltips |
 | `src/ui_config.h`, `src/ui_config.cpp` | Custom-drawn modal Settings dialog (`NeoSnifferConfigDialogCompact`, pure GDI + `AlphaBlend` SSAA checkmarks, zero GDI+ dependency), File Classes inline table editor, live theme/language preview, and `WM_DPICHANGED` handling; also declares the Explorer shell integration interface |
-| `src/ui_help.h`, `src/ui_help.cpp` | Custom-drawn modal 5-tab Help & MCP Guide dialog (`NeoSnifferHelpDialog`, pure GDI), live local `NeoSniffer.Mcp.exe` detection, one-click copyable AI Agent prompt & JSON config, copyable filter/CLI examples, and About section |
+| `src/ui_help.h`, `src/ui_help.cpp` | Custom-drawn four-tab Help dialog (`NeoSnifferHelpDialog`, pure GDI), local MCP detection, copyable setup prompt and JSON configuration, and filter/CLI examples |
+| `src/ui_live.h`, `src/ui_live.cpp` | Live directory notification and verification worker for GUI scans |
 | `src/i18n.h`, `src/i18n.cpp` | Static bilingual localization table (`zh` / `en`) with system UI language detection (`auto`) and non-empty English fallback |
-| `src/main.cpp` | Win32 application shell, streamlined toolbar with right-aligned utility group, tab strip, status bar, popup menus, Start page, tabbed scan/snapshot views, background job orchestration, keyboard/mouse/drag-drop dispatch, Explorer context menu invocation, Explorer `HKCU` shell integration implementation, Log window, and CLI parsing |
+| `src/main.cpp` | Win32 shell with toolbar and Settings gear, tabs, status, popup menus, Start page, scan and snapshot views, background job orchestration, keyboard/mouse/drag-drop handling, Explorer shell integration, Log, and CLI |
 | `src/mcp_main.cpp` | Self-contained JSON parser/serializer, bounded stdio line reader, 2-entry LRU scan cache, and 11 read-only MCP tool handlers |
 | `app.rc`, `src/app.ico` | Embedded application icon and `VS_VERSION_INFO` metadata |
 | `build.ps1` | Builds x64 and ARM64 targets (`NeoSniffer.exe`, `NeoSniffer.Mcp.exe`) and optional unit test binary (`mfttest.exe`) |
@@ -37,6 +38,7 @@ GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_featu
 - `Kind` distinguishes real nodes (`Drive`, `Folder`, `File`) from virtual space nodes (`FreeSpace`, `Unknown`, `Missing`).
 - Each node tracks logical bytes (`size`), allocated bytes (`disk`), `FILETIME` timestamps (`created`, `modified`, `accessed`), Win32 `attrs`, user color `tag` (`0..4`), and cached file class index `group`.
 - `Tree::Aggregate()` computes folder totals bottom-up using an explicit stack (depth cap 1024) with saturating addition, intentionally skipping `IsVirtual()` children so virtual space never inflates scanned totals.
+- `Tree::Prune()` unlinks confirmed removals and recomputes affected ancestors. Node IDs remain stable for navigation and filter projections. Detached nodes stay in the arena until the next scan and are excluded from tree traversal and exports.
 
 ## Dual Scanning Engine (`src/core_scan.cpp`)
 
@@ -84,6 +86,7 @@ flowchart LR
 - Scans and snapshot loads run on native Win32 worker threads (`CreateThread`) inside `ViewState::scanJob`. Workers never touch `HWND`, `ViewState::tree`, or `g_cfg`; they write only to `ScanJob` and atomic `ScanProgress` / `done` counters.
 - `ViewProc` polls `scanJob->Ready()` on a 16 ms timer (~60 FPS) to animate the scanning progress bar via dirty-rect invalidation (`rcProgressBar` + `ps.rcPaint`-clipped painting in both `DrawView` and `PaintMain`), throttling counter/status updates to ~80 ms intervals, and publishes results on the UI thread in `FinishScan()`.
 - Closing a busy tab or exiting the application calls `RetireScanJob()`, which sets `cancelRequested` and moves the `ScanJob` into `g_closedJobs` so destroying a view never blocks the UI thread. `MainProc` timer ID `9` (400 ms) reaps completed retired jobs; process shutdown drains any remaining jobs after windows close.
+- A live scan tab watches the scanned directory recursively via overlapped `ReadDirectoryChangesW`. A worker batches removal notices and verifies missing paths and volume space off the UI thread. The main timer applies verified removals to the source and projected trees. Closing a tab or rescanning signals the old worker without waiting for filesystem I/O. Snapshot tabs and MCP do not attach watches.
 - Canvas zoom animations pace via Direct2D V-Sync (`InvalidateRect` after `EndDraw`) or a 16 ms canvas timer under GDI/occlusion.
 - File exports (`ExportRun`) and snapshot saves (`SaveSnapshot`) run synchronously on the UI thread.
 

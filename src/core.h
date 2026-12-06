@@ -17,8 +17,10 @@
 
 namespace ss {
 
+inline constexpr int kDefaultZoomTimeMs = 220;
+
 // ---------------------------------------------------------------- node model
-enum class Kind : uint8_t { Drive = 1, Folder = 2, File = 3, FreeSpace = 4, Unknown = 5, Missing = 6 };
+enum class Kind : uint8_t { Detached = 0, Drive = 1, Folder = 2, File = 3, FreeSpace = 4, Unknown = 5, Missing = 6 };
 
 struct Node
 {
@@ -89,6 +91,9 @@ struct Tree
     std::wstring Path(uint32_t i) const;
     int Depth(uint32_t i) const;
     void Aggregate();                        // recompute folder sizes bottom-up
+    struct Removed { int64_t files = 0, folders = 0; };
+    Removed Prune(const std::vector<std::wstring>& relativePaths, bool dropEmptyFolders = false);
+    bool Attached(uint32_t node) const;
     uint32_t FindChild(uint32_t parent, const std::wstring& name) const;
     void ApplyGroups(const struct FileClasses& fc);
     void Clear() { nodes.clear(); names.clear(); root = Node::kNone; }
@@ -121,12 +126,19 @@ struct ScanOptions
 
 struct ScanProgress
 {
+    enum class Stage : LONG { Preparing, ReadingMft, BuildingTree, Enumerating, PreparingResults };
+
     volatile LONG64 files = 0;
     volatile LONG64 dirs = 0;
     volatile LONG64 bytes = 0;
+    volatile LONG64 mftBytesDone = 0;
+    volatile LONG64 mftBytesTotal = 0;
+    volatile LONG stage = static_cast<LONG>(Stage::Preparing);
     volatile LONG cancelRequested = 0;
     wchar_t  message[256] = {};
 
+    Stage GetStage() { return static_cast<Stage>(InterlockedCompareExchange(&stage, 0, 0)); }
+    void SetStage(Stage value) { InterlockedExchange(&stage, static_cast<LONG>(value)); }
     bool CancellationRequested() { return InterlockedCompareExchange(&cancelRequested, 0, 0) != 0; }
     void RequestCancel() { InterlockedExchange(&cancelRequested, 1); }
 };
@@ -151,6 +163,7 @@ std::wstring Lowercase(std::wstring s);
 std::wstring Trim(const std::wstring& s);
 // Normalizes slashes and adds \\?\ (or \\?\UNC\) prefix for extended-length Win32 paths.
 std::wstring ToLongPath(const std::wstring& path);
+bool IsWholeVolumePath(const std::wstring& path);
 bool WildcardMatch(const std::wstring& text, const std::wstring& pattern);
 
 // ---------------------------------------------------------------- file classes
@@ -159,6 +172,7 @@ struct FileClass
     std::wstring name;
     std::vector<std::wstring> extensions;
     COLORREF color = RGB(0x80, 0x80, 0x80);
+    bool operator==(const FileClass&) const = default;
 };
 struct FileClasses
 {
@@ -184,7 +198,7 @@ struct ExportConfig
 struct AppConfig
 {
     int refreshDelayMs = 50;
-    int zoomTimeMs = 180;
+    int zoomTimeMs = kDefaultZoomTimeMs;
     bool useRealZoom = false;
     bool useDynaSmooth = true;
     bool treemapDirect2D = true;

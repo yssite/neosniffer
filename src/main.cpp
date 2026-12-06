@@ -3,9 +3,11 @@
 #include "ui_treemap.h"
 #include "ui_config.h"
 #include "ui_help.h"
+#include "ui_live.h"
 #include "i18n.h"
 #include <windowsx.h>
 #include <commctrl.h>
+#include <dbt.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <shellapi.h>
@@ -19,6 +21,7 @@
 #include <atomic>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <algorithm>
 #include <memory>
 #include <initializer_list>
@@ -32,6 +35,7 @@ static const wchar_t* kViewClass = L"NeoSnifferViewWindow";
 static const wchar_t* kCanvasClass = L"NeoSnifferTreemapCanvas";
 static const wchar_t* kStartClass = L"NeoSnifferStartWindow";
 static const wchar_t* kPopupMenuClass = L"NeoSnifferPopupMenu";
+static const wchar_t* kToolbarTipClass = L"NeoSnifferToolbarTip";
 static const wchar_t* kLogClass = L"NeoSnifferLogWindow";
 static const wchar_t* AppTitle() { return ss::i18n::T(L"app.title"); }
 static bool g_isElevated = false;
@@ -147,6 +151,56 @@ struct Palette
 
 static Palette g_pal;
 static AppConfig g_cfg;
+struct ConfigFileState
+{
+    bool readable = false;
+    bool exists = false;
+    BY_HANDLE_FILE_INFORMATION info{};
+};
+static ConfigFileState g_configFile;
+enum class ConfigSave { Saved, Failed, Changed };
+
+static ConfigFileState ReadConfigFileState(const std::wstring& path)
+{
+    ConfigFileState state;
+    HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        const DWORD error = GetLastError();
+        state.readable = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+        return state;
+    }
+    state.exists = true;
+    state.readable = GetFileInformationByHandle(file, &state.info) != FALSE;
+    CloseHandle(file);
+    return state;
+}
+
+static ConfigSave SaveGuiConfig()
+{
+    const auto before = ReadConfigFileState(g_cfg.path);
+    if (!before.readable || !g_configFile.readable) return ConfigSave::Failed;
+    const auto& a = g_configFile.info;
+    const auto& b = before.info;
+    if (before.exists != g_configFile.exists ||
+        (before.exists && (a.dwVolumeSerialNumber != b.dwVolumeSerialNumber ||
+         a.nFileIndexHigh != b.nFileIndexHigh || a.nFileIndexLow != b.nFileIndexLow ||
+         a.nFileSizeHigh != b.nFileSizeHigh || a.nFileSizeLow != b.nFileSizeLow ||
+         CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) != 0)))
+        return ConfigSave::Changed;
+    if (!g_cfg.Save()) return ConfigSave::Failed;
+    g_configFile = ReadConfigFileState(g_cfg.path);
+    return ConfigSave::Saved;
+}
+
+static const wchar_t* ConfigSaveKey(ConfigSave result)
+{
+    if (result == ConfigSave::Saved) return L"log.cfg_saved";
+    return result == ConfigSave::Changed ? L"log.cfg_changed_externally" : L"log.cfg_save_failed";
+}
+
 static bool g_treemapDirect2D = true;
 static HFONT g_fontUI = nullptr, g_fontUIBold = nullptr, g_fontTitle = nullptr, g_fontBody = nullptr;
 static HFONT g_fontMono = nullptr, g_fontSmall = nullptr;
@@ -409,7 +463,11 @@ struct ScanJob
         bool ok = !job->progress.CancellationRequested() && (job->snapshot
             ? LoadSnapshot(job->path, job->tree, job->error)
             : ScanPath(job->path, job->opt, job->tree, &job->progress, &job->usedMft));
-        if (ok && !job->progress.CancellationRequested()) job->tree.ApplyGroups(job->classes);
+        if (ok && !job->progress.CancellationRequested())
+        {
+            job->progress.SetStage(ScanProgress::Stage::PreparingResults);
+            job->tree.ApplyGroups(job->classes);
+        }
         job->succeeded = ok;
         job->done.store(true, std::memory_order_release);
         return 0;
@@ -434,6 +492,7 @@ struct ViewState
     std::wstring path;
     std::wstring title;
     std::wstring status;
+    Tree::Removed counts;
     Tree tree;
     Tree filtered;
     std::vector<uint32_t> filterSources;
@@ -452,9 +511,11 @@ struct ViewState
     bool scanning = false;
     bool usedMft = false;
     std::unique_ptr<ScanJob> scanJob;
-    int64_t lastReportedFiles = -1;
-    int64_t lastReportedDirs = 0;
-    int64_t lastReportedBytes = 0;
+    std::shared_ptr<ss::ui::DirectoryWatch> watch;
+    bool liveStale = false;
+    unsigned layoutRevision = 0;
+    std::wstring scanStats;
+    int mftPercent = -1;
     double scanStartMs = 0.0;
     double lastStatsUpdateMs = 0.0;
     RECT rcProgressBar{};
@@ -480,10 +541,15 @@ struct ViewState
 static std::vector<std::unique_ptr<ViewState>> g_views;
 static std::vector<std::unique_ptr<ScanJob>> g_closedJobs;
 static unsigned g_classesRevision = 0;
+static unsigned g_layoutRevision = 0;
 static int g_activeView = -1;
 static HWND g_main = nullptr;
 static HWND g_start = nullptr;
 static HWND g_log = nullptr;
+static HWND g_settingsButton = nullptr;
+static HWND g_toolbarTip = nullptr;
+static int g_toolTipId = 0;
+static bool g_toolbarOverflowOpen = false;
 static bool g_showStart = true;
 static int  g_toolHoverId = 0;
 static int  g_toolPressId = 0;
@@ -505,15 +571,16 @@ static int g_lastClientW = -1, g_lastClientH = -1;
 struct TabHit { int index; bool close; RECT rect; };
 static std::vector<TabHit> g_tabHits;
 
-struct ToolHit { int id; RECT rect; std::wstring text; bool enabled; };
+struct ToolHit { int id; RECT rect; const wchar_t* tipKey; bool enabled; };
 static std::vector<ToolHit> g_toolHits;
+static std::vector<int> g_overflowTools;
 
 enum
 {
     CMD_NEW = 1000, CMD_EXPORT, CMD_SNAPSHOT, CMD_EXIT, CMD_CONFIG,
     CMD_BACK, CMD_FWD, CMD_UP, CMD_HOME, CMD_REFRESH, CMD_DETAIL_MINUS, CMD_DETAIL_PLUS,
-    CMD_STYLE, CMD_FREE, CMD_UNKNOWN, CMD_DARK, CMD_LOG, CMD_HELP_FILTER, CMD_HELP_TAG,
-    CMD_HELP_CLI, CMD_HELP_MCP, CMD_ABOUT, CMD_TAG1, CMD_TAG2, CMD_TAG3, CMD_TAG4, CMD_TAG0, CMD_STOP,
+    CMD_STYLE, CMD_FREE, CMD_UNKNOWN, CMD_MORE, CMD_LOG, CMD_HELP_FILTER, CMD_HELP_TAG,
+    CMD_HELP_CLI, CMD_HELP_MCP, CMD_TAG1 = 1022, CMD_TAG2, CMD_TAG3, CMD_TAG4, CMD_TAG0, CMD_STOP,
     CMD_FILTERBAR, CMD_OPEN_FOLDER, CMD_OPEN_SNAPSHOT, CMD_CLOSE_TAB, CMD_COPY_PATH, CMD_HELP
 };
 
@@ -527,6 +594,7 @@ static void UpdateViewStatus(ViewState* v);
 static void RefreshMain();
 static void DoCommand(int cmd);
 static void ShowShellContextMenu(HWND owner, const std::wstring& path, POINT screenPt);
+static void OpenScannedFile(HWND owner, const std::wstring& path);
 static ViewState* OpenScanView(const std::wstring& path, const std::wstring& filter, bool snapshot = false);
 static void OpenSnapshotView(const std::wstring& file);
 static void BrowseOpenSnapshot(HWND owner);
@@ -556,8 +624,9 @@ static void ShowConfigDlg(HWND owner)
     if (ss::ui::ShowConfigDialog(owner, g_cfg, g_dpi, g_pal.dark))
     {
         ++g_classesRevision;
-        const bool saved = g_cfg.Save();
+        const auto saveResult = SaveGuiConfig();
         ss::i18n::Init(g_cfg.language);
+        if (g_settingsButton) SetWindowTextW(g_settingsButton, ss::i18n::T(L"tb.config"));
         g_isElevated = IsProcessElevated();
         InitTheme(EffectiveDarkMode());
         RebuildFonts();
@@ -585,7 +654,7 @@ static void ShowConfigDlg(HWND owner)
             UpdateWindow(g_start);
         }
         RefreshAuxWindows(true);
-        std::wstring message = std::wstring(ss::i18n::T(saved ? L"log.cfg_saved" : L"log.cfg_save_failed")) + g_cfg.path;
+        std::wstring message = std::wstring(ss::i18n::T(ConfigSaveKey(saveResult))) + g_cfg.path;
         LogLine(message);
         ShowStatusNotice(message);
         if (g_cfg.shellIntegration != prevShell || g_cfg.shellIntegration)
@@ -683,6 +752,7 @@ static void PositionFilterEdit(ViewState* v, int clientW)
 static void RelayoutView(ViewState* v)
 {
     if (!v) return;
+    v->layoutRevision = g_layoutRevision;
     if (v->hwnd) CancelViewAnimation(v);
     v->boxes.clear();
     if (!v->hwnd) return;
@@ -721,7 +791,7 @@ static void NavigateFocus(ViewState* v, uint32_t newFocus)
 {
     if (!v || v->scanning) return;
     Tree& t = ActiveTree(v);
-    if (!t.Valid(newFocus)) return;
+    if (!t.Attached(newFocus)) return;
 
     uint32_t oldFocus = v->focus;
     std::vector<ss::ui::TreemapBox> oldBoxes;
@@ -839,6 +909,11 @@ static void DrawScanProgressBar(HDC mem, const ViewState* v, const RECT& track)
     Fill(mem, track, trackBg);
     int barW = track.right - track.left;
     if (barW <= 0) return;
+    if (v->mftPercent >= 0)
+    {
+        Fill(mem, RECT{ track.left, track.top, track.left + MulDiv(barW, v->mftPercent, 100), track.bottom }, g_pal.accent);
+        return;
+    }
     double elapsed = std::max(0.0, AnimationTimeMs() - v->scanStartMs);
     double t = std::fmod(elapsed, 1350.0) / 1350.0;
     double p = t * t * (3.0 - 2.0 * t);
@@ -1092,14 +1167,8 @@ static void DrawView(ViewState* v, HDC target, RECT rc, const RECT& paintRc)
                        g_pal.text, g_fontTitle, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
 
                 v->rcScanStats = RECT{ bx, cy - S(32), bx + boxW, cy - S(8) };
-                if (!v->isSnapshot)
-                {
-                    std::wstring stats = FmtCount(std::max<int64_t>(0, v->lastReportedFiles)) + T(L"view.status.files") +
-                                         FmtCount(std::max<int64_t>(0, v->lastReportedDirs)) + T(L"view.status.dirs") +
-                                         FmtSize(std::max<int64_t>(0, v->lastReportedBytes));
-                    TextAt(mem, stats, v->rcScanStats,
-                           g_pal.textDim, g_fontBody, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                }
+                TextAt(mem, v->scanStats, v->rcScanStats, g_pal.textDim, g_fontBody,
+                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
                 // Smooth 60 FPS eased indeterminate progress bar
                 int barW = std::min(S(360), boxW);
@@ -1182,23 +1251,39 @@ static uint32_t HitTest(ViewState* v, int x, int y)
     return ss::ui::HitTestTreemap(current ? *current : v->boxes, POINT{ x, y });
 }
 
-static void UpdateViewStatus(ViewState* v)
+static std::wstring FormatViewCounts(int64_t files, int64_t folders, int64_t bytes)
+{
+    using ss::i18n::T;
+    return FmtCount(files) + T(files == 1 ? L"view.status.file" : L"view.status.files") +
+           FmtCount(folders) + T(folders == 1 ? L"view.status.dir" : L"view.status.dirs") + FmtSize(bytes);
+}
+
+static void FormatViewStatus(ViewState* v)
 {
     using ss::i18n::T;
     Tree& t = ActiveTree(v);
     if (!t.Valid(t.root))
     {
         if (v->usingFiltered && !v->filterText.empty())
-            v->status = std::wstring(T(L"status.filtered_prefix")) + L"0" + T(L"view.status.files") + L"0" + T(L"view.status.dirs") + FmtSize(0);
+            v->status = std::wstring(T(L"status.filtered_prefix")) + FormatViewCounts(0, 0, 0);
         else
             v->status = L"";
         return;
     }
-    int64_t files = 0, dirs = 0;
+    std::wstring mode = v->isSnapshot ? T(L"view.mode.snap")
+                      : (v->usedMft ? T(L"view.mode.mft") : T(L"view.mode.enum"));
+    std::wstring prefix = (v->usingFiltered && !v->filterText.empty()) ? T(L"status.filtered_prefix") : L"";
+    v->status = prefix + FormatViewCounts(v->counts.files, v->counts.folders, t.nodes[t.root].disk) + L" · " + mode;
+}
+
+static void UpdateViewStatus(ViewState* v)
+{
+    const Tree& t = ActiveTree(v);
+    v->counts = {};
     for (uint32_t n = t.root; t.Valid(n); )
     {
-        if (t.nodes[n].IsFile()) files++;
-        else if (t.nodes[n].IsFolder()) dirs++;
+        if (t.nodes[n].IsFile()) v->counts.files++;
+        else if (t.nodes[n].IsFolder()) v->counts.folders++;
         if (t.Valid(t.nodes[n].firstChild)) {
             n = t.nodes[n].firstChild;
             continue;
@@ -1208,11 +1293,89 @@ static void UpdateViewStatus(ViewState* v)
         if (n == t.root) break;
         n = t.nodes[n].nextSibling;
     }
-    std::wstring mode = v->isSnapshot ? T(L"view.mode.snap")
-                      : (v->usedMft ? T(L"view.mode.mft") : T(L"view.mode.enum"));
-    std::wstring prefix = (v->usingFiltered && !v->filterText.empty()) ? T(L"status.filtered_prefix") : L"";
-    v->status = prefix + FmtCount(files) + T(L"view.status.files") + FmtCount(dirs) + T(L"view.status.dirs") +
-                FmtSize(t.nodes[t.root].disk) + L" · " + mode;
+    FormatViewStatus(v);
+}
+
+static void StopLiveWatch(ViewState* v)
+{
+    if (!v->watch) return;
+    v->watch->Stop();
+    v->watch.reset();
+}
+
+static bool RefreshVolumeSpace(Tree& tree, const ss::ui::DirectoryChanges& changes)
+{
+    if (!changes.volumeTotal || !tree.Valid(tree.root)) return false;
+    bool changed = tree.volumeTotal != changes.volumeTotal || tree.volumeFree != changes.volumeFree;
+    tree.volumeTotal = changes.volumeTotal;
+    tree.volumeFree = changes.volumeFree;
+    const int64_t unknown = changes.volumeTotal - changes.volumeFree - tree.nodes[tree.root].disk;
+    uint32_t freeNode = Node::kNone;
+    uint32_t unknownNode = Node::kNone;
+    for (uint32_t i = tree.nodes[tree.root].firstChild; tree.Valid(i); i = tree.nodes[i].nextSibling)
+    {
+        if (tree.nodes[i].kind == (uint8_t)Kind::FreeSpace) freeNode = i;
+        else if (tree.nodes[i].kind == (uint8_t)Kind::Unknown) unknownNode = i;
+    }
+    if (!tree.Valid(freeNode))
+    {
+        freeNode = tree.AddNode(tree.root, L"Free Space", Kind::FreeSpace);
+        changed = true;
+    }
+    tree.nodes[freeNode].size = tree.nodes[freeNode].disk = changes.volumeFree;
+    if (unknown > 1024 * 1024 && !tree.Valid(unknownNode))
+        unknownNode = tree.AddNode(tree.root, L"Unknown (not yet scanned) Space", Kind::Unknown);
+    if (tree.Valid(unknownNode))
+    {
+        const int64_t bytes = unknown > 1024 * 1024 ? unknown : 0;
+        changed |= tree.nodes[unknownNode].disk != bytes;
+        tree.nodes[unknownNode].size = tree.nodes[unknownNode].disk = bytes;
+    }
+    return changed;
+}
+
+static void ReconcileLiveView(ViewState* v)
+{
+    if (!v->watch || v->scanning || !v->tree.Valid(v->tree.root)) return;
+    auto changes = v->watch->TakeChanges();
+    if (changes.stale && !v->liveStale)
+    {
+        v->liveStale = true;
+        if (v == CurrentView()) InvalidateRect(g_main, &g_rcStatus, FALSE);
+    }
+    if (changes.removed.empty()) return;
+
+    const auto removed = v->tree.Prune(changes.removed);
+    const bool volumeChanged = RefreshVolumeSpace(v->tree, changes);
+    if (!removed.files && !removed.folders && !volumeChanged) return;
+    if (v == CurrentView()) InvalidateRect(g_main, &g_rcStatus, FALSE);
+
+    // A filter matches files and their ancestors. Removing entries can only
+    // remove matches, so the projection can retain its existing node IDs.
+    const auto visibleRemoved = v->usingFiltered ? v->filtered.Prune(changes.removed, true) : removed;
+    if (!visibleRemoved.files && !visibleRemoved.folders && (!volumeChanged || v->usingFiltered)) return;
+    v->counts.files -= visibleRemoved.files;
+    v->counts.folders -= visibleRemoved.folders;
+    Tree& active = ActiveTree(v);
+    if (v->usingFiltered && active.Valid(active.root) && active.nodes[active.root].firstChild == Node::kNone)
+    {
+        active.Clear();
+        v->filterSources.clear();
+        v->counts = {};
+    }
+    while (active.Valid(v->focus) && !active.Attached(v->focus))
+        v->focus = active.nodes[v->focus].parent;
+    if (!active.Valid(v->focus)) v->focus = active.root;
+    if (!active.Attached(v->selected)) v->selected = Node::kNone;
+    std::erase_if(v->back, [&](uint32_t i) { return !active.Attached(i); });
+    std::erase_if(v->forward, [&](uint32_t i) { return !active.Attached(i); });
+    v->hover = Node::kNone;
+    v->mouseX = -1;
+    v->crumbHits.clear();
+    v->crumbHoverIdx = -1;
+    FormatViewStatus(v);
+    RelayoutView(v);
+    InvalidateRect(v->hwnd, nullptr, FALSE);
 }
 
 // ---------------------------------------------------------------- scanning thread
@@ -1222,6 +1385,8 @@ static void StartScan(ViewState* v, const std::wstring& path, bool snapshot = fa
     if (!v || v->scanning) return;
     using ss::i18n::T;
 
+    StopLiveWatch(v);
+    v->liveStale = false;
     v->path = path;
     v->tree.Clear();
     v->filtered.Clear();
@@ -1248,9 +1413,8 @@ static void StartScan(ViewState* v, const std::wstring& path, bool snapshot = fa
     v->rcProgressBar = {};
     v->rcScanStats = {};
     v->boxes.clear();
-    v->lastReportedFiles = 0;
-    v->lastReportedDirs = 0;
-    v->lastReportedBytes = 0;
+    v->scanStats = snapshot ? L"" : T(L"view.scan.preparing");
+    v->mftPercent = -1;
     if (v->hwnd)
     {
         CancelViewAnimation(v);
@@ -1271,9 +1435,15 @@ static void StartScan(ViewState* v, const std::wstring& path, bool snapshot = fa
     job->opt = opt;
     job->snapshot = snapshot;
     job->classes = g_cfg.classes;
+    if (!snapshot)
+    {
+        v->watch = ss::ui::DirectoryWatch::Start(path);
+        v->liveStale = !v->watch;
+    }
     job->thread = CreateThread(nullptr, 0, ScanJob::WorkerProc, job, 0, nullptr);
     if (!job->thread)
     {
+        StopLiveWatch(v);
         v->scanJob.reset();
         v->scanning = false;
         v->scanFailed = true;
@@ -1316,6 +1486,7 @@ static void FinishScan(ViewState* v)
     }
     else
     {
+        StopLiveWatch(v);
         v->scanCancelled = cancelled;
         v->scanFailed = !cancelled;
         if (!cancelled) v->scanError = v->isSnapshot ? job->error : job->progress.message;
@@ -1428,6 +1599,8 @@ static LRESULT CALLBACK FilterEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, L
     switch (msg)
     {
         case WM_KEYDOWN:
+            if (wp == VK_F1) { DoCommand(CMD_HELP_FILTER); return 0; }
+            if (wp == VK_F6 && g_settingsButton) { SetFocus(g_settingsButton); return 0; }
             if (wp == VK_RETURN && v)
             {
                 ApplyFilter(v);
@@ -1763,12 +1936,22 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (y < ViewCanvasTop(v)) return 0;
             uint32_t hit = HitTest(v, x, y);
             Tree& t = ActiveTree(v);
-            if (t.Valid(hit) && t.nodes[hit].IsFolder())
+            if (!t.Valid(hit)) return 0;
+            if (t.nodes[hit].IsFolder())
             {
                 v->back.push_back(v->focus);
                 v->forward.clear();
                 NavigateFocus(v, hit);
                 RefreshMain();
+            }
+            else if (!v->isSnapshot && t.nodes[hit].IsFile())
+            {
+                v->hover = Node::kNone;
+                v->mouseX = -1;
+                HWND canvas = v->canvas ? v->canvas : hwnd;
+                InvalidateRect(canvas, nullptr, FALSE);
+                UpdateWindow(canvas);
+                OpenScannedFile(g_main, t.Path(hit));
             }
             return 0;
         }
@@ -1809,31 +1992,62 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     double now = AnimationTimeMs();
                     auto& progress = v->scanJob->progress;
                     bool cancelling = progress.CancellationRequested();
-                    if (v->lastStatsUpdateMs == 0.0 || now - v->lastStatsUpdateMs >= 80.0 || cancelling)
+                    if (v->lastStatsUpdateMs == 0.0 || now - v->lastStatsUpdateMs >= 80.0)
                     {
-                        int64_t files = InterlockedCompareExchange64(&progress.files, 0, 0);
-                        int64_t dirs  = InterlockedCompareExchange64(&progress.dirs, 0, 0);
-                        int64_t bytes = InterlockedCompareExchange64(&progress.bytes, 0, 0);
-                        bool changed = (files != v->lastReportedFiles || dirs != v->lastReportedDirs ||
-                                        bytes != v->lastReportedBytes || v->lastStatsUpdateMs == 0.0);
                         v->lastStatsUpdateMs = now;
-                        if (changed || cancelling)
+                        using ss::i18n::T;
+                        using Stage = ScanProgress::Stage;
+                        std::wstring stats;
+                        int percent = -1;
+                        const Stage stage = progress.GetStage();
+                        if (!cancelling)
                         {
-                            v->lastReportedFiles = files;
-                            v->lastReportedDirs = dirs;
-                            v->lastReportedBytes = bytes;
-                            using ss::i18n::T;
-                            std::wstring nextStatus;
-                            if (cancelling) nextStatus = T(L"log.scan_stop_req");
-                            else if (v->isSnapshot) nextStatus = T(L"view.status.loading");
-                            else nextStatus = std::wstring(T(L"view.status.scanning")) + L" " +
-                                              FmtCount(files) + T(L"view.status.scanning_files") + L" · " + FmtSize(bytes);
-                            bool statusChanged = (nextStatus != v->status);
-                            v->status = std::move(nextStatus);
-                            if (changed && !v->isSnapshot && v->rcScanStats.right > v->rcScanStats.left)
-                                InvalidateRect(hwnd, &v->rcScanStats, FALSE);
-                            if (statusChanged && g_main)
-                                InvalidateRect(g_main, &g_rcStatus, FALSE);
+                            switch (stage)
+                            {
+                                case Stage::Preparing:
+                                    if (!v->isSnapshot) stats = T(L"view.scan.preparing");
+                                    break;
+                                case Stage::ReadingMft:
+                                {
+                                    const auto done = InterlockedCompareExchange64(&progress.mftBytesDone, 0, 0);
+                                    const auto total = InterlockedCompareExchange64(&progress.mftBytesTotal, 0, 0);
+                                    stats = T(L"view.scan.mft");
+                                    if (done > 0 && total > 0)
+                                    {
+                                        percent = std::min(100, (int)(100.0 * done / total));
+                                        stats += L" · " + std::to_wstring(percent) + L"%";
+                                    }
+                                    break;
+                                }
+                                case Stage::BuildingTree:
+                                    stats = T(L"view.scan.building");
+                                    break;
+                                case Stage::Enumerating:
+                                {
+                                    const auto files = InterlockedCompareExchange64(&progress.files, 0, 0);
+                                    const auto dirs = InterlockedCompareExchange64(&progress.dirs, 0, 0);
+                                    const auto bytes = InterlockedCompareExchange64(&progress.bytes, 0, 0);
+                                    stats = files == 0 && dirs == 0 ? T(L"view.scan.enumerating") :
+                                            FormatViewCounts(files, dirs, bytes);
+                                    break;
+                                }
+                                case Stage::PreparingResults:
+                                    stats = T(L"view.scan.results");
+                                    break;
+                            }
+                        }
+                        v->mftPercent = percent;
+                        const std::wstring nextStatus = cancelling ? T(L"log.scan_stop_req") :
+                                                        !stats.empty() ? stats : T(L"view.status.loading");
+                        if (stats != v->scanStats)
+                        {
+                            v->scanStats = std::move(stats);
+                            InvalidateRect(hwnd, &v->rcScanStats, FALSE);
+                        }
+                        if (nextStatus != v->status)
+                        {
+                            v->status = nextStatus;
+                            if (g_main) InvalidateRect(g_main, &g_rcStatus, FALSE);
                         }
                     }
                 }
@@ -1843,6 +2057,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_DESTROY:
             KillTimer(hwnd, 1);
             if (v) {
+                StopLiveWatch(v);
                 if (v->editFilter) RemoveWindowSubclass(v->editFilter, FilterEditSubclassProc, 1);
                 CancelViewAnimation(v);
                 v->hwnd = nullptr;
@@ -1873,15 +2088,25 @@ static int g_startSelected = 0;
 static int g_startScrollY = 0;
 static int g_startContentH = 0;
 
-static void BuildDriveRows()
+static std::vector<DriveRow> ReadDriveRows(const std::vector<DriveRow>& previous, DWORD refreshMask)
 {
-    g_driveRows.clear();
-    DWORD mask = GetLogicalDrives();
-    int y = S(120);
+    const DWORD mask = GetLogicalDrives();
+    if (!mask) return previous;
+    std::vector<DriveRow> rows;
     for (int i = 0; i < 26; ++i)
     {
         if (!(mask & (1u << i))) continue;
         wchar_t root[4] = { (wchar_t)(L'A' + i), L':', L'\\', 0 };
+        if (!(refreshMask & (1u << i)))
+        {
+            const auto cached = std::find_if(previous.begin(), previous.end(),
+                [&](const DriveRow& row) { return row.root == root; });
+            if (cached != previous.end())
+            {
+                rows.push_back(*cached);
+                continue;
+            }
+        }
         UINT type = GetDriveTypeW(root);
         if (type == DRIVE_NO_ROOT_DIR || type == DRIVE_UNKNOWN) continue;
         wchar_t label[MAX_PATH] = {}, fs[MAX_PATH] = {};
@@ -1900,17 +2125,77 @@ static void BuildDriveRows()
             r.usedBytes = std::max<int64_t>(0, r.totalBytes - r.freeBytes);
             r.freeTotal = FmtSize(r.freeBytes) + L" / " + FmtSize(r.totalBytes);
         }
-        else
-        {
-            r.ready = false;
-            r.freeTotal = ss::i18n::T(L"start.drive_unready");
-        }
-        r.rect = RECT{ S(20), y, 0, y + S(34) };
-        y += S(36);
-        g_driveRows.push_back(r);
+        rows.push_back(std::move(r));
     }
-    if (g_driveRows.empty()) g_startSelected = -1;
-    else if (g_startSelected < 0 || g_startSelected >= (int)g_driveRows.size()) g_startSelected = 0;
+    return rows;
+}
+
+static constexpr UINT_PTR kDriveRefreshTimer = 11;
+struct DriveRefresh
+{
+    DWORD mask;
+    std::vector<DriveRow> rows;
+    std::atomic<bool> ready{false};
+
+    static void CALLBACK Run(PTP_CALLBACK_INSTANCE, void* context)
+    {
+        // The callback retains its own reference if the window closes during I/O.
+        std::unique_ptr<std::shared_ptr<DriveRefresh>> ref(static_cast<std::shared_ptr<DriveRefresh>*>(context));
+        auto& job = **ref;
+        DWORD previousMode = 0;
+        const BOOL modeChanged = SetThreadErrorMode(SEM_FAILCRITICALERRORS, &previousMode);
+        job.rows = ReadDriveRows(job.rows, job.mask);
+        if (modeChanged) SetThreadErrorMode(previousMode, nullptr);
+        job.ready.store(true, std::memory_order_release);
+    }
+};
+
+static std::shared_ptr<DriveRefresh> g_driveRefresh;
+static DWORD g_pendingDriveMask = 0;
+
+static void QueueDriveRefresh(HWND hwnd, DWORD mask, UINT delay)
+{
+    g_pendingDriveMask |= mask;
+    SetTimer(hwnd, kDriveRefreshTimer, delay, nullptr);
+}
+
+static void UpdateDriveRows(HWND hwnd)
+{
+    if (g_driveRefresh)
+    {
+        if (!g_driveRefresh->ready.load(std::memory_order_acquire)) return;
+        const wchar_t selected = g_startSelected >= 0 && g_startSelected < (int)g_driveRows.size()
+            ? g_driveRows[g_startSelected].root.front() : 0;
+        g_driveRows = std::move(g_driveRefresh->rows);
+        g_driveRefresh.reset();
+        const auto row = std::find_if(g_driveRows.begin(), g_driveRows.end(),
+            [selected](const DriveRow& r) { return r.root.front() == selected; });
+        g_startSelected = row != g_driveRows.end() ? (int)(row - g_driveRows.begin())
+                        : g_driveRows.empty() ? -1 : 0;
+        g_startHover = -1;
+        if (g_start)
+        {
+            if (GetCapture() == g_start) ReleaseCapture();
+            InvalidateRect(g_start, nullptr, FALSE);
+            UpdateWindow(g_start);
+        }
+    }
+
+    if (g_pendingDriveMask)
+    {
+        auto job = std::make_shared<DriveRefresh>();
+        job->mask = std::exchange(g_pendingDriveMask, 0);
+        job->rows = g_driveRows;
+        auto* ref = new std::shared_ptr<DriveRefresh>(job);
+        if (TrySubmitThreadpoolCallback(DriveRefresh::Run, ref, nullptr))
+        {
+            g_driveRefresh = std::move(job);
+            SetTimer(hwnd, kDriveRefreshTimer, 80, nullptr);
+            return;
+        }
+        delete ref;
+    }
+    KillTimer(hwnd, kDriveRefreshTimer);
 }
 
 static RECT g_browseRect = { 0, 0, 0, 0 };
@@ -1948,7 +2233,15 @@ static void RestartAsAdmin(bool enableAlwaysAdmin = false)
     if (enableAlwaysAdmin && !prevAlways)
     {
         g_cfg.alwaysRunAsAdmin = true;
-        g_cfg.Save();
+        const auto result = SaveGuiConfig();
+        if (result != ConfigSave::Saved)
+        {
+            g_cfg.alwaysRunAsAdmin = false;
+            const std::wstring message = std::wstring(ss::i18n::T(ConfigSaveKey(result))) + g_cfg.path;
+            LogLine(message);
+            ShowStatusNotice(message);
+            return;
+        }
     }
     DWORD err = ERROR_SUCCESS;
     if (RelaunchElevated(g_main, &err))
@@ -1959,7 +2252,7 @@ static void RestartAsAdmin(bool enableAlwaysAdmin = false)
     if (enableAlwaysAdmin && !prevAlways)
     {
         g_cfg.alwaysRunAsAdmin = false;
-        g_cfg.Save();
+        SaveGuiConfig();
     }
     g_adminRestartHover = false;
     g_adminAlwaysHover = false;
@@ -2044,10 +2337,19 @@ static void DrawStart(HDC target, const RECT& rc)
     HGDIOBJ oldBmp = SelectObject(dc, bmp);
 
     int rowH = S(34);
-    int totalH = S(82) + S(26) + (int)g_driveRows.size() * (rowH + 1) + S(14) + S(28);
-    if (!g_isElevated && !g_cfg.hideAdminHint)
-        totalH += S(16) + S(58);
-    totalH += S(20);
+    int totalH = S(82) + S(26) + (int)g_driveRows.size() * (rowH + 1) + S(14) + S(28) + S(20);
+    const bool drawAdmin = !g_isElevated && !g_cfg.hideAdminHint && rc.right > S(272);
+    int adminTextH = 0;
+    if (drawAdmin)
+    {
+        // Allow for the scrollbar and dismiss button when measuring the body.
+        RECT measure{ 0, 0, rc.right - S(113), 0 };
+        HGDIOBJ oldFont = SelectObject(dc, g_fontUI);
+        adminTextH = DrawTextW(dc, T(L"start.admin_desc"), -1, &measure,
+                              DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
+        totalH += S(16) + S(58) + adminTextH;
+    }
     g_startContentH = totalH;
     int maxScroll = std::max(0, g_startContentH - (int)rc.bottom);
     g_startScrollY = std::clamp(g_startScrollY, 0, maxScroll);
@@ -2160,10 +2462,10 @@ static void DrawStart(HDC target, const RECT& rc)
     g_adminRestartRect = { 0, 0, 0, 0 };
     g_adminAlwaysRect  = { 0, 0, 0, 0 };
     g_adminDismissRect = { 0, 0, 0, 0 };
-    if (!g_isElevated && !g_cfg.hideAdminHint)
+    if (drawAdmin)
     {
         int cardTop = g_browseRect.bottom + S(16);
-        int cardH = S(58);
+        int cardH = S(58) + adminTextH;
         RECT card{ S(20), cardTop, rightEdge, cardTop + cardH };
         if (card.right - card.left > S(220))
         {
@@ -2171,7 +2473,7 @@ static void DrawStart(HDC target, const RECT& rc)
             Fill(dc, RECT{ card.left, card.top, card.left + S(3), card.bottom }, g_pal.accent);
 
             int dismissSize = S(26);
-            int dismissY = card.top + (cardH - dismissSize) / 2;
+            int dismissY = card.top + S(6);
             g_adminDismissRect = RECT{ card.right - S(10) - dismissSize, dismissY,
                                        card.right - S(10), dismissY + dismissSize };
             if (g_adminDismissHover || g_startPressBtn == 4)
@@ -2201,24 +2503,18 @@ static void DrawStart(HDC target, const RECT& rc)
 
             int textL = card.left + S(15);
             int textR = std::max(textL, (int)(g_adminDismissRect.left - S(10)));
-            int line1Top = card.top + S(8);
-            int line1Bot = card.top + S(29);
-            int line2Top = card.top + S(30);
+            int titleTop = card.top + S(7);
+            int descTop = card.top + S(28);
+            int line2Top = descTop + adminTextH + S(2);
             int line2Bot = card.bottom - S(7);
 
             const wchar_t* titleTxt = T(L"start.admin_title");
             const wchar_t* descTxt  = T(L"start.admin_desc");
-            int titleW = MeasureStrW(dc, g_fontUIBold, titleTxt);
-            int titleR = std::min(textR, textL + titleW);
-            TextAt(dc, titleTxt, RECT{ textL, line1Top, titleR, line1Bot }, g_pal.text, g_fontUIBold,
+            TextAt(dc, titleTxt, RECT{ textL, titleTop, textR, descTop }, g_pal.text, g_fontUIBold,
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            int descL = titleR + S(10);
-            if (descL + S(24) < textR)
-            {
-                COLORREF descCol = g_pal.dark ? RGB(0xB4, 0xC6, 0xDC) : g_pal.textDim;
-                TextAt(dc, descTxt, RECT{ descL, line1Top, textR, line1Bot }, descCol, g_fontUI,
-                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            }
+            COLORREF descCol = g_pal.dark ? RGB(0xB4, 0xC6, 0xDC) : g_pal.textDim;
+            TextAt(dc, descTxt, RECT{ textL, descTop, textR, descTop + adminTextH }, descCol, g_fontUI,
+                   DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 
             auto drawLink = [&](const wchar_t* txt, RECT& outRect, int xStart, bool hover, bool press)
             {
@@ -2278,7 +2574,7 @@ static LRESULT CALLBACK StartProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
     {
-        case WM_CREATE: BuildDriveRows(); return 0;
+        case WM_CREATE: QueueDriveRefresh(GetParent(hwnd), 0x03FFFFFFu, USER_TIMER_MINIMUM); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT:
         {
@@ -2414,7 +2710,7 @@ static LRESULT CALLBACK StartProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (pressed == 4 && g_adminDismissRect.right > g_adminDismissRect.left && PtInRect(&g_adminDismissRect, pt))
                 {
                     g_cfg.hideAdminHint = true;
-                    g_cfg.Save();
+                    SaveGuiConfig();
                     g_adminRestartHover = false;
                     g_adminAlwaysHover = false;
                     g_adminDismissHover = false;
@@ -2493,48 +2789,58 @@ struct ToolDef
     int id;
     const wchar_t* textKey;
     const wchar_t* tipKey;
-    wchar_t glyph;      // icon-font codepoint, 0 = none
-    bool iconOnly;      // navigation group: icon without label
-    bool isLabel;       // static caption, not clickable
+    wchar_t glyph;
+    int group;
+    bool iconOnly = false;
 };
 
-static const ToolDef kTools[] = {
-    { CMD_NEW,            L"tb.new",          L"tb.new.tip",          0xE710, false, false },
-    { 0, nullptr, nullptr, 0, false, false },
-    { CMD_BACK,           L"tb.back",         L"tb.back.tip",         0xE72B, true , false },
-    { CMD_FWD,            L"tb.fwd",          L"tb.fwd.tip",          0xE72A, true , false },
-    { CMD_UP,             L"tb.up",           L"tb.up.tip",           0xE74A, true , false },
-    { CMD_HOME,           L"tb.home",         L"tb.home.tip",         0xE80F, true , false },
-    { 0, nullptr, nullptr, 0, false, false },
-    { CMD_REFRESH,        L"tb.refresh",      L"tb.refresh.tip",      0xE72C, true , false },
-    { 0, nullptr, nullptr, 0, false, false },
-    { CMD_FILTERBAR,      L"tb.filter",       L"tb.filter.tip",       0xE71C, false, false },
-    { 0,                  L"tb.detail",       nullptr,                0,      false, true  },
-    { CMD_DETAIL_MINUS,   L"tb.detail_minus", L"tb.detail_minus.tip", 0xE738, true , false },
-    { CMD_DETAIL_PLUS,    L"tb.detail_plus",  L"tb.detail_plus.tip",  0xE710, true , false },
-    { 0, nullptr, nullptr, 0, false, false },
-    { CMD_STYLE,          L"tb.style",        L"tb.style.tip",        0xE8FD, false, false },
-    { CMD_FREE,           L"tb.free",         L"tb.free.tip",         0xE9D9, false, false },
-    { CMD_UNKNOWN,        L"tb.unknown",      L"tb.unknown.tip",      0xE7BA, false, false },
-    { 0, nullptr, nullptr, 0, false, false },
-    { CMD_EXPORT,         L"tb.export",       L"tb.export.tip",       0xE74E, false, false },
-    { CMD_SNAPSHOT,       L"tb.snapshot",     L"tb.snapshot.tip",     0xE722, false, false },
+static constexpr ToolDef kTools[] = {
+    { CMD_NEW,          L"tb.new",          L"tb.new.tip",          0xE710, 0 },
+    { CMD_BACK,         L"tb.back",         L"tb.back.tip",         0xE72B, 1, true },
+    { CMD_FWD,          L"tb.fwd",          L"tb.fwd.tip",          0xE72A, 1, true },
+    { CMD_UP,           L"tb.up",           L"tb.up.tip",           0xE74A, 1, true },
+    { CMD_HOME,         L"tb.home",         L"tb.home.tip",         0xE80F, 1, true },
+    { CMD_REFRESH,      L"tb.refresh",      L"tb.refresh.tip",      0xE72C, 2, true },
+    { CMD_FILTERBAR,    L"tb.filter",       L"tb.filter.tip",       0xE71C, 3 },
+    { CMD_DETAIL_MINUS, L"tb.detail",       L"tb.detail_minus.tip", 0,      3 },
+    { CMD_STYLE,        L"tb.style",        L"tb.style.tip",        0xE8FD, 4 },
+    { CMD_FREE,         L"tb.free",         L"tb.free.tip",         0xE9D9, 4 },
+    { CMD_UNKNOWN,      L"tb.unknown",      L"tb.unknown.tip",      0xE7BA, 4 },
+    { CMD_EXPORT,       L"tb.export",       L"tb.export.tip",       0xE74E, 5 },
+    { CMD_SNAPSHOT,     L"tb.snapshot",     L"tb.snapshot.tip",     0xE722, 5 },
+    { CMD_LOG,          L"tb.log",          L"tb.log.tip",          0xE8A5, 6 },
+    { CMD_HELP,         L"tb.help",         L"tb.help.tip",         0xE897, 6 },
 };
 
-static const ToolDef kRightTools[] = {
-    { CMD_DARK,           L"tb.dark",         L"tb.dark.tip",         0xE793, false, false },
-    { CMD_CONFIG,         L"tb.config",       L"tb.config.tip",       0xE713, false, false },
-    { 0, nullptr, nullptr, 0, false, false },
-    { CMD_LOG,            L"tb.log",          L"tb.log.tip",          0xE8A5, false, false },
-    { CMD_HELP,           L"tb.help",         L"tb.help.tip",         0xE897, false, false },
-};
+static constexpr ToolDef kStopTool{ CMD_STOP, L"tb.stop", L"tb.stop.tip", 0xE71A, 2 };
+
+static void HideToolbarTip(HWND owner)
+{
+    KillTimer(owner, 10);
+    g_toolTipId = 0;
+    if (g_toolbarTip) ShowWindow(g_toolbarTip, SW_HIDE);
+}
+
+static void ArmToolbarTip(HWND owner, int id)
+{
+    HideToolbarTip(owner);
+    if (id && !g_toolbarOverflowOpen)
+    {
+        g_toolTipId = id;
+        SetTimer(owner, 10, 500, nullptr);
+    }
+}
 
 static void LayoutMain(HWND hwnd)
 {
     RECT rc;
     GetClientRect(hwnd, &rc);
     int tbH = S(40), tabH = S(30), stH = S(24);
+    HideToolbarTip(hwnd);
     g_rcToolbar = { 0, 0, rc.right, tbH };
+    if (g_settingsButton)
+        SetWindowPos(g_settingsButton, nullptr, rc.right - S(44), S(6), S(36), tbH - S(12),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
     g_rcTabs = { 0, tbH, rc.right, tbH + tabH };
     g_rcStatus = { 0, rc.bottom - stH, rc.right, rc.bottom };
     g_rcContent = { 0, tbH + tabH, rc.right, rc.bottom - stH };
@@ -2570,7 +2876,7 @@ static bool IsToolEnabled(int id)
         case CMD_STYLE:
         case CMD_FREE:
         case CMD_UNKNOWN:
-        case CMD_DARK:
+        case CMD_MORE:
         case CMD_CONFIG:
         case CMD_LOG:
         case CMD_HELP:         return true;
@@ -2607,221 +2913,327 @@ static COLORREF DisabledFg()
     return g_pal.textDisabled;
 }
 
+static void DrawToolbarButton(HDC dc, RECT r, int id, const wchar_t* label, wchar_t glyph,
+                              bool iconOnly, bool enabled, bool hot, bool pressed)
+{
+    const bool active = enabled && IsToolActive(id);
+    const bool stop = id == CMD_STOP;
+    if (stop)
+        FillFrame(dc, r, pressed ? g_pal.dangerPressed : hot ? g_pal.dangerHover : g_pal.dangerBg,
+                  g_pal.dangerBorder, true);
+    else if (active || pressed || hot)
+        FillFrame(dc, r, pressed ? g_pal.pressedBg : active
+                  ? (hot ? g_pal.accentTintHover : g_pal.accentTint) : g_pal.hoverBg,
+                  active ? g_pal.accentBorder : g_pal.border, true);
+
+    const COLORREF fg = !enabled ? DisabledFg() : stop ? g_pal.dangerText : g_pal.text;
+    const COLORREF iconFg = enabled && !stop && (active || hot) ? g_pal.accent : fg;
+    if (glyph)
+    {
+        RECT icon = r;
+        if (!iconOnly)
+        {
+            icon.left += S(8);
+            icon.right = icon.left + S(15);
+        }
+        TextAt(dc, std::wstring(1, glyph), icon, iconFg, g_fontIcon,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    if (!iconOnly || !glyph)
+    {
+        if (!iconOnly)
+        {
+            r.left += glyph ? S(8) + S(15) + S(5) : S(8);
+            r.right -= S(8);
+        }
+        TextAt(dc, label, r, fg, g_fontUI, (iconOnly ? DT_CENTER : DT_LEFT) |
+               DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+}
+
 static void DrawToolbar(HDC dc)
 {
+    using ss::i18n::T;
     Fill(dc, g_rcToolbar, g_pal.panelAlt);
     g_toolHits.clear();
+    g_overflowTools.clear();
 
-    static bool cachedLeftOk[64] = {};
-    static bool cachedRightOk[16] = {};
+    constexpr size_t count = _countof(kTools);
+    static bool glyphOk[count]{};
     static bool stopGlyphOk = false;
     if (!g_toolGlyphCacheValid)
     {
-        for (size_t gi = 0; gi < _countof(kTools) && gi < 64; ++gi)
-            cachedLeftOk[gi] = g_hasIconFont && kTools[gi].glyph && HasGlyph(kTools[gi].glyph, g_fontIcon);
-        for (size_t gi = 0; gi < _countof(kRightTools) && gi < 16; ++gi)
-            cachedRightOk[gi] = g_hasIconFont && kRightTools[gi].glyph && HasGlyph(kRightTools[gi].glyph, g_fontIcon);
-        stopGlyphOk = g_hasIconFont && HasGlyph(0xE71A, g_fontIcon);
+        for (size_t i = 0; i < count; ++i)
+            glyphOk[i] = g_hasIconFont && kTools[i].glyph && HasGlyph(kTools[i].glyph, g_fontIcon);
+        stopGlyphOk = g_hasIconFont && HasGlyph(kStopTool.glyph, g_fontIcon);
         g_toolGlyphCacheValid = true;
     }
 
-    ViewState* curV = g_showStart ? nullptr : CurrentView();
-    bool activeScanning = (curV != nullptr && curV->scanning);
-
-    const int btnGap = S(4);
-    const int sepSlot = S(14);
-    const int padXBase = S(8);
-    const int iconWBase = S(15);
-    const int iconGapBase = S(5);
-    const int y = g_rcToolbar.top + S(6);
-    const int h = g_rcToolbar.bottom - g_rcToolbar.top - S(12);
-    const int segCell = std::min(h, S(28));
-    const int segTop = y + (h - segCell) / 2;
-
-    auto measureGroup = [&](const ToolDef* list, size_t count, const bool* glyphOk, bool compact) -> int
+    const ViewState* view = g_showStart ? nullptr : CurrentView();
+    const int top = g_rcToolbar.top + S(6);
+    const int bottom = g_rcToolbar.bottom - S(6);
+    const int gap = S(4);
+    const int separator = S(10);
+    const int moreWidth = S(32);
+    const int cell = bottom - top;
+    const int valueWidth = S(24);
+    const int detailWidth = cell * 2 + valueWidth - 2;
+    const int detailCaption = MeasureStrW(dc, g_fontUI, T(L"tb.detail")) + S(8);
+    const int limit = std::max(S(8), (int)g_rcToolbar.right - S(52));
+    struct Item
     {
-        int w = 0;
-        for (size_t i = 0; i < count; ++i)
-        {
-            const auto& t = list[i];
-            if (!t.textKey) { w += sepSlot; continue; }
-            if (t.isLabel)
-            {
-                if (!compact) w += MeasureStrW(dc, g_fontUI, ss::i18n::T(t.textKey)) + S(10);
-                continue;
-            }
-            if (t.id == CMD_DETAIL_MINUS) { w += segCell + S(24); continue; }
-            if (t.id == CMD_DETAIL_PLUS)  { w += segCell + btnGap; continue; }
-            bool hasGlyph = glyphOk[i];
-            bool iconOnly = t.iconOnly || (compact && hasGlyph);
-            int textW = iconOnly ? 0 : MeasureStrW(dc, g_fontUI, ss::i18n::T(t.textKey));
-            int iconW = hasGlyph ? iconWBase : 0;
-            int gap = (hasGlyph && !iconOnly) ? iconGapBase : 0;
-            int contentW = iconOnly ? (hasGlyph ? iconW : MeasureStrW(dc, g_fontUI, ss::i18n::T(t.textKey))) : (iconW + gap + textW);
-            int padX = (compact && iconOnly) ? S(6) : padXBase;
-            w += contentW + padX * 2 + btnGap;
-        }
-        return std::max(0, w - btnGap);
+        const ToolDef* tool = nullptr;
+        const wchar_t* label = nullptr;
+        wchar_t glyph = 0;
+        int fullWidth = 0;
+        int compactWidth = 0;
+        bool compact = false;
+        bool visible = true;
     };
-
-    int leftFullW = measureGroup(kTools, _countof(kTools), cachedLeftOk, false);
-    int rightFullW = measureGroup(kRightTools, _countof(kRightTools), cachedRightOk, false);
-    int availW = g_rcToolbar.right - g_rcToolbar.left;
-    bool compactMode = (S(8) + leftFullW + sepSlot + rightFullW + S(8)) > availW;
-
-    auto drawGroup = [&](const ToolDef* list, size_t count, const bool* glyphOk, int startX) -> int
+    Item items[count];
+    for (size_t i = 0; i < count; ++i)
     {
-        int x = startX;
-        for (size_t idx = 0; idx < count; ++idx)
+        auto& item = items[i];
+        const bool stop = kTools[i].id == CMD_REFRESH && view && view->scanning;
+        item.tool = stop ? &kStopTool : &kTools[i];
+        item.label = T(item.tool->textKey);
+        item.glyph = (stop ? stopGlyphOk : glyphOk[i]) ? item.tool->glyph : 0;
+        const int textWidth = MeasureStrW(dc, g_fontUI, item.label);
+        if (item.tool->id == CMD_DETAIL_MINUS)
         {
-            const auto& t = list[idx];
-            if (!t.textKey)
-            {
-                int sx = x + sepSlot / 2 - 1;
-                RECT sep{ sx, y + S(4), sx + 1, y + h - S(4) };
-                Fill(dc, sep, g_pal.border);
-                x += sepSlot;
-                continue;
-            }
-
-            if (t.isLabel)
-            {
-                if (compactMode) continue;
-                const wchar_t* label = ss::i18n::T(t.textKey);
-                int lw = MeasureStrW(dc, g_fontUI, label);
-                RECT lr{ x + S(4), y, x + S(4) + lw, y + h };
-                bool detEnabled = IsToolEnabled(CMD_DETAIL_MINUS) || IsToolEnabled(CMD_DETAIL_PLUS);
-                TextAt(dc, label, lr, detEnabled ? g_pal.textDim : DisabledFg(), g_fontUI,
-                       DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                x = lr.right + S(6);
-                continue;
-            }
-
-            // Detail segmented control: [ − | N | + ]
-            if (t.id == CMD_DETAIL_MINUS || t.id == CMD_DETAIL_PLUS)
-            {
-                bool enabled = IsToolEnabled(t.id);
-                bool hot = enabled && (t.id == g_toolHoverId);
-                bool pressed = enabled && (t.id == g_toolPressId);
-                const wchar_t* label = ss::i18n::T(t.textKey);
-                RECT r{ x, segTop, x + segCell, segTop + segCell };
-
-                COLORREF bg = pressed ? g_pal.pressedBg
-                            : hot     ? g_pal.hoverBg
-                                      : g_pal.panel;
-                FillFrame(dc, r, bg, hot ? g_pal.accent : g_pal.border, true);
-                COLORREF fg = !enabled ? DisabledFg() : (hot ? g_pal.accent : g_pal.text);
-                TextAt(dc, label, r, fg, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                g_toolHits.push_back({ t.id, r, label, enabled });
-                x = r.right;
-
-                if (t.id == CMD_DETAIL_MINUS)
-                {
-                    RECT valRc{ x - 1, segTop, x + S(24), segTop + segCell };
-                    FillFrame(dc, valRc, g_pal.panelAlt, g_pal.border, true);
-                    std::wstring lvl = std::to_wstring(g_cfg.initialDetailLevel);
-                    bool anyDet = IsToolEnabled(CMD_DETAIL_MINUS) || IsToolEnabled(CMD_DETAIL_PLUS);
-                    TextAt(dc, lvl, valRc, anyDet ? g_pal.text : DisabledFg(), g_fontUI,
-                           DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    x = valRc.right - 1;
-                }
-                else
-                {
-                    x += btnGap;
-                }
-                continue;
-            }
-
-            // Refresh button dynamically becomes Stop while the active view is scanning
-            int effId = (t.id == CMD_REFRESH && activeScanning) ? CMD_STOP : t.id;
-            const wchar_t* label = (effId == CMD_STOP) ? ss::i18n::T(L"tb.stop") : ss::i18n::T(t.textKey);
-            wchar_t glyph = (effId == CMD_STOP) ? (wchar_t)0xE71A : t.glyph;
-            bool hasGlyph = (effId == CMD_STOP) ? stopGlyphOk : glyphOk[idx];
-            bool iconOnly = t.iconOnly || (compactMode && hasGlyph);
-
-            int textW = iconOnly ? 0 : MeasureStrW(dc, g_fontUI, label);
-            int iconW = hasGlyph ? iconWBase : 0;
-            int gap = (hasGlyph && !iconOnly) ? iconGapBase : 0;
-            int contentW = iconOnly ? (hasGlyph ? iconW : MeasureStrW(dc, g_fontUI, label)) : (iconW + gap + textW);
-            int padX = (compactMode && iconOnly) ? S(6) : padXBase;
-            RECT r{ x, y, x + contentW + padX * 2, y + h };
-
-            bool enabled = IsToolEnabled(effId);
-            bool active  = enabled && IsToolActive(effId);
-            bool hot     = enabled && (effId == g_toolHoverId);
-            bool pressed = enabled && (effId == g_toolPressId);
-            bool isStop  = (effId == CMD_STOP);
-
-            if (isStop)
-            {
-                COLORREF bg = pressed ? g_pal.dangerPressed
-                            : hot     ? g_pal.dangerHover
-                                      : g_pal.dangerBg;
-                FillFrame(dc, r, bg, g_pal.dangerBorder, true);
-            }
-            else if (active)
-            {
-                COLORREF bg = pressed ? g_pal.pressedBg
-                            : hot     ? g_pal.accentTintHover
-                                      : g_pal.accentTint;
-                FillFrame(dc, r, bg, g_pal.accentBorder, true);
-            }
-            else if (pressed)
-            {
-                FillFrame(dc, r, g_pal.pressedBg, g_pal.border, true);
-            }
-            else if (hot)
-            {
-                FillFrame(dc, r, g_pal.hoverBg, g_pal.border, true);
-            }
-
-            COLORREF iconFg = !enabled ? DisabledFg()
-                            : isStop   ? ((hot || pressed) ? (g_pal.dark ? RGB(255, 255, 255) : g_pal.dangerText) : g_pal.dangerText)
-                            : (active || hot) ? g_pal.accent : g_pal.text;
-            COLORREF textFg = !enabled ? DisabledFg()
-                            : isStop   ? ((hot || pressed) ? (g_pal.dark ? RGB(255, 255, 255) : g_pal.dangerText) : g_pal.dangerText)
-                            : active   ? (g_pal.dark ? RGB(0xDC, 0xEC, 0xFF) : RGB(0x12, 0x4B, 0xA6))
-                                       : g_pal.text;
-
-            int cx = r.left + padX;
-            if (hasGlyph)
-            {
-                HGDIOBJ oldIcon = SelectObject(dc, g_fontIcon);
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, iconFg);
-                RECT ir{ cx, r.top, cx + iconW, r.bottom };
-                wchar_t g2[2] = { glyph, 0 };
-                DrawTextW(dc, g2, 1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                SelectObject(dc, oldIcon);
-                cx += iconW + gap;
-            }
-            if (!iconOnly)
-            {
-                RECT tr{ cx, r.top, r.right - padX, r.bottom };
-                TextAt(dc, label, tr, textFg, g_fontUI, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            }
-            else if (!hasGlyph)
-            {
-                TextAt(dc, label, r, textFg, g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            }
-
-            g_toolHits.push_back({ effId, r, label, enabled });
-            x = r.right + btnGap;
+            item.fullWidth = detailWidth + detailCaption;
+            item.compactWidth = detailWidth;
         }
-        return x;
-    };
-
-    int leftEndX = drawGroup(kTools, _countof(kTools), cachedLeftOk, S(8));
-    int rightW = measureGroup(kRightTools, _countof(kRightTools), cachedRightOk, compactMode);
-    int rightStartX = g_rcToolbar.right - S(8) - rightW;
-    if (rightStartX < leftEndX + sepSlot)
-    {
-        int sx = leftEndX + sepSlot / 2 - 1;
-        Fill(dc, RECT{ sx, y + S(4), sx + 1, y + h - S(4) }, g_pal.border);
-        rightStartX = leftEndX + sepSlot;
+        else
+        {
+            item.fullWidth = S(16) + (item.glyph
+                ? S(15) + (item.tool->iconOnly ? 0 : S(5) + textWidth) : textWidth);
+            item.compactWidth = item.glyph ? S(29) : item.fullWidth;
+        }
     }
-    drawGroup(kRightTools, _countof(kRightTools), cachedRightOk, rightStartX);
+
+    bool overflow = false;
+    auto toolbarRight = [&] {
+        int x = S(8), group = -1;
+        for (const auto& item : items)
+        {
+            if (!item.visible) continue;
+            if (group != -1) x += item.tool->group == group ? gap : separator;
+            x += item.compact ? item.compactWidth : item.fullWidth;
+            group = item.tool->group;
+        }
+        return overflow ? x + (group == -1 ? 0 : gap) + moreWidth : x;
+    };
+    auto moveToMore = [&](int id) {
+        if (toolbarRight() <= limit) return;
+        for (auto& item : items)
+        {
+            if (item.tool->id != id) continue;
+            item.visible = false;
+            overflow = true;
+            break;
+        }
+    };
+    for (int id : { CMD_LOG, CMD_HELP, CMD_SNAPSHOT, CMD_EXPORT }) moveToMore(id);
+    for (int id : { CMD_UNKNOWN, CMD_FREE, CMD_STYLE, CMD_DETAIL_MINUS, CMD_NEW, CMD_FILTERBAR, CMD_STOP })
+    {
+        if (toolbarRight() <= limit) break;
+        for (auto& item : items)
+            if (item.tool->id == id) item.compact = true;
+    }
+    for (int id : { CMD_UNKNOWN, CMD_FREE, CMD_STYLE, CMD_DETAIL_MINUS, CMD_HOME,
+                    CMD_FWD, CMD_UP, CMD_BACK, CMD_REFRESH, CMD_FILTERBAR, CMD_NEW })
+        moveToMore(id);
+
+    int x = S(8), group = -1;
+    auto draw = [&](int id, RECT r, const wchar_t* label, const wchar_t* tip, wchar_t glyph, bool iconOnly) {
+        const bool enabled = IsToolEnabled(id);
+        DrawToolbarButton(dc, r, id, label, glyph, iconOnly, enabled,
+                          enabled && id == g_toolHoverId, enabled && id == g_toolPressId);
+        g_toolHits.push_back({ id, r, tip, enabled });
+    };
+    for (const auto& item : items)
+    {
+        const auto& tool = *item.tool;
+        if (!item.visible)
+        {
+            g_overflowTools.push_back(tool.id);
+            if (tool.id == CMD_DETAIL_MINUS) g_overflowTools.push_back(CMD_DETAIL_PLUS);
+            continue;
+        }
+        if (group != -1)
+        {
+            if (group == tool.group) x += gap;
+            else
+            {
+                const int line = x + separator / 2;
+                Fill(dc, RECT{ line, top + S(4), line + 1, bottom - S(4) }, g_pal.border);
+                x += separator;
+            }
+        }
+        group = tool.group;
+        const int width = item.compact ? item.compactWidth : item.fullWidth;
+        RECT r{ x, top, x + width, bottom };
+        x = r.right;
+
+        if (tool.id == CMD_DETAIL_MINUS)
+        {
+            const bool enabled = IsToolEnabled(CMD_DETAIL_MINUS) || IsToolEnabled(CMD_DETAIL_PLUS);
+            if (!item.compact)
+            {
+                RECT caption = r;
+                caption.right = caption.left + detailCaption;
+                TextAt(dc, item.label, caption, enabled ? g_pal.textDim : DisabledFg(), g_fontUI);
+                r.left = caption.right;
+            }
+            RECT minus{ r.left, top, r.left + cell, bottom };
+            RECT value{ minus.right - 1, top, minus.right - 1 + valueWidth, bottom };
+            RECT plus{ value.right - 1, top, r.right, bottom };
+            FillFrame(dc, minus, g_pal.panel, g_pal.border, true);
+            FillFrame(dc, plus, g_pal.panel, g_pal.border, true);
+            FillFrame(dc, value, g_pal.panelAlt, g_pal.border, true);
+            TextAt(dc, std::to_wstring(g_cfg.initialDetailLevel), value,
+                   enabled ? g_pal.text : DisabledFg(), g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            // The shared frame belongs to the value cell. Each step has its own hit region.
+            --minus.right;
+            ++plus.left;
+            draw(CMD_DETAIL_MINUS, minus, T(L"tb.detail_minus"), tool.tipKey, 0, true);
+            draw(CMD_DETAIL_PLUS, plus, T(L"tb.detail_plus"), L"tb.detail_plus.tip", 0, true);
+            continue;
+        }
+        draw(tool.id, r, item.label, tool.tipKey, item.glyph, tool.iconOnly || (item.compact && item.glyph));
+    }
+    if (overflow)
+    {
+        if (group != -1) x += gap;
+        draw(CMD_MORE, RECT{ x, top, std::min(x + moreWidth, limit), bottom },
+             L"⋯", L"tb.more", 0, true);
+    }
+    if (!g_settingsButton)
+    {
+        const int right = g_rcToolbar.right - S(8);
+        draw(CMD_CONFIG, RECT{ right - S(36), top, right, bottom }, L"⚙", L"tb.config.tip", 0, true);
+    }
     Frame(dc, RECT{ 0, g_rcToolbar.bottom - 1, g_rcToolbar.right, g_rcToolbar.bottom }, g_pal.border);
+}
+
+static LRESULT CALLBACK ToolbarTipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+    if (msg != WM_PAINT) return DefWindowProcW(hwnd, msg, wp, lp);
+    PAINTSTRUCT ps{};
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT r{};
+    GetClientRect(hwnd, &r);
+    FillFrame(dc, r, g_pal.panel, g_pal.borderStrong, true);
+    InflateRect(&r, -S(10), -S(6));
+    const wchar_t* key = g_toolTipId == CMD_CONFIG ? L"tb.config.tip" : nullptr;
+    for (const auto& hit : g_toolHits)
+        if (hit.id == g_toolTipId) key = hit.tipKey;
+    if (key) TextAt(dc, ss::i18n::T(key), r, g_pal.text, g_fontUI, DT_WORDBREAK | DT_NOPREFIX);
+    EndPaint(hwnd, &ps);
+    return 0;
+}
+
+static void ShowToolbarTip(HWND owner)
+{
+    KillTimer(owner, 10);
+    if (!IsWindowEnabled(owner) || GetCapture()) return;
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    const HWND hovered = WindowFromPoint(cursor);
+    RECT anchor{};
+    const wchar_t* key = nullptr;
+    if (g_toolTipId == CMD_CONFIG && g_settingsButton)
+    {
+        GetWindowRect(g_settingsButton, &anchor);
+        if (hovered == g_settingsButton ||
+            (GetForegroundWindow() == owner && GetFocus() == g_settingsButton)) key = L"tb.config.tip";
+    }
+    else
+    {
+        if (hovered != owner) return;
+        POINT local = cursor;
+        ScreenToClient(owner, &local);
+        for (const auto& hit : g_toolHits)
+        {
+            if (hit.id != g_toolTipId || !PtInRect(&hit.rect, local)) continue;
+            anchor = hit.rect;
+            MapWindowPoints(owner, nullptr, reinterpret_cast<POINT*>(&anchor), 2);
+            key = hit.tipKey;
+            break;
+        }
+    }
+    if (!key) return;
+    MONITORINFO monitor{ sizeof(monitor) };
+    if (!GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+    HDC dc = GetDC(owner);
+    if (!dc) return;
+    HGDIOBJ previous = SelectObject(dc, g_fontUI);
+    RECT text{ 0, 0, std::max(1L, std::min((LONG)S(315), monitor.rcWork.right - monitor.rcWork.left - S(20))), 0 };
+    DrawTextW(dc, ss::i18n::T(key), -1, &text, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    SelectObject(dc, previous);
+    ReleaseDC(owner, dc);
+
+    if (!g_toolbarTip)
+        g_toolbarTip = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            kToolbarTipClass, L"", WS_POPUP, 0, 0, 0, 0, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_toolbarTip) return;
+    const int w = text.right + 2 * S(10) + S(1);
+    const int h = text.bottom + 2 * S(6);
+    const int x = std::clamp<int>(anchor.left + (anchor.right - anchor.left - w) / 2, monitor.rcWork.left,
+                                  std::max<int>(monitor.rcWork.left, monitor.rcWork.right - w));
+    const int below = anchor.bottom + S(5);
+    const int y = below + h <= monitor.rcWork.bottom ? below : std::max<int>(monitor.rcWork.top, anchor.top - h - S(5));
+    SetWindowPos(g_toolbarTip, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_toolbarTip, nullptr, FALSE);
+}
+
+static LRESULT CALLBACK SettingsButtonProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
+{
+    HWND owner = GetParent(hwnd);
+    switch (msg)
+    {
+        case WM_MOUSEMOVE:
+            if (g_toolHoverId != CMD_CONFIG)
+            {
+                TRACKMOUSEEVENT leave{ sizeof(leave), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&leave);
+                g_toolHoverId = CMD_CONFIG;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                ArmToolbarTip(owner, CMD_CONFIG);
+            }
+            break;
+        case WM_MOUSELEAVE:
+            if (g_toolHoverId == CMD_CONFIG) g_toolHoverId = 0;
+            if (g_toolTipId == CMD_CONFIG) HideToolbarTip(owner);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case WM_SETFOCUS:
+            if (!(GetKeyState(VK_LBUTTON) & 0x8000)) ArmToolbarTip(owner, CMD_CONFIG);
+            break;
+        case WM_LBUTTONDOWN:
+        case WM_KILLFOCUS:
+            HideToolbarTip(owner);
+            break;
+        case WM_KEYDOWN:
+            if (wp == VK_F6 || wp == VK_ESCAPE)
+            {
+                const ViewState* view = g_showStart ? nullptr : CurrentView();
+                SetFocus(view ? view->hwnd : owner);
+                return 0;
+            }
+            if (wp == VK_RETURN)
+            {
+                DoCommand(CMD_CONFIG);
+                return 0;
+            }
+            break;
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(hwnd, SettingsButtonProc, 1);
+            break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
 static std::wstring TabShortName(const std::wstring& pathOrTitle)
@@ -2940,25 +3352,6 @@ static void DrawStatus(HDC dc)
     {
         left = v->status;
     }
-    else if (g_toolHoverId != 0)
-    {
-        if (g_toolHoverId == CMD_STOP)
-            left = T(L"tb.stop.tip");
-        else
-        {
-            for (const auto& t : kTools)
-            {
-                if (t.id == g_toolHoverId && t.tipKey) { left = T(t.tipKey); break; }
-            }
-            if (left.empty())
-            {
-                for (const auto& t : kRightTools)
-                {
-                    if (t.id == g_toolHoverId && t.tipKey) { left = T(t.tipKey); break; }
-                }
-            }
-        }
-    }
     else if (g_tabHoverIdx > 0)
     {
         left = TabFullPath(g_tabHoverIdx);
@@ -2971,7 +3364,7 @@ static void DrawStatus(HDC dc)
     if (left.empty())
     {
         if (g_showStart) left = T(L"status.ready");
-        else if (v) left = v->status;
+        else if (v) left = v->liveStale ? T(L"status.live_stale") : v->status;
     }
 
     std::wstring right;
@@ -3582,6 +3975,61 @@ static void ShowLogWindow(HWND owner)
 
 
 // ---------------------------------------------------------------- shell context menu
+static bool NeedsLaunchConfirmation(const std::wstring& path)
+{
+    // Include items whose default Shell action can run code or modify the system.
+    static constexpr std::wstring_view extensions[] = {
+        L".exe", L".com", L".scr", L".bat", L".cmd", L".ps1", L".psm1",
+        L".vbs", L".vbe", L".js", L".jse", L".ws", L".wsf", L".wsh", L".hta",
+        L".lnk", L".url", L".pif", L".cpl", L".msc", L".reg", L".msi", L".msp",
+        L".application", L".appref-ms", L".msix", L".msixbundle", L".appx", L".appxbundle"
+    };
+    const auto last = path.find_last_not_of(L" .");
+    const auto dot = path.rfind(L'.', last);
+    const auto slash = path.find_last_of(L"\\/");
+    if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash))
+    {
+        const std::wstring extension = Lowercase(path.substr(dot, last - dot + 1));
+        if (std::find(std::begin(extensions), std::end(extensions), extension) != std::end(extensions))
+            return true;
+    }
+    DWORD binaryType = 0;
+    return GetBinaryTypeW(path.c_str(), &binaryType);
+}
+
+static void OpenScannedFile(HWND owner, const std::wstring& path)
+{
+    using ss::i18n::T;
+    const std::wstring filePath = ToLongPath(path);
+    const DWORD attrs = GetFileAttributesW(filePath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
+    {
+        ShowStatusNotice(T(L"view.open_file_unavailable"));
+        return;
+    }
+    if (NeedsLaunchConfirmation(filePath))
+    {
+        std::wstring question = T(g_isElevated ? L"view.open_file_confirm_elevated" : L"view.open_file_confirm");
+        question += L"\n\n" + path;
+        if (MessageBoxW(owner, question.c_str(), T(L"view.open_file_title"),
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES)
+            return;
+    }
+    SHELLEXECUTEINFOW launch{};
+    launch.cbSize = sizeof(launch);
+    launch.fMask = SEE_MASK_FLAG_NO_UI;
+    launch.hwnd = owner;
+    launch.lpVerb = L"open";
+    launch.lpFile = path.c_str();
+    launch.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&launch) && GetLastError() != ERROR_CANCELLED)
+    {
+        const std::wstring message = T(L"view.open_file_failed");
+        ShowStatusNotice(message);
+        LogLine(message + L" " + path);
+    }
+}
+
 // The original shows the *system* shell menu for the right-clicked element; do the same
 // instead of a hand-rolled popup.
 static void ShowShellContextMenu(HWND owner, const std::wstring& path, POINT screenPt)
@@ -3937,6 +4385,11 @@ static void ShowView(int index)
         if (g_views[i]->hwnd) ShowWindow(g_views[i]->hwnd, (!g_showStart && i == index) ? SW_SHOW : SW_HIDE);
     g_activeView = index;
     LayoutMain(g_main);
+    if (index >= 0 && index < (int)g_views.size() && g_views[index]->layoutRevision != g_layoutRevision)
+    {
+        RelayoutView(g_views[index].get());
+        InvalidateRect(g_views[index]->hwnd, nullptr, FALSE);
+    }
     if (g_showStart && g_start)
         SetFocus(g_start);
     else if (index >= 0 && index < (int)g_views.size() && g_views[index]->hwnd)
@@ -4086,16 +4539,43 @@ static void CopyTextToClipboard(HWND owner, const std::wstring& text)
 
 static void DoCommand(int cmd)
 {
+    if (g_main) HideToolbarTip(g_main);
     ViewState* v = g_showStart ? nullptr : CurrentView();
     switch (cmd)
     {
+        case CMD_MORE:
+        {
+            const auto button = std::find_if(g_toolHits.begin(), g_toolHits.end(),
+                                             [](const ToolHit& hit) { return hit.id == CMD_MORE; });
+            if (button == g_toolHits.end()) break;
+            POINT anchor{ button->rect.left, button->rect.bottom + S(4) };
+            ClientToScreen(g_main, &anchor);
+            std::vector<PopupMenuItem> entries;
+            for (int id : g_overflowTools)
+            {
+                const wchar_t* key = nullptr;
+                if (id == CMD_DETAIL_MINUS) key = L"tb.detail_less";
+                else if (id == CMD_DETAIL_PLUS) key = L"tb.detail_more";
+                else
+                {
+                    for (const auto& tool : kTools)
+                        if (id == tool.id) key = tool.textKey;
+                }
+                if (key) entries.push_back({ id, ss::i18n::T(key), {}, false,
+                                             IsToolActive(id), IsToolEnabled(id) });
+            }
+            g_toolbarOverflowOpen = true;
+            const int chosen = TrackCustomPopupMenu(g_main, entries, anchor, nullptr, -1, nullptr);
+            g_toolbarOverflowOpen = false;
+            if (chosen && IsToolEnabled(chosen)) DoCommand(chosen);
+            break;
+        }
         case CMD_NEW:
             ShowView(-1);
             if (!g_start)
             {
                 g_start = CreateWindowExW(0, kStartClass, L"", WS_CHILD | WS_VISIBLE, 0, 0, 100, 100,
                                           g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
-                BuildDriveRows();
             }
             LayoutMain(g_main);
             ShowView(-1);
@@ -4259,6 +4739,7 @@ static void DoCommand(int cmd)
             if (g_cfg.initialDetailLevel < 15)
             {
                 g_cfg.initialDetailLevel = std::min(15, g_cfg.initialDetailLevel + 1);
+                ++g_layoutRevision;
                 if (v) RelayoutView(v);
                 RefreshMain();
                 LogLine(std::wstring(ss::i18n::T(L"log.detail_level")) + std::to_wstring(g_cfg.initialDetailLevel));
@@ -4268,6 +4749,7 @@ static void DoCommand(int cmd)
             if (g_cfg.initialDetailLevel > 1)
             {
                 g_cfg.initialDetailLevel = std::max(1, g_cfg.initialDetailLevel - 1);
+                ++g_layoutRevision;
                 if (v) RelayoutView(v);
                 RefreshMain();
                 LogLine(std::wstring(ss::i18n::T(L"log.detail_level")) + std::to_wstring(g_cfg.initialDetailLevel));
@@ -4281,26 +4763,22 @@ static void DoCommand(int cmd)
             break;
         case CMD_FREE:
             g_cfg.showFreeSpace = !g_cfg.showFreeSpace;
+            ++g_layoutRevision;
             if (v) RelayoutView(v);
             RefreshMain();
             break;
         case CMD_UNKNOWN:
             g_cfg.showUnknownSpace = !g_cfg.showUnknownSpace;
+            ++g_layoutRevision;
             if (v) RelayoutView(v);
             RefreshMain();
             break;
-        case CMD_DARK:
-            g_cfg.followSystemTheme = false;
-            g_cfg.darkMode = !g_pal.dark;
-            ApplyEffectiveTheme();
-            break;
         case CMD_LOG: ShowLogWindow(g_main); break;
-        case CMD_HELP:        ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::QuickStart, g_dpi, g_pal.dark, g_cfg.path); break;
-        case CMD_HELP_FILTER: ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::Filter,     g_dpi, g_pal.dark, g_cfg.path); break;
-        case CMD_HELP_TAG:    ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::Filter,     g_dpi, g_pal.dark, g_cfg.path); break;
-        case CMD_HELP_CLI:    ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::Cli,        g_dpi, g_pal.dark, g_cfg.path); break;
-        case CMD_HELP_MCP:    ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::Mcp,        g_dpi, g_pal.dark, g_cfg.path); break;
-        case CMD_ABOUT:       ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::About,      g_dpi, g_pal.dark, g_cfg.path); break;
+        case CMD_HELP:        ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::QuickStart, g_dpi, g_pal.dark); break;
+        case CMD_HELP_FILTER: ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::Filter,     g_dpi, g_pal.dark); break;
+        case CMD_HELP_TAG:    ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::Filter,     g_dpi, g_pal.dark); break;
+        case CMD_HELP_CLI:    ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::Cli,        g_dpi, g_pal.dark); break;
+        case CMD_HELP_MCP:    ss::ui::ShowHelpDialog(g_main, ss::ui::HelpTab::Mcp,        g_dpi, g_pal.dark); break;
         case CMD_TAG1: case CMD_TAG2: case CMD_TAG3: case CMD_TAG4:
             if (v && !v->scanning)
             {
@@ -4353,9 +4831,32 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_CREATE:
         {
             g_main = hwnd;
+            g_settingsButton = CreateWindowExW(0, WC_BUTTONW, ss::i18n::T(L"tb.config"),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(CMD_CONFIG)), GetModuleHandleW(nullptr), nullptr);
+            if (g_settingsButton) SetWindowSubclass(g_settingsButton, SettingsButtonProc, 1, 0);
             SetTimer(hwnd, 9, 400, nullptr);
             return 0;
         }
+        case WM_DRAWITEM:
+        {
+            const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+            if (!item || item->CtlID != CMD_CONFIG) break;
+            Fill(item->hDC, item->rcItem, g_pal.panelAlt);
+            const wchar_t glyph = g_hasIconFont && HasGlyph(0xE713, g_fontIcon) ? 0xE713 : 0;
+            DrawToolbarButton(item->hDC, item->rcItem, CMD_CONFIG, L"⚙", glyph, true, true,
+                              g_toolHoverId == CMD_CONFIG, (item->itemState & ODS_SELECTED) != 0);
+            if ((item->itemState & ODS_FOCUS) && !(item->itemState & ODS_NOFOCUSRECT))
+                Frame(item->hDC, item->rcItem, g_pal.accent);
+            return TRUE;
+        }
+        case WM_MOVE:
+        case WM_CANCELMODE:
+            HideToolbarTip(hwnd);
+            break;
+        case WM_ACTIVATEAPP:
+            if (!wp) HideToolbarTip(hwnd);
+            break;
         case WM_SIZE:
             LayoutMain(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -4395,9 +4896,12 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             DoCommand(LOWORD(wp));
             return 0;
         case WM_TIMER:
+            if (wp == kDriveRefreshTimer) { UpdateDriveRows(hwnd); return 0; }
+            if (wp == 10) { ShowToolbarTip(hwnd); return 0; }
             if (wp == 9)
             {
                 std::erase_if(g_closedJobs, [](const auto& job) { return job->Ready(); });
+                for (const auto& view : g_views) ReconcileLiveView(view.get());
                 RECT crc;
                 if (GetClientRect(hwnd, &crc) &&
                     (crc.right != g_lastClientW || crc.bottom != g_lastClientH))
@@ -4412,6 +4916,17 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     InvalidateRect(hwnd, &g_rcStatus, FALSE);
                 }
                 return 0;
+            }
+            break;
+        case WM_DEVICECHANGE:
+            if ((wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE) && lp)
+            {
+                const auto* header = reinterpret_cast<const DEV_BROADCAST_HDR*>(lp);
+                if (header->dbch_devicetype == DBT_DEVTYP_VOLUME && header->dbch_size >= sizeof(DEV_BROADCAST_VOLUME))
+                {
+                    const auto* volume = reinterpret_cast<const DEV_BROADCAST_VOLUME*>(lp);
+                    if (volume->dbcv_unitmask) QueueDriveRefresh(hwnd, volume->dbcv_unitmask, 160);
+                }
             }
             break;
         case WM_SETTINGCHANGE:
@@ -4457,6 +4972,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         case WM_LBUTTONDOWN:
         {
+            HideToolbarTip(hwnd);
             POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             for (const auto& t : g_toolHits)
             {
@@ -4587,8 +5103,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (nextHover != g_toolHoverId)
             {
                 g_toolHoverId = nextHover;
+                ArmToolbarTip(hwnd, nextHover);
                 InvalidateRect(hwnd, &g_rcToolbar, FALSE);
-                InvalidateRect(hwnd, &g_rcStatus, FALSE);
             }
             if (nextTabHover != g_tabHoverIdx || nextTabClose != g_tabHoverClose)
             {
@@ -4601,12 +5117,16 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         case WM_MOUSELEAVE:
             g_mainTrackMouse = false;
-            if (g_toolHoverId != 0 || g_tabHoverIdx != -1)
+            if (g_toolHoverId != CMD_CONFIG || !g_settingsButton)
             {
                 g_toolHoverId = 0;
+                HideToolbarTip(hwnd);
+                InvalidateRect(hwnd, &g_rcToolbar, FALSE);
+            }
+            if (g_tabHoverIdx != -1)
+            {
                 g_tabHoverIdx = -1;
                 g_tabHoverClose = false;
-                InvalidateRect(hwnd, &g_rcToolbar, FALSE);
                 InvalidateRect(hwnd, &g_rcTabs, FALSE);
                 InvalidateRect(hwnd, &g_rcStatus, FALSE);
             }
@@ -4616,7 +5136,6 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int newDpi = HIWORD(wp);
             g_dpi = newDpi > 0 ? newDpi : 96;
             RebuildFonts();
-            BuildDriveRows();
             for (auto& vp : g_views)
             {
                 if (vp->editFilter) SendMessageW(vp->editFilter, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
@@ -4637,6 +5156,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (wp == VK_LEFT)  { DoCommand(CMD_BACK); return 0; }
                 if (wp == VK_RIGHT) { DoCommand(CMD_FWD);  return 0; }
                 if (wp == VK_UP)    { DoCommand(CMD_UP);   return 0; }
+                if (wp == VK_DOWN && !g_overflowTools.empty()) { DoCommand(CMD_MORE); return 0; }
             }
             break;
         }
@@ -4680,7 +5200,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
             }
             if (wp == VK_F5) { DoCommand(CMD_REFRESH); return 0; }
-            if (wp == VK_F1) { DoCommand(CMD_HELP_FILTER); return 0; }
+            if (wp == VK_F1) { DoCommand(CMD_HELP); return 0; }
+            if (wp == VK_F6 && g_settingsButton) { SetFocus(g_settingsButton); return 0; }
             if (wp == VK_BACK) { DoCommand(shift ? CMD_FWD : CMD_BACK); return 0; }
             if (wp == VK_ESCAPE)
             {
@@ -4716,6 +5237,12 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, 9);
+            KillTimer(hwnd, kDriveRefreshTimer);
+            g_driveRefresh.reset();
+            HideToolbarTip(hwnd);
+            if (g_toolbarTip) DestroyWindow(g_toolbarTip);
+            g_toolbarTip = nullptr;
+            g_settingsButton = nullptr;
             g_start = nullptr;
             g_main = nullptr;
             PostQuitMessage(0);
@@ -4861,6 +5388,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     if (slash != std::wstring::npos) exeDir = exeDir.substr(0, slash);
     std::wstring newCfgPath = exeDir.empty() ? L"NeoSnifferConfig.xml" : (exeDir + L"\\NeoSnifferConfig.xml");
     std::wstring legacyCfgPath = exeDir.empty() ? L"SpaceSnifferConfig.xml" : (exeDir + L"\\SpaceSnifferConfig.xml");
+    g_configFile = ReadConfigFileState(newCfgPath);
     if (!g_cfg.Load(newCfgPath))
     {
         g_cfg.Load(legacyCfgPath);
@@ -4868,7 +5396,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     }
     g_treemapDirect2D = g_cfg.treemapDirect2D;
     // first run (or migrated from legacy config): persist to NeoSnifferConfig.xml
-    if (GetFileAttributesW(g_cfg.path.c_str()) == INVALID_FILE_ATTRIBUTES) g_cfg.Save();
+    if (!g_configFile.exists) SaveGuiConfig();
 
     g_isElevated = IsProcessElevated();
     bool startupRunasFailed = false;
@@ -4930,6 +5458,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     wc.hbrBackground = nullptr;
     RegisterClassExW(&wc);
 
+    wc.lpfnWndProc = ToolbarTipProc;
+    wc.lpszClassName = kToolbarTipClass;
+    RegisterClassExW(&wc);
+
     wc.hIcon = hIconBig;
     wc.hIconSm = hIconSm;
     wc.lpfnWndProc = LogProc;
@@ -4968,7 +5500,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
 
     // start page
     g_start = CreateWindowExW(0, kStartClass, L"", WS_CHILD | WS_VISIBLE, 0, 0, 100, 100, main, nullptr, inst, nullptr);
-    BuildDriveRows();
     LayoutMain(main);
     ShowView(-1);
     LogLine(ss::i18n::T(L"log.started"));
@@ -5017,7 +5548,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
         else if (a == L"autoclose") autoClose = true;
         else if (a == L"help" || a == L"/?" || a == L"-h")
         {
-            ss::ui::ShowHelpDialog(main, ss::ui::HelpTab::Cli, g_dpi, g_pal.dark, g_cfg.path);
+            ss::ui::ShowHelpDialog(main, ss::ui::HelpTab::Cli, g_dpi, g_pal.dark);
         }
         else if (!a.empty() && a[0] != L'-' && a[0] != L'/')
         {
@@ -5077,7 +5608,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     }
     for (auto& v : g_views) RetireScanJob(v.get());
     g_views.clear();
-    g_cfg.Save();
+    SaveGuiConfig();
     CleanupGlobalGdi();
     if (oleInited) OleUninitialize();
     // Windows have closed. Let any remaining synchronous filesystem calls unwind.

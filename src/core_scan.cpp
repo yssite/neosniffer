@@ -6,7 +6,9 @@
 #include <ctime>
 #include <cwctype>
 #include <memory>
+#include <map>
 #include <new>
+#include <string_view>
 #include <vector>
 
 namespace ss {
@@ -251,6 +253,91 @@ void Tree::ApplyGroups(const FileClasses& fc)
     }
 }
 
+bool Tree::Attached(uint32_t node) const
+{
+    while (Valid(node) && nodes[node].kind != (uint8_t)Kind::Detached)
+    {
+        if (node == root) return true;
+        node = nodes[node].parent;
+    }
+    return false;
+}
+
+Tree::Removed Tree::Prune(const std::vector<std::wstring>& relativePaths, bool dropEmptyFolders)
+{
+    struct Changes
+    {
+        bool removed = false;
+        std::map<std::wstring_view, Changes> children;
+    } changes;
+    for (std::wstring_view path : relativePaths)
+    {
+        if (path.empty()) continue;
+        auto* branch = &changes;
+        for (;;)
+        {
+            const size_t sep = path.find(L'\\');
+            branch = &branch->children[path.substr(0, sep)];
+            if (branch->removed || sep == path.npos) break;
+            path.remove_prefix(sep + 1);
+        }
+        branch->removed = true;
+        branch->children.clear();
+    }
+
+    Removed removed;
+    const auto count = [&](uint32_t index)
+    {
+        for (uint32_t n = index;;)
+        {
+            const Node& child = nodes[n];
+            removed.files += child.IsFile();
+            removed.folders += child.IsFolder();
+            if (Valid(child.firstChild)) { n = child.firstChild; continue; }
+            while (n != index && !Valid(nodes[n].nextSibling))
+                n = nodes[n].parent;
+            if (n == index) break;
+            n = nodes[n].nextSibling;
+        }
+    };
+    const auto visit = [&](auto&& self, uint32_t index, const Changes& branches) -> void
+    {
+        Node& node = nodes[index];
+        int64_t size = 0, disk = 0;
+        for (uint32_t* link = &node.firstChild; Valid(*link);)
+        {
+            const uint32_t child = *link;
+            Node& entry = nodes[child];
+            if (!entry.IsVirtual())
+            {
+                const auto target = branches.children.find(
+                    std::wstring_view(names.data() + entry.nameOff, entry.nameLen));
+                if (target != branches.children.end())
+                {
+                    if (!target->second.removed && entry.IsFolder())
+                        self(self, child, target->second);
+                    if (target->second.removed ||
+                        (dropEmptyFolders && entry.IsFolder() && !Valid(entry.firstChild)))
+                    {
+                        count(child);
+                        *link = entry.nextSibling;
+                        entry.kind = (uint8_t)Kind::Detached;
+                        entry.nextSibling = kNone;
+                        continue;
+                    }
+                }
+                size += std::clamp(entry.size, int64_t{0}, INT64_MAX - size);
+                disk += std::clamp(entry.disk, int64_t{0}, INT64_MAX - disk);
+            }
+            link = &entry.nextSibling;
+        }
+        node.size = size;
+        node.disk = disk;
+    };
+    if (Valid(root) && !changes.children.empty()) visit(visit, root, changes);
+    return removed;
+}
+
 // ============================================================ path helpers
 // P0-5: unified extended-length path helper for >MAX_PATH and UNC targets.
 std::wstring ToLongPath(const std::wstring& p)
@@ -299,6 +386,7 @@ wchar_t ExtractDriveLetter(const std::wstring& p)
     if (s.size() >= 2 && iswalpha(s[0]) && s[1] == L':') return s[0];
     return 0;
 }
+} // namespace
 
 bool IsWholeVolumePath(const std::wstring& p)
 {
@@ -308,7 +396,6 @@ bool IsWholeVolumePath(const std::wstring& p)
     if (s.size() == 3 && iswalpha(s[0]) && s[1] == L':' && s[2] == L'\\') return true;
     return false;
 }
-} // namespace
 
 // ============================================================ volume
 VolumeInfo QueryVolume(const std::wstring& path)
@@ -1519,6 +1606,11 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
     // Align total MFT byte budget to whole FILE records (also preserves sector alignment).
     mftBytes = (mftBytes / recSize) * recSize;
     if (mftBytes <= 0) { CloseHandle(h); return false; }
+    if (prog)
+    {
+        InterlockedExchange64(&prog->mftBytesTotal, mftBytes);
+        prog->SetStage(ScanProgress::Stage::ReadingMft);
+    }
 
     const size_t estRecords = (size_t)std::min<int64_t>(mftBytes / recSize + 16, 16LL * 1024 * 1024);
     std::vector<MftEntry> entries;
@@ -1666,6 +1758,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
         size_t rem = (size_t)(totalSkip % recSize);
         if (rem > 0) carry.assign(rem, 0);
         left -= skipBytes;
+        if (prog) InterlockedExchange64(&prog->mftBytesDone, mftBytes - left);
     };
 
     for (const auto& run : runs)
@@ -1728,10 +1821,12 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
 
             runOff += want;
             left -= want;
+            if (prog) InterlockedExchange64(&prog->mftBytesDone, mftBytes - left);
         }
     }
 
     if (entries.empty()) { CloseHandle(h); return false; }
+    if (prog) prog->SetStage(ScanProgress::Stage::BuildingTree);
 
     // Index base records by 48-bit record number.
     const uint64_t mask = 0xFFFFFFFFFFFFull;
@@ -2094,15 +2189,19 @@ bool ScanPath(const std::wstring& path, const ScanOptions& opt, Tree& out,
             out.Clear();
             if (progress)
             {
-                InterlockedExchange64(&progress->files, 0);
-                InterlockedExchange64(&progress->dirs, 0);
-                InterlockedExchange64(&progress->bytes, 0);
                 if (progress->message[0] == 0)
                     wcsncpy_s(progress->message, _countof(progress->message), L"MFT 结果不完整，改用目录枚举", _TRUNCATE);
             }
         }
     }
     if (opt.mode == ScanOptions::Mft || (progress && progress->CancellationRequested())) return false;
+    if (progress)
+    {
+        InterlockedExchange64(&progress->files, 0);
+        InterlockedExchange64(&progress->dirs, 0);
+        InterlockedExchange64(&progress->bytes, 0);
+        progress->SetStage(ScanProgress::Stage::Enumerating);
+    }
     return ScanFast(path, opt, out, progress);
 }
 

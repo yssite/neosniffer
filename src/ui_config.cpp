@@ -5,8 +5,8 @@
 //   1. Layout & Theme Layer   : DPI scaling, dark/light color tokens, window /
 //                               sidebar / content / row / table / footer rects.
 //   2. Control & State Layer  : C++20 config field adapters, tab/row schemas,
-//                               hit-testing, slider/scrollbar capture, inline
-//                               WM_CHAR cell editor, modal dialog loop.
+//                               hit-testing, slider/scrollbar capture, native
+//                               inline cell editor, modal dialog loop.
 //   3. Render Layer           : Offscreen double-buffered GDI (1px hairlines,
 //                               ClearType text) + lightweight SSAA checkbox
 //                               tick via AlphaBlend (zero GDI+ dependency).
@@ -15,11 +15,13 @@
 // ============================================================================
 
 #include "ui_config.h"
+#include "ui_help.h"
 #include "i18n.h"
 
 #include <windowsx.h>
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <array>
@@ -435,6 +437,7 @@ struct LayoutMetrics {
 };
 
 struct TableLayout {
+    RECT descriptionRect{};
     RECT toolbarRect{};
     RECT btnAddRect{};
     RECT btnDelRect{};
@@ -485,7 +488,6 @@ struct DialogLayout {
 
     RECT okBtnRect{};
     RECT cancelBtnRect{};
-    RECT pathTextRect{};
 
     bool bodyHasScrollbar = false;
     int bodyContentH = 0;
@@ -501,32 +503,26 @@ struct DialogLayout {
 // ============================================================================
 
 enum class TabId : int {
-    Geometry = 0,
-    Animation = 1,
-    Behavior = 2,
-    Appearance = 3,
-    FileClasses = 4,
-    Count = 5,
+    General,
+    Scanning,
+    Treemap,
+    FileClasses,
+    About,
+    Count,
 };
 
-constexpr const wchar_t* kTabNameKeys[static_cast<int>(TabId::Count)] = {
-    L"cfg.tab.geometry",
-    L"cfg.tab.animation",
-    L"cfg.tab.behavior",
-    L"cfg.tab.appearance",
+constexpr const wchar_t* kTabNameKeys[] = {
+    L"cfg.tab.general",
+    L"cfg.tab.scanning",
+    L"cfg.tab.treemap",
     L"cfg.tab.classes",
+    L"cfg.tab.about",
 };
-
-constexpr const wchar_t* kTabTitleKeys[static_cast<int>(TabId::Count)] = {
-    L"cfg.title.geometry",
-    L"cfg.title.animation",
-    L"cfg.title.behavior",
-    L"cfg.title.appearance",
-    L"cfg.title.classes",
-};
+static_assert(_countof(kTabNameKeys) == static_cast<int>(TabId::Count));
 
 enum class RowKind {
     GroupHeader,
+    Note,
     Slider,
     Checkbox,
     ColorSwatch,
@@ -602,6 +598,7 @@ enum class HitKind {
     TableScrollTrack,
     BodyScrollThumb,
     BodyScrollTrack,
+    AboutAction,
 };
 
 struct HitTarget {
@@ -619,54 +616,58 @@ std::vector<SettingRow> BuildRowsForTab(TabId tab) {
     using ss::i18n::T;
     std::vector<SettingRow> rows;
     switch (tab) {
-        case TabId::Geometry:
-            rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.geometry")});
-            rows.push_back({RowKind::Slider, FieldId::MinElementSizePx, T(L"cfg.min_elem_size"), 3, 20, L" px", false});
-            rows.push_back({RowKind::Slider, FieldId::InitialDetailLevel, T(L"cfg.init_detail"), 1, 15, L"", false});
-            rows.push_back({RowKind::Slider, FieldId::FontSize, T(L"cfg.font_size"), 7, 16, L" pt", false});
-            rows.push_back({RowKind::Slider, FieldId::Proportions, T(L"cfg.proportions"), -60, 60, L"", true});
-            rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.contrast")});
-            rows.push_back({RowKind::Slider, FieldId::LevelContrast, T(L"cfg.level_contrast"), 0, 50, L"", false});
-            rows.push_back({RowKind::Slider, FieldId::BorderContrast, T(L"cfg.border_contrast"), 0, 50, L"", false});
+        case TabId::General:
+            rows = {
+                {RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.theme")},
+                {RowKind::Segmented, FieldId::ThemeMode, T(L"cfg.theme")},
+                {RowKind::Segmented, FieldId::Language, T(L"cfg.language")},
+                {RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.integration")},
+                {RowKind::Checkbox, FieldId::ShellIntegration, T(L"cfg.shell_integration")},
+            };
             break;
-
-        case TabId::Animation:
-            rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.timing")});
-            rows.push_back({RowKind::Checkbox, FieldId::UseDynaSmooth, T(L"cfg.dyna_smooth")});
-            rows.push_back({RowKind::Slider, FieldId::ZoomTimeMs, T(L"cfg.zoom_time"), 0, 600, L" ms", false});
+        case TabId::Scanning:
+            rows = {
+                {RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.scanning")},
+                {RowKind::Checkbox, FieldId::UseMftScanner, T(L"cfg.use_mft")},
+                {RowKind::Note, FieldId::None, T(L"cfg.use_mft.note")},
+                {RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.system")},
+                {RowKind::Checkbox, FieldId::AlwaysRunAsAdmin, T(L"cfg.always_admin")},
+                {RowKind::Checkbox, FieldId::HideAdminHint, T(L"cfg.hide_admin_hint")},
+                {RowKind::Note, FieldId::None, T(L"cfg.admin.note")},
+            };
             break;
-
-        case TabId::Behavior:
-            rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.scanning")});
-            rows.push_back({RowKind::Checkbox, FieldId::UseMftScanner, T(L"cfg.use_mft")});
-            rows.push_back({RowKind::Checkbox, FieldId::ShowFreeSpace, T(L"cfg.show_free")});
-            rows.push_back({RowKind::Checkbox, FieldId::ShowUnknownSpace, T(L"cfg.show_unknown")});
-            rows.push_back({RowKind::Checkbox, FieldId::UseSorting, T(L"cfg.use_sorting")});
-            rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.system")});
-            rows.push_back({RowKind::Checkbox, FieldId::HideAdminHint, T(L"cfg.hide_admin_hint")});
-            rows.push_back({RowKind::Checkbox, FieldId::AlwaysRunAsAdmin, T(L"cfg.always_admin")});
-            rows.push_back({RowKind::Checkbox, FieldId::ShellIntegration, T(L"cfg.shell_integration")});
-            rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.tooltips")});
-            rows.push_back({RowKind::Checkbox, FieldId::ShowTooltipDate, T(L"cfg.tip_date")});
-            rows.push_back({RowKind::Checkbox, FieldId::ShowTooltipAge, T(L"cfg.tip_age")});
+        case TabId::Treemap:
+            rows = {
+                {RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.display")},
+                {RowKind::Checkbox, FieldId::ShowFreeSpace, T(L"cfg.show_free")},
+                {RowKind::Checkbox, FieldId::ShowUnknownSpace, T(L"cfg.show_unknown")},
+                {RowKind::Checkbox, FieldId::UseSorting, T(L"cfg.use_sorting")},
+                {RowKind::Segmented, FieldId::InitialStyle, T(L"cfg.init_style")},
+                {RowKind::Checkbox, FieldId::ShowTooltipDate, T(L"cfg.tip_date")},
+                {RowKind::Checkbox, FieldId::ShowTooltipAge, T(L"cfg.tip_age")},
+                {RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.layout")},
+                {RowKind::Slider, FieldId::InitialDetailLevel, T(L"cfg.init_detail"), 1, 15, L"", false},
+                {RowKind::Slider, FieldId::MinElementSizePx, T(L"cfg.min_elem_size"), 3, 20, L" px", false},
+                {RowKind::Slider, FieldId::FontSize, T(L"cfg.font_size"), 7, 16, L" pt", false},
+                {RowKind::Slider, FieldId::Proportions, T(L"cfg.proportions"), -60, 60, L"", true},
+                {RowKind::Slider, FieldId::LevelContrast, T(L"cfg.level_contrast"), 0, 50, L"", false},
+                {RowKind::Slider, FieldId::BorderContrast, T(L"cfg.border_contrast"), 0, 50, L"", false},
+                {RowKind::Checkbox, FieldId::UseDynaSmooth, T(L"cfg.dyna_smooth")},
+                {RowKind::Slider, FieldId::ZoomTimeMs, T(L"cfg.zoom_time"), 0, 600, L" ms", false},
+                {RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.colors")},
+                {RowKind::Note, FieldId::None, T(L"cfg.colors.note")},
+                {RowKind::ColorSwatch, FieldId::DriveColor, T(L"cfg.color.drive")},
+                {RowKind::ColorSwatch, FieldId::FolderColor, T(L"cfg.color.folder")},
+                {RowKind::ColorSwatch, FieldId::FileColor, T(L"cfg.color.file")},
+                {RowKind::ColorSwatch, FieldId::FreeColor, T(L"cfg.color.free")},
+                {RowKind::ColorSwatch, FieldId::UnknownColor, T(L"cfg.color.unknown")},
+                {RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.advanced")},
+                {RowKind::Segmented, FieldId::TreemapRenderer, T(L"cfg.treemap_renderer")},
+            };
             break;
-
-        case TabId::Appearance:
-            rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.theme")});
-            rows.push_back({RowKind::Segmented, FieldId::ThemeMode, T(L"cfg.theme")});
-            rows.push_back({RowKind::Segmented, FieldId::Language, T(L"cfg.language")});
-            rows.push_back({RowKind::Segmented, FieldId::InitialStyle, T(L"cfg.init_style")});
-            rows.push_back({RowKind::Segmented, FieldId::TreemapRenderer, T(L"cfg.treemap_renderer")});
-            rows.push_back({RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.colors")});
-            rows.push_back({RowKind::ColorSwatch, FieldId::DriveColor, T(L"cfg.color.drive")});
-            rows.push_back({RowKind::ColorSwatch, FieldId::FolderColor, T(L"cfg.color.folder")});
-            rows.push_back({RowKind::ColorSwatch, FieldId::FileColor, T(L"cfg.color.file")});
-            rows.push_back({RowKind::ColorSwatch, FieldId::FreeColor, T(L"cfg.color.free")});
-            rows.push_back({RowKind::ColorSwatch, FieldId::UnknownColor, T(L"cfg.color.unknown")});
-            break;
-
         case TabId::FileClasses:
-        default:
+        case TabId::About:
+        case TabId::Count:
             break;
     }
     return rows;
@@ -752,7 +753,6 @@ void SetColorField(ss::AppConfig& c, FieldId id, COLORREF color) {
     }
 }
 
-constexpr UINT_PTR kCaretTimerId = 1;
 
 struct GdiFonts {
     ScopedFont ui;          // 9.5pt regular
@@ -787,8 +787,11 @@ struct DialogState {
     ss::AppConfig draft{};
     bool darkMode = true;
     std::wstring configPath;
+    std::wstring mcpPath;
+    bool mcpPresent = false;
+    int copiedAboutAction = -1;
 
-    TabId activeTab = TabId::Geometry;
+    TabId activeTab = TabId::General;
     std::vector<SettingRow> rows;
     std::vector<RowGeometry> rowGeoms;
     DialogLayout layout{};
@@ -814,13 +817,10 @@ struct DialogState {
     bool draggingScroll = false;
     int scrollDragOffsetY = 0;
 
-    // Inline cell editor (WM_CHAR driven)
+    // Native edit control over the selected table cell.
+    HWND cellEdit = nullptr;
     int editRow = -1;
     int editCol = -1;  // 0 = name, 1 = extensions
-    std::wstring editBuffer;
-    std::wstring editOriginal;
-    size_t editCaret = 0;
-    bool caretVisible = true;
 
     // Persistent custom colors for ChooseColorW
     std::array<COLORREF, 16> customColors{};
@@ -829,7 +829,7 @@ struct DialogState {
     bool accepted = false;
     bool closed = false;
 
-    bool IsEditingCell() const { return editRow >= 0 && (editCol == 0 || editCol == 1); }
+    bool IsEditingCell() const { return cellEdit != nullptr; }
 
     int ClassCount() const { return static_cast<int>(draft.classes.items.size()); }
 
@@ -864,6 +864,7 @@ struct DialogState {
     void SwitchTab(TabId tab) {
         if (IsEditingCell()) CommitCellEdit();
         activeTab = tab;
+        copiedAboutAction = -1;
         rows = BuildRowsForTab(tab);
         dragSliderRow = -1;
         bodyScrollY = 0;
@@ -877,48 +878,66 @@ struct DialogState {
         RebuildLayout();
     }
 
-    void BeginCellEdit(int rowIdx, int col) {
+    void PositionCellEdit() {
+        if (!cellEdit) return;
+        RECT cell = layout.table.CellRect(editRow - tableScroll, editCol, m.TableRowH());
+        const int height = m.S(18);
+        const int top = cell.top + (cell.bottom - cell.top - height) / 2;
+        SendMessageW(cellEdit, WM_SETFONT, reinterpret_cast<WPARAM>(fonts.ui.handle), FALSE);
+        SendMessageW(cellEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(m.S(4), m.S(4)));
+        SetWindowPos(cellEdit, nullptr, cell.left + 1, top, kMaxInt(1, cell.right - cell.left - 2), height,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    void PlaceCellCaret(POINT point) const {
+        MapWindowPoints(hwnd, cellEdit, &point, 1);
+        const LRESULT position = SendMessageW(cellEdit, EM_CHARFROMPOS, 0, MAKELPARAM(point.x, point.y));
+        SendMessageW(cellEdit, EM_SETSEL, LOWORD(position), LOWORD(position));
+    }
+
+    void BeginCellEdit(int rowIdx, int col, const POINT* click = nullptr) {
         if (rowIdx < 0 || rowIdx >= ClassCount() || (col != 0 && col != 1)) return;
         if (IsEditingCell()) CommitCellEdit();
         selectedClass = rowIdx;
         EnsureRowVisible(rowIdx);
+        const auto& item = draft.classes.items[static_cast<size_t>(rowIdx)];
+        const auto text = col == 0 ? cfg_detail::GetClassName(item) : cfg_detail::GetClassExts(item);
+        cellEdit = CreateWindowExW(0, L"EDIT", text.c_str(), WS_CHILD | ES_AUTOHSCROLL,
+                                   0, 0, 0, 0, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!cellEdit) return;
         editRow = rowIdx;
         editCol = col;
-        const auto& item = draft.classes.items[static_cast<size_t>(rowIdx)];
-        editOriginal = (col == 0) ? cfg_detail::GetClassName(item) : cfg_detail::GetClassExts(item);
-        editBuffer = editOriginal;
-        editCaret = editBuffer.size();
-        caretVisible = true;
-        if (hwnd) SetTimer(hwnd, kCaretTimerId, 530, nullptr);
         RebuildLayout();
+        ShowWindow(cellEdit, SW_SHOW);
+        SetFocus(cellEdit);
+        if (click) {
+            SendMessageW(cellEdit, EM_SETSEL, 0, 0);
+            PlaceCellCaret(*click);
+        } else {
+            SendMessageW(cellEdit, EM_SETSEL, 0, -1);
+        }
     }
 
     void CommitCellEdit() {
         if (!IsEditingCell()) return;
-        if (editRow >= 0 && editRow < ClassCount()) {
-            auto& item = draft.classes.items[static_cast<size_t>(editRow)];
-            if (editCol == 0) {
-                cfg_detail::SetClassName(item, editBuffer.empty() ? editOriginal : editBuffer);
-            } else {
-                cfg_detail::SetClassExts(item, editBuffer);
-            }
-        }
-        editRow = -1;
-        editCol = -1;
-        editBuffer.clear();
-        editOriginal.clear();
-        editCaret = 0;
-        if (hwnd) KillTimer(hwnd, kCaretTimerId);
+        const int length = GetWindowTextLengthW(cellEdit);
+        std::wstring text(static_cast<size_t>(length) + 1, L'\0');
+        text.resize(GetWindowTextW(cellEdit, text.data(), length + 1));
+        auto& item = draft.classes.items[static_cast<size_t>(editRow)];
+        if (editCol == 1) cfg_detail::SetClassExts(item, text);
+        else if (!text.empty()) cfg_detail::SetClassName(item, text);
+        CancelCellEdit();
     }
 
     void CancelCellEdit() {
         if (!IsEditingCell()) return;
+        HWND edit = cellEdit;
+        cellEdit = nullptr;
         editRow = -1;
         editCol = -1;
-        editBuffer.clear();
-        editOriginal.clear();
-        editCaret = 0;
-        if (hwnd) KillTimer(hwnd, kCaretTimerId);
+        if (GetFocus() == edit) SetFocus(hwnd);
+        DestroyWindow(edit);
+        InvalidateRect(hwnd, nullptr, FALSE);
     }
 
     void AddFileClass() {
@@ -993,14 +1012,6 @@ struct DialogState {
             layout.cancelBtnRect.left - btnGap,
             btnY + btnH,
         };
-        layout.pathTextRect = RECT{
-            layout.footerRect.left + padX,
-            layout.footerRect.top,
-            kMaxInt(layout.footerRect.left + padX, layout.okBtnRect.left - m.InlineGap()),
-            layout.footerRect.bottom,
-        };
-
-        // Setting rows layout (for tabs 0..3)
         rowGeoms.clear();
         layout.bodyHasScrollbar = false;
         layout.bodyContentH = 0;
@@ -1026,7 +1037,7 @@ struct DialogState {
                         seenGroup = true;
                         contentH += m.GroupHeaderH() + m.GroupHeaderBottomGap();
                     } else {
-                        contentH += rowH;
+                        contentH += row.kind == RowKind::Note ? m.S(38) : rowH;
                     }
                 }
             }
@@ -1074,6 +1085,9 @@ struct DialogState {
                     g.rowRect = RECT{innerL, y, innerR, y + gh};
                     g.labelRect = g.rowRect;
                     y += gh + m.GroupHeaderBottomGap();
+                } else if (row.kind == RowKind::Note) {
+                    g.rowRect = g.labelRect = RECT{innerL, y, innerR, y + m.S(38)};
+                    y = g.rowRect.bottom;
                 } else {
                     g.rowRect = RECT{innerL, y, innerR, y + rowH};
                     g.labelRect = RECT{innerL, y, kMinInt(innerL + labelW, innerR), y + rowH};
@@ -1119,6 +1133,7 @@ struct DialogState {
                             break;
                         }
                         case RowKind::GroupHeader:
+                        case RowKind::Note:
                             break;
                     }
                     y += rowH;
@@ -1130,7 +1145,9 @@ struct DialogState {
             TableLayout& tl = layout.table;
             const int innerL = layout.bodyRect.left + padX;
             const int innerR = layout.bodyRect.right - padX;
-            const int topY = layout.bodyRect.top + m.PadTop();
+            const int descTop = layout.bodyRect.top + m.PadTop();
+            const int topY = descTop + m.S(22);
+            tl.descriptionRect = RECT{innerL, descTop, innerR, topY};
 
             tl.toolbarRect = RECT{innerL, topY, innerR, topY + m.ToolbarH()};
             const int tBtnW = m.ToolBtnW();
@@ -1189,12 +1206,26 @@ struct DialogState {
                 tl.scrollTrackRect = RECT{};
                 tl.scrollThumbRect = RECT{};
             }
+            PositionCellEdit();
         }
     }
 
     RECT NavItemRect(int idx) const {
         const int top = layout.navRect.top + m.PadTop() + idx * m.NavItemH();
         return RECT{layout.navRect.left, top, layout.navRect.right, top + m.NavItemH()};
+    }
+
+    RECT AboutRowRect(int index) const {
+        const RECT& body = layout.bodyRect;
+        return RECT{body.left + m.PadX(), body.top + m.S(105 + index * 56),
+                    body.right - m.PadX(), body.top + m.S(105 + (index + 1) * 56)};
+    }
+
+    RECT AboutActionRect(int index) const {
+        const RECT row = AboutRowRect(index);
+        const int height = m.S(26);
+        const int top = row.top + (row.bottom - row.top - height) / 2;
+        return RECT{row.right - m.S(108), top, row.right, top + height};
     }
 
     HitTarget HitTest(int x, int y) const {
@@ -1214,6 +1245,14 @@ struct DialogState {
         }
 
         // Content area
+        if (activeTab == TabId::About && PtInRect(&layout.bodyRect, pt)) {
+            for (int i = 0; i < 3; ++i) {
+                RECT action = AboutActionRect(i);
+                if (PtInRect(&action, pt) && (i != 1 || !configPath.empty()))
+                    return {HitKind::AboutAction, i, 0};
+            }
+            return {};
+        }
         if (activeTab != TabId::FileClasses) {
             if (!PtInRect(&layout.bodyRect, pt)) return {};
             if (layout.bodyHasScrollbar) {
@@ -1230,7 +1269,7 @@ struct DialogState {
             for (int i = 0; i < rowCount; ++i) {
                 const auto& row = rows[static_cast<size_t>(i)];
                 const auto& g = rowGeoms[static_cast<size_t>(i)];
-                if (row.kind == RowKind::GroupHeader) continue;
+                if (row.kind == RowKind::GroupHeader || row.kind == RowKind::Note) continue;
                 if (g.rowRect.bottom <= layout.bodyRect.top || g.rowRect.top >= layout.bodyRect.bottom) continue;
 
                 if (row.kind == RowKind::Segmented) {
@@ -1570,6 +1609,12 @@ void DrawSettingsBody(HDC hdc, const DialogState& st) {
             continue;
         }
 
+        if (row.kind == RowKind::Note) {
+            DrawTextClipped(hdc, st.fonts.small, pal.textMuted, row.label, -1, rg.labelRect,
+                            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+            continue;
+        }
+
         const bool ctrlHover = (st.hover.kind == HitKind::RowControl && st.hover.index == i);
         const bool isDragging = (st.dragSliderRow == i);
 
@@ -1700,6 +1745,7 @@ void DrawSettingsBody(HDC hdc, const DialogState& st) {
             }
 
             case RowKind::GroupHeader:
+            case RowKind::Note:
                 break;
         }
 
@@ -1720,45 +1766,6 @@ void DrawSettingsBody(HDC hdc, const DialogState& st) {
     if (savedDc) RestoreDC(hdc, savedDc);
 }
 
-void DrawInlineEditorCell(HDC hdc, const DialogState& st, const RECT& cellRc) {
-    const auto& pal = st.pal;
-    FillSolidRect(hdc, cellRc, pal.input);
-    DrawRectBorder1px(hdc, cellRc, pal.accent);
-
-    RECT inner{cellRc.left + st.m.S(5), cellRc.top + 1, cellRc.right - st.m.S(5), cellRc.bottom - 1};
-    if (inner.right <= inner.left) return;
-
-    int saved = SaveDC(hdc);
-    IntersectClipRect(hdc, inner.left, inner.top, inner.right, inner.bottom);
-
-    HGDIOBJ oldFont = SelectObject(hdc, st.fonts.ui);
-    SetTextColor(hdc, pal.text);
-
-    SIZE caretExt{};
-    if (st.editCaret > 0) {
-        size_t prefixLen = st.editCaret < st.editBuffer.size() ? st.editCaret : st.editBuffer.size();
-        GetTextExtentPoint32W(hdc, st.editBuffer.data(), static_cast<int>(prefixLen), &caretExt);
-    }
-    int availW = inner.right - inner.left;
-    int scrollX = 0;
-    if (caretExt.cx > availW - 2) {
-        scrollX = caretExt.cx - (availW - 2);
-    }
-
-    RECT textRc{inner.left - scrollX, inner.top, inner.right + scrollX + st.m.S(200), inner.bottom};
-    DrawTextW(hdc, st.editBuffer.c_str(), static_cast<int>(st.editBuffer.size()),
-              &textRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-    if (st.caretVisible) {
-        int cx = inner.left + caretExt.cx - scrollX;
-        int padY = st.m.S(3);
-        DrawLine1px(hdc, cx, inner.top + padY, cx, inner.bottom - padY, pal.text);
-    }
-
-    SelectObject(hdc, oldFont);
-    if (saved) RestoreDC(hdc, saved);
-}
-
 void DrawFileClassesBody(HDC hdc, const DialogState& st) {
     const auto& pal = st.pal;
     const auto& tl = st.layout.table;
@@ -1771,6 +1778,8 @@ void DrawFileClassesBody(HDC hdc, const DialogState& st) {
 
     // Toolbar
     using ss::i18n::T;
+    DrawTextClipped(hdc, st.fonts.small, pal.textMuted, T(L"cfg.classes.desc"), -1,
+                    tl.descriptionRect, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     DrawButtonFlat(hdc, st, tl.btnAddRect, T(L"cfg.btn.add"), false,
                    st.hover.kind == HitKind::TableAdd, true,
                    st.pressed.kind == HitKind::TableAdd && st.hover.kind == HitKind::TableAdd);
@@ -1833,7 +1842,8 @@ void DrawFileClassesBody(HDC hdc, const DialogState& st) {
             // Cell 0: Name
             RECT nameCell = tl.CellRect(vis, 0, rowH);
             if (st.editRow == idx && st.editCol == 0) {
-                DrawInlineEditorCell(hdc, st, nameCell);
+                FillSolidRect(hdc, nameCell, pal.input);
+                DrawRectBorder1px(hdc, nameCell, pal.accent);
             } else {
                 std::wstring name = cfg_detail::GetClassName(item);
                 RECT textRc{nameCell.left + cellPad, nameCell.top, nameCell.right - cellPad, nameCell.bottom};
@@ -1845,7 +1855,8 @@ void DrawFileClassesBody(HDC hdc, const DialogState& st) {
             // Cell 1: Extensions
             RECT extCell = tl.CellRect(vis, 1, rowH);
             if (st.editRow == idx && st.editCol == 1) {
-                DrawInlineEditorCell(hdc, st, extCell);
+                FillSolidRect(hdc, extCell, pal.input);
+                DrawRectBorder1px(hdc, extCell, pal.accent);
             } else {
                 std::wstring exts = cfg_detail::GetClassExts(item);
                 RECT textRc{extCell.left + cellPad, extCell.top, extCell.right - cellPad, extCell.bottom};
@@ -1885,17 +1896,56 @@ void DrawFileClassesBody(HDC hdc, const DialogState& st) {
     if (savedBody) RestoreDC(hdc, savedBody);
 }
 
+void DrawAboutBody(HDC hdc, const DialogState& st) {
+    using ss::i18n::T;
+    const auto& body = st.layout.bodyRect;
+    const int left = body.left + st.m.PadX();
+    const int right = body.right - st.m.PadX();
+    const int top = body.top + st.m.PadTop();
+    const int icon = st.m.S(32);
+    const int titleLeft = left + icon + st.m.S(10);
+    DrawIconEx(hdc, left, top, LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1)),
+               icon, icon, 0, nullptr, DI_NORMAL);
+    DrawTextClipped(hdc, st.fonts.title, st.pal.text, T(L"about.heading"), -1,
+                    RECT{titleLeft, top, right, top + st.m.S(18)}, DT_LEFT | DT_SINGLELINE);
+    DrawTextClipped(hdc, st.fonts.small, st.pal.textMuted, T(L"about.license"), -1,
+                    RECT{titleLeft, top + st.m.S(19), right, top + st.m.S(38)}, DT_LEFT | DT_SINGLELINE);
+    DrawTextClipped(hdc, st.fonts.ui, st.pal.text, T(L"about.body"), -1,
+                    RECT{left, top + st.m.S(48), right, top + st.m.S(89)}, DT_LEFT | DT_WORDBREAK);
+
+    const wchar_t* labels[] = {T(L"about.repo_label"), T(L"about.config_path"), T(L"about.mcp_path")};
+    const wchar_t* values[] = {T(L"about.repo_url"), st.configPath.c_str(), st.mcpPath.c_str()};
+    for (int i = 0; i < 3; ++i) {
+        const RECT row = st.AboutRowRect(i);
+        const RECT action = st.AboutActionRect(i);
+        const int textRight = action.left - st.m.S(12);
+        const int textTop = row.top + (row.bottom - row.top - st.m.S(39)) / 2;
+        const int valueTop = textTop + st.m.S(21);
+        DrawLine1px(hdc, row.left, row.top, row.right, row.top, st.pal.border);
+        DrawTextClipped(hdc, st.fonts.ui, st.pal.text, labels[i], -1,
+                        RECT{row.left, textTop, textRight, valueTop}, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        DrawTextClipped(hdc, st.fonts.small, st.pal.textMuted, values[i], -1,
+                        RECT{row.left, valueTop, textRight, valueTop + st.m.S(18)},
+                        DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX | DT_VCENTER);
+        const bool hot = st.hover.kind == HitKind::AboutAction && st.hover.index == i;
+        const bool pressed = hot && st.pressed == st.hover;
+        DrawButtonFlat(hdc, st, action, T(i == 0 ? L"about.open" : i == 1 ? L"about.edit" :
+                       st.copiedAboutAction == i ? L"about.copied" : L"about.copy"),
+                       false, hot, i != 1 || !st.configPath.empty(), pressed);
+    }
+    if (!st.mcpPresent) {
+        const int y = st.AboutRowRect(2).bottom + st.m.S(8);
+        DrawTextClipped(hdc, st.fonts.small, st.pal.textMuted, T(L"about.mcp_missing"), -1,
+                        RECT{left, y, right, y + st.m.S(20)}, DT_LEFT | DT_SINGLELINE);
+    }
+}
+
 void DrawFooter(HDC hdc, const DialogState& st) {
     const auto& pal = st.pal;
     const auto& f = st.layout.footerRect;
 
     FillSolidRect(hdc, f, pal.panel);
     DrawLine1px(hdc, f.left, f.top - 1, f.right, f.top - 1, pal.border);
-
-    DrawTextClipped(hdc, st.fonts.small, pal.textMuted,
-                    st.configPath.c_str(), static_cast<int>(st.configPath.size()),
-                    st.layout.pathTextRect,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     DrawButtonFlat(hdc, st, st.layout.okBtnRect, ss::i18n::T(L"cfg.btn.ok"), true,
                    st.hover.kind == HitKind::FooterOk, true,
@@ -1941,16 +1991,18 @@ void PaintDialog(HWND hwnd, const DialogState& st) {
         st.layout.pageTitleRect.bottom,
     };
     DrawTextClipped(memDC, st.fonts.title, st.pal.text,
-                    ss::i18n::T(kTabTitleKeys[static_cast<int>(st.activeTab)]), -1,
+                    ss::i18n::T(kTabNameKeys[static_cast<int>(st.activeTab)]), -1,
                     titleTextRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     DrawLine1px(memDC, st.layout.pageTitleRect.left, st.layout.pageTitleRect.bottom,
                 st.layout.pageTitleRect.right, st.layout.pageTitleRect.bottom, st.pal.border);
 
     // Content body
-    if (st.activeTab != TabId::FileClasses) {
-        DrawSettingsBody(memDC, st);
-    } else {
+    if (st.activeTab == TabId::About) {
+        DrawAboutBody(memDC, st);
+    } else if (st.activeTab == TabId::FileClasses) {
         DrawFileClassesBody(memDC, st);
+    } else {
+        DrawSettingsBody(memDC, st);
     }
 
     // Footer drawn after body so nothing can ever overlap the footer bar
@@ -1966,64 +2018,7 @@ void PaintDialog(HWND hwnd, const DialogState& st) {
 // Window Procedure & Input Handling
 // ============================================================================
 
-void PasteClipboardIntoEditor(DialogState& st) {
-    if (!st.IsEditingCell()) return;
-    if (!OpenClipboard(st.hwnd)) return;
-    HANDLE hData = GetClipboardData(CF_UNICODETEXT);
-    if (hData) {
-        const wchar_t* text = static_cast<const wchar_t*>(GlobalLock(hData));
-        if (text) {
-            std::wstring clean;
-            for (const wchar_t* p = text; *p; ++p) {
-                if (*p >= 0x20 && *p != 0x7F) clean.push_back(*p);
-            }
-            st.editBuffer.insert(st.editCaret, clean);
-            st.editCaret += clean.size();
-            GlobalUnlock(hData);
-        }
-    }
-    CloseClipboard();
-}
-
 void HandleKeyDown(DialogState& st, WPARAM vk) {
-    if (st.IsEditingCell()) {
-        st.caretVisible = true;
-        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        switch (vk) {
-            case VK_LEFT:
-                if (st.editCaret > 0) --st.editCaret;
-                break;
-            case VK_RIGHT:
-                if (st.editCaret < st.editBuffer.size()) ++st.editCaret;
-                break;
-            case VK_HOME:
-                st.editCaret = 0;
-                break;
-            case VK_END:
-                st.editCaret = st.editBuffer.size();
-                break;
-            case VK_DELETE:
-                if (st.editCaret < st.editBuffer.size()) {
-                    st.editBuffer.erase(st.editCaret, 1);
-                }
-                break;
-            case VK_TAB: {
-                int r = st.editRow;
-                int nextCol = (st.editCol == 0) ? 1 : 0;
-                st.CommitCellEdit();
-                st.BeginCellEdit(r, nextCol);
-                break;
-            }
-            case 'V':
-                if (ctrl) PasteClipboardIntoEditor(st);
-                break;
-            default:
-                return;
-        }
-        InvalidateRect(st.hwnd, nullptr, FALSE);
-        return;
-    }
-
     if (st.activeTab == TabId::FileClasses) {
         switch (vk) {
             case VK_UP:
@@ -2062,26 +2057,6 @@ void HandleKeyDown(DialogState& st, WPARAM vk) {
     }
 }
 
-void HandleChar(DialogState& st, WPARAM ch) {
-    if (!st.IsEditingCell()) return;
-    st.caretVisible = true;
-    wchar_t wc = static_cast<wchar_t>(ch);
-
-    if (wc == L'\b') {
-        if (st.editCaret > 0) {
-            st.editBuffer.erase(st.editCaret - 1, 1);
-            --st.editCaret;
-            InvalidateRect(st.hwnd, nullptr, FALSE);
-        }
-        return;
-    }
-    if (wc < 0x20 || wc == 0x7F) return;
-
-    st.editBuffer.insert(st.editCaret, 1, wc);
-    ++st.editCaret;
-    InvalidateRect(st.hwnd, nullptr, FALSE);
-}
-
 void HandleLButtonDown(DialogState& st, int x, int y) {
     SetFocus(st.hwnd);
     HitTarget hit = st.HitTest(x, y);
@@ -2093,10 +2068,8 @@ void HandleLButtonDown(DialogState& st, int x, int y) {
         if (!sameCell) {
             st.CommitCellEdit();
         } else {
-            // Reposition caret to end on click inside editing cell
-            st.editCaret = st.editBuffer.size();
-            st.caretVisible = true;
-            InvalidateRect(st.hwnd, nullptr, FALSE);
+            SetFocus(st.cellEdit);
+            st.PlaceCellCaret(POINT{x, y});
             return;
         }
     }
@@ -2109,6 +2082,7 @@ void HandleLButtonDown(DialogState& st, int x, int y) {
 
         case HitKind::FooterOk:
         case HitKind::FooterCancel:
+        case HitKind::AboutAction:
         case HitKind::TableAdd:
         case HitKind::TableDelete:
             if (hit.kind == HitKind::TableDelete && st.selectedClass < 0) break;
@@ -2236,7 +2210,8 @@ void HandleLButtonDown(DialogState& st, int x, int y) {
 void HandleLButtonDblClk(DialogState& st, int x, int y) {
     HitTarget hit = st.HitTest(x, y);
     if (hit.kind == HitKind::TableRow && (hit.subIndex == 0 || hit.subIndex == 1)) {
-        st.BeginCellEdit(hit.index, hit.subIndex);
+        const POINT click{x, y};
+        st.BeginCellEdit(hit.index, hit.subIndex, &click);
         InvalidateRect(st.hwnd, nullptr, FALSE);
     }
 }
@@ -2373,6 +2348,16 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         st->AddFileClass();
                     } else if (pressed.kind == HitKind::TableDelete) {
                         st->DeleteSelectedFileClass();
+                    } else if (pressed.kind == HitKind::AboutAction) {
+                        if (pressed.index == 0)
+                            ShellExecuteW(hwnd, L"open", ss::i18n::T(L"about.repo_url"), nullptr, nullptr, SW_SHOWNORMAL);
+                        else if (pressed.index == 1) {
+                            if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, nullptr, st->configPath.c_str(),
+                                    nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+                                MessageBoxW(hwnd, ss::i18n::T(L"about.edit_failed"),
+                                            ss::i18n::T(L"cfg.tab.about"), MB_OK | MB_ICONWARNING);
+                        } else if (CopyTextToClipboard(hwnd, st->mcpPath))
+                            st->copiedAboutAction = pressed.index;
                     }
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -2397,6 +2382,7 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
         case WM_MOUSEWHEEL:
             if (st->activeTab == TabId::FileClasses && st->layout.table.hasScrollbar) {
+                st->CommitCellEdit();
                 int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 int steps = (delta > 0) ? -2 : 2;
                 int prev = st->tableScroll;
@@ -2423,27 +2409,13 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             HandleKeyDown(*st, wParam);
             return 0;
 
-        case WM_CHAR:
-            HandleChar(*st, wParam);
-            return 0;
-
-        case WM_TIMER:
-            if (wParam == kCaretTimerId && st->IsEditingCell()) {
-                st->caretVisible = !st->caretVisible;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-
-        case WM_SETCURSOR:
-            if (LOWORD(lParam) == HTCLIENT && st->IsEditingCell()) {
-                POINT pt{};
-                GetCursorPos(&pt);
-                ScreenToClient(hwnd, &pt);
-                HitTarget hit = st->HitTest(pt.x, pt.y);
-                if (hit.kind == HitKind::TableRow && hit.index == st->editRow && hit.subIndex == st->editCol) {
-                    SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
-                    return TRUE;
-                }
+        case WM_CTLCOLOREDIT:
+            if (reinterpret_cast<HWND>(lParam) == st->cellEdit) {
+                const HDC dc = reinterpret_cast<HDC>(wParam);
+                SetTextColor(dc, st->pal.text);
+                SetBkColor(dc, st->pal.input);
+                SetDCBrushColor(dc, st->pal.input);
+                return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
             }
             break;
 
@@ -2469,10 +2441,6 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         case WM_CLOSE:
             st->accepted = false;
             st->closed = true;
-            return 0;
-
-        case WM_DESTROY:
-            KillTimer(hwnd, kCaretTimerId);
             return 0;
 
         case WM_NCDESTROY:
@@ -2546,6 +2514,7 @@ bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode) {
     state.draft = cfg;
     state.shellRegistered = IsShellIntegrationRegistered();
     state.configPath = cfg_detail::ResolveConfigPath(cfg);
+    state.mcpPath = ResolveMcpExePath(state.mcpPresent);
     state.customColors.fill(RGB(0x4C, 0x9A, 0xFF));
     state.rows = BuildRowsForTab(state.activeTab);
 
@@ -2588,7 +2557,7 @@ bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode) {
     UpdateWindow(hwnd);
     SetFocus(hwnd);
 
-    // Modal loop with IsDialogMessageW + clean Escape / Enter / inline-edit dispatch
+    // Route cell commit/cancel and column navigation before default dialog actions.
     MSG msg{};
     bool gotQuit = false;
     WPARAM quitCode = 0;
@@ -2624,10 +2593,9 @@ bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode) {
                     }
                     continue;
                 }
-                // Let inline cell editor receive arrows/Tab/Home/End/Delete directly
-                if (state.IsEditingCell()) {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                if (msg.wParam == VK_TAB && state.IsEditingCell()) {
+                    state.BeginCellEdit(state.editRow, 1 - state.editCol);
+                    InvalidateRect(hwnd, nullptr, FALSE);
                     continue;
                 }
             }
