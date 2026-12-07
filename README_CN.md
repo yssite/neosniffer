@@ -7,7 +7,9 @@
 
 [下载 Windows 版 NeoSniffer](https://github.com/yssite/neosniffer/releases/latest)
 
-![NeoSniffer](docs/screenshot.webp)
+![NeoSniffer 的浅色和深色矩形图](docs/screenshot.webp)
+
+*浅色和深色主题，使用演示数据。*
 
 ## 特性
 

@@ -8,7 +8,9 @@ and a standalone read-only MCP server.
 
 [Download NeoSniffer for Windows](https://github.com/yssite/neosniffer/releases/latest)
 
-![NeoSniffer](docs/screenshot.webp)
+![NeoSniffer treemap in light and dark themes](docs/screenshot.webp)
+
+*Light and dark themes shown with demo data.*
 
 ## Features
 
