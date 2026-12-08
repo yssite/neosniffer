@@ -16,7 +16,7 @@ and a standalone read-only MCP server.
 
 | Feature | Details |
 |---|---|
-| Portable & lightweight | Single standalone GUI executable (**under 2 MB**), statically linked with no installer, no runtime, and no third-party DLLs — uses Windows system DLLs only |
+| Portable & lightweight | Single standalone GUI executable (**under 1 MB**), statically linked with no installer, no runtime, and no third-party DLLs — uses Windows system DLLs only |
 | High DPI | Per-Monitor V2 DPI scaling across the main window, views, Settings, Log, and Help windows |
 | System / Dark / Light theme | Follows Windows theme by default; native Windows 11 window corners with a unified sharp `0 px` interior across toolbar, tabs, popups, tooltips, Settings, and Help |
 | Dual scan engine | Direct NTFS `$MFT` reading when elevated, with automatic fallback to parallel `FindFirstFileExW` directory enumeration |
