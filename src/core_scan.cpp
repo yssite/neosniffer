@@ -2061,7 +2061,24 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
     std::wstring rootName = std::wstring(1, drv) + L":\\";
     if (!IsWholeVolumePath(path))
     {
-        std::wstring cleanPath = StripLongPrefix(ToLongPath(path));
+        const std::wstring inputPath = ToLongPath(path);
+        std::wstring cleanPath = StripLongPrefix(inputPath);
+        // GetTempPath and other Windows callers can return DOS aliases for
+        // ancestors. Only long names are kept in the MFT directory tree.
+        if (cleanPath.find(L'~') != std::wstring::npos)
+        {
+            DWORD length = GetLongPathNameW(inputPath.c_str(), nullptr, 0);
+            if (length > 0)
+            {
+                std::wstring longName(length, L'\0');
+                DWORD copied = GetLongPathNameW(inputPath.c_str(), longName.data(), length);
+                if (copied > 0 && copied < length)
+                {
+                    longName.resize(copied);
+                    cleanPath = StripLongPrefix(longName);
+                }
+            }
+        }
         if (cleanPath.size() <= 3 || cleanPath[2] != L'\\') return false;
         std::vector<std::wstring> parts;
         for (size_t first = 3; first < cleanPath.size();)
@@ -2089,9 +2106,6 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
         }
         if (focus == kNone)
         {
-#ifdef SS_TEST_HOOKS
-            std::printf("  [MFT] requested path: %ls\n", cleanPath.c_str());
-#endif
             return fail("locating requested subdirectory");
         }
         rootName = cleanPath;
