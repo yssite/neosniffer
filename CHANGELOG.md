@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Read non-resident NTFS attribute lists with aligned raw volume requests so that a partial final sector does not force directory enumeration.
+
 ## [1.2.2] - 2026-12-09
 
 ### Added
