@@ -9,11 +9,11 @@ struct ID2D1SolidColorBrush;
 
 namespace ss::ui {
 
-struct TreemapBox                 // 由调用方算好（squarified 布局），只负责渲染
+struct TreemapBox                 // Layout computed by the caller and consumed by the renderer.
 {
-    uint32_t node;                // Tree 节点索引
-    double   x, y, w, h;          // 视图像素坐标
-    int      depth;               // 1 = 顶层子项
+    uint32_t node;                // Tree node index
+    double   x, y, w, h;          // View coordinates in pixels
+    int      depth;               // 1 = top-level child
 };
 
 struct TreemapStyle
@@ -28,30 +28,30 @@ struct TreemapStyle
     COLORREF accent        = RGB(0x4C,0x9A,0xFF);
     COLORREF text          = RGB(0xEC,0xEC,0xEF);
     COLORREF textDim       = RGB(0xA0,0xA0,0xA8);
-    int      levelContrast = 10;      // 0..50
+    int      levelContrast = kDefaultLevelContrast; // 0..50
     int      borderContrast= 10;      // 0..50
     int      fontSize      = 9;       // pt
     int      dpi           = 96;
     bool     showFileClassColors = true;
-    const std::vector<ss::FileClass>* classes = nullptr;   // 与 node.group 对应
+    const std::vector<ss::FileClass>* classes = nullptr;   // Indexed by node.group
 };
 
-// 嵌套容器布局参数（供 LayoutTreemap 使用）
+// Options for the nested container layout.
 struct TreemapLayoutOptions
 {
-    double minElementSizePx = 10.0;   // 最小可渲染矩形边长（像素）
-    int    detailLevel      = 3;      // 强制下钻深度预算
-    bool   autoDrill        = true;   // 超过预算但矩形仍足够大时继续自动下钻
-    int    maxDepth         = 9;      // 最大递归深度
-    int    maxBoxes         = 9000;   // 单帧盒子数量上限
-    bool   sortBySize       = true;   // 按占用大小降序排列子项
-    bool   showFree         = true;   // 是否包含 FreeSpace 虚拟节点
-    bool   showUnknown      = true;   // 是否包含 Unknown 虚拟节点
-    int    proportions      = 0;      // -60..60 区块比例偏移（在布局空间内缩放宽高比）
-    int    dpi              = 96;     // 当前视图 DPI
+    double minElementSizePx = 10.0;   // Minimum side length of a renderable box in pixels
+    int    detailLevel      = 3;      // Depth budget for forced subdivision
+    bool   autoDrill        = true;   // Subdivide large boxes beyond the depth budget
+    int    maxDepth         = 9;      // Maximum recursion depth
+    int    maxBoxes         = 9000;   // Maximum number of boxes per frame
+    bool   sortBySize       = true;   // Sort children by allocated size in descending order
+    bool   showFree         = true;   // Include the FreeSpace virtual node
+    bool   showUnknown      = true;   // Include the Unknown virtual node
+    int    proportions      = 0;      // Aspect ratio bias in layout space (-60..60)
+    int    dpi              = 96;     // Current view DPI
 };
 
-// 生成“容器嵌套结构”Squarified 树图布局（父容器顶部预留标题带、子区四周内缩）
+// Lay out nested squarified containers with a top header and padded child area.
 void LayoutTreemap(const ss::Tree& tree, uint32_t focusNode,
                    double x, double y, double w, double h,
                    const TreemapLayoutOptions& opt,
@@ -96,10 +96,10 @@ private:
 };
 
 // ----------------------------------------------------------------------------
-// 焦点缩放平滑动画接口（ease-out，>3000 盒自动跳过，按 HWND 隔离多标签）
+// Per-window focus zoom animation with cubic ease-out and a 3,000-box limit.
 // ----------------------------------------------------------------------------
 
-// 启动一次焦点切换动画；若被跳过（如关闭动画或盒数 > 3000）返回 false。
+// Start a focus transition, returning false when animation is skipped.
 bool TreemapAnimStart(HWND hwnd, const ss::Tree& tree,
                       uint32_t oldFocus, uint32_t newFocus,
                       const RECT& layoutArea,
@@ -107,13 +107,13 @@ bool TreemapAnimStart(HWND hwnd, const ss::Tree& tree,
                       const std::vector<TreemapBox>& newBoxes,
                       double nowMs, int durationMs = ss::kDefaultZoomTimeMs);
 
-// 绘制前按当前时间采样动画，返回是否还需下一帧。
+// Sample the animation at the current time before painting. Returns true if another frame is needed.
 bool TreemapAnimTick(HWND hwnd, double nowMs);
 
-// 立即取消并释放指定窗口的动画中间数据（用于缩放/过滤/刷新/窗口销毁）。
+// Cancel the window's animation and free its intermediate state on zoom, filter, refresh, or destruction.
 void TreemapAnimCancel(HWND hwnd);
 
-// 若指定窗口处于动画中，返回当前帧已插值的盒子数组指针；否则返回 nullptr。
+// Return the interpolated boxes for the current frame, or nullptr when the window is not animating.
 const std::vector<TreemapBox>* TreemapAnimCurrentBoxes(HWND hwnd);
 
 } // namespace ss::ui

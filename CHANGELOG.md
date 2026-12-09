@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.2.4] - 2026-12-10
+
+### Changed
+
+- Give the title bar and toolbar a shared background in both themes, with a slightly deeper shade in Dark.
+- Label current-folder sizes separately from scan, snapshot, and volume totals. Filtered views also show matched allocation.
+- Set the default treemap level brightness contrast to 25. Existing settings keep their saved value.
+- Shorten the Snapshot label and add an ellipsis to Export.
+- Refresh the English and Simplified Chinese README screenshots.
+
+### Added
+
+- Force Unregister in General settings removes old per-user NeoSniffer Explorer menu entries after you click OK, even if they point to another copy.
+
+### Fixed
+
+- Keep Help copy confirmation on the page where the copy occurred.
+
 ## [1.2.3] - 2026-12-09
 
 ### Added

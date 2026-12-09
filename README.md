@@ -27,7 +27,7 @@ and a standalone read-only MCP server.
 | Check for updates | Settings → About checks the latest stable GitHub release and opens it when a newer portable ZIP is available for the running build's architecture |
 | Windows context menu | Right-click a directory segment in the live scan path bar to open the system menu for that folder |
 | Bilingual UI | English and Simplified Chinese, following the Windows UI language by default |
-| Explorer integration | Optional per-user (`HKCU`) “Analyze with NeoSniffer” context menu for folders, directory backgrounds, and drives |
+| Explorer integration | Optional per-user (`HKCU`) “Analyze with NeoSniffer” context menu for folders, directory backgrounds, and drives. **Force Unregister** in General settings also removes entries from older copies. |
 | Diagnostic log | The Log button flags new warnings and errors, with details on scan fallback and incomplete directories |
 | MCP server | Standalone `NeoSniffer.Mcp.exe` speaking JSON-RPC 2.0 over stdio with 11 read-only analysis tools |
 

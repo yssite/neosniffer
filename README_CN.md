@@ -7,7 +7,7 @@
 
 [下载 NeoSniffer](https://github.com/yssite/neosniffer/releases/latest)
 
-![NeoSniffer 的浅色和深色矩形图](docs/screenshot.webp)
+![NeoSniffer 的浅色和深色矩形图](docs/screenshot-zh.webp)
 
 *浅色和深色主题，使用演示数据。*
 
@@ -26,7 +26,7 @@
 | 检查更新 | 在「设置 → 关于」手动检查 GitHub 最新稳定版，有适合当前程序架构的新版便携包时打开发布页 |
 | 系统右键菜单 | 在实时扫描视图的路径栏右键点击任意目录段，打开该目录的 Windows 系统菜单 |
 | 中英双语 | 简体中文 / 英文，默认跟随 Windows 系统界面语言 |
-| 资源管理器集成 | 可选的用户级（`HKCU`）右键菜单「使用 NeoSniffer 分析占用」，覆盖文件夹、目录空白处与驱动器 |
+| 资源管理器集成 | 可选的用户级（`HKCU`）右键菜单「使用 NeoSniffer 分析占用」，覆盖文件夹、目录空白处与驱动器。在常规设置中选择「强制取消注册」，可一并移除旧版留下的菜单项。 |
 | 诊断日志 | 有新的警告或错误时标记「日志」按钮，并记录扫描回退原因和未能完整枚举的目录 |
 | MCP 服务 | 独立进程 `NeoSniffer.Mcp.exe`，通过 stdio JSON-RPC 2.0 提供 11 个只读分析工具 |
 

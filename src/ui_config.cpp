@@ -532,7 +532,7 @@ struct LayoutMetrics {
     int TableRowH() const { return S(22); }
     int TableHeaderH() const { return S(22); }
     int TableNameColW() const { return S(170); }
-    int TableColorColW() const { return S(50); }  // Fits 18px swatch + unclipped "颜色"/"Color" header
+    int TableColorColW() const { return S(50); }  // Fits the 18 px swatch and the localized column heading.
     int TableSwatchSize() const { return S(16); }
     int ScrollbarW() const { return S(8); }
     int BodyScrollbarW() const { return S(8); }
@@ -629,6 +629,7 @@ enum class RowKind {
     Checkbox,
     ColorSwatch,
     Segmented,
+    ShellCleanup,
 };
 
 enum class FieldId {
@@ -701,6 +702,7 @@ enum class HitKind {
     BodyScrollThumb,
     BodyScrollTrack,
     AboutAction,
+    ShellCleanup,
 };
 
 struct HitTarget {
@@ -725,6 +727,7 @@ std::vector<SettingRow> BuildRowsForTab(TabId tab) {
                 {RowKind::Segmented, FieldId::Language, T(L"cfg.language")},
                 {RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.integration")},
                 {RowKind::Checkbox, FieldId::ShellIntegration, T(L"cfg.shell_integration")},
+                {RowKind::ShellCleanup, FieldId::None, T(L"cfg.shell_cleanup")},
             };
             break;
         case TabId::Scanning:
@@ -913,6 +916,7 @@ struct DialogState {
 
     // Cached shell integration registry presence on dialog open
     bool shellRegistered = false;
+    bool forceShellUnregister = false;
 
     // File classes table state
     int selectedClass = -1;
@@ -1198,6 +1202,9 @@ struct DialogState {
                     const int ctrlTop = y + (rowH - ctrlH) / 2;
 
                     switch (row.kind) {
+                        case RowKind::ShellCleanup:
+                            g.controlRect = RECT{innerL, y + m.S(3), kMinInt(innerR, innerL + m.S(144)), y + rowH - m.S(3)};
+                            break;
                         case RowKind::Checkbox: {
                             int sz = m.CheckboxSize();
                             int cy = y + (rowH - sz) / 2;
@@ -1377,7 +1384,9 @@ struct DialogState {
                 if (row.kind == RowKind::GroupHeader || row.kind == RowKind::Note) continue;
                 if (g.rowRect.bottom <= layout.bodyRect.top || g.rowRect.top >= layout.bodyRect.bottom) continue;
 
-                if (row.kind == RowKind::Segmented) {
+                if (row.kind == RowKind::ShellCleanup) {
+                    if (!forceShellUnregister && PtInRect(&g.controlRect, pt)) return {HitKind::ShellCleanup, i, 0};
+                } else if (row.kind == RowKind::Segmented) {
                     for (int s = 0; s < g.segCount && s < 3; ++s) {
                         if (PtInRect(&g.segRects[s], pt)) return {HitKind::RowSegButton, i, s};
                     }
@@ -1720,6 +1729,14 @@ void DrawSettingsBody(HDC hdc, const DialogState& st) {
             continue;
         }
 
+        if (row.kind == RowKind::ShellCleanup) {
+            const HitTarget action{HitKind::ShellCleanup, i, 0};
+            const wchar_t* label = st.forceShellUnregister ? ss::i18n::T(L"cfg.shell_cleanup_pending") : row.label;
+            DrawButtonFlat(hdc, st, rg.controlRect, label, false, st.hover == action,
+                           !st.forceShellUnregister, st.pressed == action);
+            continue;
+        }
+
         const bool ctrlHover = (st.hover.kind == HitKind::RowControl && st.hover.index == i);
         const bool isDragging = (st.dragSliderRow == i);
 
@@ -1851,12 +1868,14 @@ void DrawSettingsBody(HDC hdc, const DialogState& st) {
 
             case RowKind::GroupHeader:
             case RowKind::Note:
+            case RowKind::ShellCleanup:
                 break;
         }
 
-        // 1px divider between setting rows (0px row gap)
-        DrawLine1px(hdc, rg.rowRect.left, rg.rowRect.bottom - 1,
-                    rg.rowRect.right, rg.rowRect.bottom - 1, pal.border);
+        // Keep the Explorer toggle and its cleanup button in the same group.
+        if (row.field != FieldId::ShellIntegration)
+            DrawLine1px(hdc, rg.rowRect.left, rg.rowRect.bottom - 1,
+                        rg.rowRect.right, rg.rowRect.bottom - 1, pal.border);
     }
 
     // Unified 8px sharp scrollbar matching the File Classes table scrollbar
@@ -2193,6 +2212,7 @@ void HandleLButtonDown(DialogState& st, int x, int y) {
         case HitKind::FooterOk:
         case HitKind::FooterCancel:
         case HitKind::AboutAction:
+        case HitKind::ShellCleanup:
         case HitKind::TableAdd:
         case HitKind::TableDelete:
             if (hit.kind == HitKind::TableDelete && st.selectedClass < 0) break;
@@ -2207,6 +2227,7 @@ void HandleLButtonDown(DialogState& st, int x, int y) {
             if (row.kind == RowKind::Checkbox) {
                 bool next = !GetBoolField(st.draft, row.field);
                 SetBoolField(st.draft, row.field, next);
+                if (row.field == FieldId::ShellIntegration && next) st.forceShellUnregister = false;
                 InvalidateRect(st.hwnd, nullptr, FALSE);
             } else if (row.kind == RowKind::Slider) {
                 st.dragSliderRow = hit.index;
@@ -2458,6 +2479,9 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         st->AddFileClass();
                     } else if (pressed.kind == HitKind::TableDelete) {
                         st->DeleteSelectedFileClass();
+                    } else if (pressed.kind == HitKind::ShellCleanup) {
+                        st->forceShellUnregister = true;
+                        st->draft.shellIntegration = false;
                     } else if (pressed.kind == HitKind::AboutAction) {
                         if (pressed.index == kUpdateAction) {
                             auto check = std::make_shared<UpdateCheck>();
@@ -2629,7 +2653,7 @@ POINT ComputeCenteredOrigin(HWND owner, int winW, int winH) {
 
 }  // namespace
 
-bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode) {
+bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode, bool& forceShellUnregister) {
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     constexpr const wchar_t* kClassName = L"NeoSnifferConfigDialogCompact";
 
@@ -2780,6 +2804,7 @@ bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode) {
 
     if (state.accepted) {
         cfg = state.draft;
+        forceShellUnregister = state.forceShellUnregister;
         ss::i18n::Init(cfg.language);
         return true;
     }

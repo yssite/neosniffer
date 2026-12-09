@@ -94,8 +94,10 @@ static void CheckConfigSave(const std::wstring& prefix)
 {
     std::wstring path = prefix + L"config.xml";
     auto config = ss::AppConfig::Default();
+    Check(config.levelContrast == 25, "new configurations use level contrast 25");
     config.path = path;
     config.fontSize = 13;
+    config.levelContrast = 10;
     Check(config.Save(), "configuration saved by replacement");
     HANDLE locked = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     config.fontSize = 9;
@@ -103,6 +105,7 @@ static void CheckConfigSave(const std::wstring& prefix)
     if (locked != INVALID_HANDLE_VALUE) CloseHandle(locked);
     auto restored = ss::AppConfig::Default();
     Check(restored.Load(path) && restored.fontSize == 13, "failed replacement preserves the previous configuration");
+    Check(restored.levelContrast == 10, "existing configurations keep their saved level contrast");
     DeleteFileW(path.c_str());
     Check(WriteFixture(path, "<SpaceSnifferConfig><fontSize>16</fontSize>") &&
           !restored.Load(path) && restored.fontSize == 13,

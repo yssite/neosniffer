@@ -31,10 +31,10 @@ Each hard-link path contributes its logical size. The shared allocated bytes are
 - **Start page:** Lists ready and unready logical drives with label, filesystem, usage progress bar (`<80%` accent, `>=80%` amber, `>=92%` red, shown when table width `>= 560 px` at 96 DPI), and `Free / Total`.
 - **Breadcrumb bar:**
   - Left: clickable ancestor chain from scan root to current focus (collapsing middle segments to `…` in narrow windows while preserving the current focus segment).
-  - Right: focused node's **Disk** and **Logical** sizes side-by-side (`Disk X · Logical Y`), plus an active filter pill with one-click `×` clear when filtered.
+  - Right: the current folder's `Folder allocated X · Logical Y`. When filtered, both sizes reflect matching files in that folder, with a filter pill and a one-click `×` clear when space permits.
 - **Status bar:**
-  - Left priority: active scan/error state → filtering or exporting → hovered tab full path → timed notice (e.g. copied path / saved snapshot, 3.5 s) → stale view hint, Start ready hint, or view summary (`<files> files · <folders> folders · <disk> · <MFT Direct | Dir Enum | Snapshot>`).
-  - Right: when filtered, `Filtered · <matched disk> / <unfiltered root disk>`; when unfiltered on a volume with known capacity, `Scanned <root disk> · Free <volumeFree> / Volume <volumeTotal>`; otherwise `Scanned <root disk>`.
+  - Left priority: active scan/error state → filtering or exporting → hovered tab full path → timed notice (e.g. copied path / saved snapshot, 3.5 s) → stale view hint, Start ready hint, or file and folder counts with the scan mode.
+  - Right: total allocated space for the scan or snapshot, followed by matched allocated space when filtered. For a live whole-volume scan with known capacity, a separate group shows `Volume free X · Capacity Y` when space permits.
   - Log messages write to the Log window and never overwrite the view summary.
 - **Treemap tooltip:**
   - Regular file/folder: name (with tag dot if directly tagged), full path (path-ellipsized), `Disk <size> (<share % of current focus>) · Logical <size>` (+ direct child count for folders), and optional modified timestamp / relative age.
@@ -64,15 +64,15 @@ Every view tab transitions cleanly through explicit states rendered either on th
 
 ## Visual Hierarchy, DPI, and Theme Rules
 
-- **Nested containers:** Folders reserve a tinted header band and inner child-well padding. From outside to inside, folder fills lighten in dark mode and darken in light mode. The first few steps are controlled by `levelContrast` (`0..50`) and taper at deeper levels. `borderContrast` (`0..50`) controls the seams. Dark uses light labels and Light uses dark labels. Tile fills adapt to preserve at least 4.5:1 contrast against size labels.
+- **Nested containers:** Folders reserve a tinted header band and inner child-well padding. From outside to inside, folder fills lighten in dark mode and darken in light mode. The first few steps are controlled by `levelContrast` (`0..50`, default `25`) and taper at deeper levels. `borderContrast` (`0..50`) controls the seams. Dark uses light labels and Light uses dark labels. Tile fills adapt to preserve at least 4.5:1 contrast against size labels.
 - **Color modes (`Ctrl+T`):** Type Colors (default) colors files by extension group, which users can edit in **Settings → File Types**. Turning it off uses the uniform file color.
 - **Proportions bias (`-60..+60`):** Applied inside `SquarifyLayout`'s virtual aspect space so tiles bias taller/wider without ever overflowing or clipping outside the viewport.
 - **Zoom:** The default duration is 220 ms for new configurations. Existing configurations retain their saved duration.
 - **Unified sharp precision language:** All in-app chrome, toolbar controls, tabs, popup menus, filter chips, state buttons, Settings controls, Help dialog, treemap tooltips, and tag badges use crisp `0 px` square geometry with 1 px structural borders and a harmonized cool-neutral Dark/Light surface hierarchy, while top-level windows preserve Windows 11's native default outer corners.
-- **Toolbar:** Log and Help follow the workspace controls, and the Settings gear stays at the right edge. A **More** menu (`Alt+Down`) holds secondary commands when space runs short. Toolbar tips appear below their buttons after a short delay.
+- **Toolbar:** **New Scan** opens Start for drive or folder selection. **Export…** opens the export format menu. **Snapshot** opens the save dialog for the active scan or snapshot. Log and Help follow the workspace controls, and the Settings gear stays at the right edge. A **More** menu (`Alt+Down`) holds secondary commands when space runs short. Toolbar tips appear below their buttons after a short delay.
 - **Help & MCP Guide:** Help opens **Quick Start**, with tabs for **Filter & Tags**, **MCP for AI**, and **CLI & Snapshots**. `F1` opens Quick Start, or Filter & Tags while the filter editor has focus. The MCP tab provides copyable setup instructions and JSON for the local MCP program.
 - **Per-Monitor V2 DPI:** Main window, Start page, views, Settings, Log, and Help windows scale dynamically via `WM_DPICHANGED` and `GetDpiForWindow`.
-- **Theme synchronization:** Supports `System` (default, reads `HKCU\...\Personalize\AppsUseLightTheme` and responds to `WM_SETTINGCHANGE` `ImmersiveColorSet`), `Dark`, and `Light`. Applies DWM dark title bar/caption/border attributes (`20`/`19`, `34`, `35`, `36`) and custom-draws toolbar, popups, tabs, status bar, tooltips, and dialogs.
+- **Theme synchronization:** Supports `System` (default, reads `HKCU\...\Personalize\AppsUseLightTheme` and responds to `WM_SETTINGCHANGE` `ImmersiveColorSet`), `Dark`, and `Light`. Applies DWM dark title bar/caption/border attributes (`20`/`19`, `34`, `35`, `36`) and custom-draws toolbar, popups, tabs, status bar, tooltips, and dialogs. Where DWM supports custom caption colors, the main title bar and toolbar share a background in both themes.
 
 ## Navigation & Interaction Summary
 

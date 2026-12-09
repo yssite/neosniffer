@@ -22,7 +22,7 @@ template<typename T>
 using ComPtr = std::unique_ptr<T, ReleaseCom>;
 
 // ============================================================================
-// 公共基础数学与几何工具（不依赖 <cmath>，规避 <windows.h> min/max 宏冲突）
+// Math and geometry helpers independent of Windows min/max macros.
 // ============================================================================
 
 template <typename T>
@@ -76,7 +76,7 @@ inline bool RectIntersects(const RECT& a, const RECT& b)
 }
 
 // ============================================================================
-// C++20 节点/路径/时间适配工具（零堆分配读取名称，兼容 core.h 字段）
+// Tree node, path, and time helpers. Node names are accessed without heap allocation.
 // ============================================================================
 
 struct WStrSpan
@@ -176,23 +176,23 @@ inline uint64_t GetNodeModTime(const TNode& n)
 }
 
 // ============================================================================
-// 容器几何公式（布局模块与绘制模块共享同一套标题带与子区内缩参数）
+// Container geometry shared by layout and rendering.
 // ============================================================================
 
-// 标题带高度公式：
-//   - depth == 1: S(19)   顶层容器留足呼吸感
-//   - depth == 2: S(18)   二级容器紧凑清晰
-//   - depth >= 3: S(17)   深层容器节约纵向空间，同时严格落于 S(17..19) 区间
-//   按 DPI 缩放，保证至少 14px 以完整容纳 7pt 标题文字。
+// Header height by depth
+//   - depth == 1: S(19) for top-level containers.
+//   - depth == 2: S(18) for second-level containers.
+//   - depth >= 3: S(17) to save vertical space in nested containers.
+//   Scale with DPI, keeping at least 14 px for 7 pt header text.
 inline int ContainerHeaderHeight(int depth, int dpi)
 {
     int basePx = (depth <= 1) ? 19 : ((depth == 2) ? 18 : 17);
     return MaxVal(14, ScalePx(basePx, dpi));
 }
 
-// 容器“外框”彩色边厚度（不含最外 1px 暗边框）：
-//   - 浅层（depth <= 2）：S(2)（96dpi=2px, 120dpi=3px），盒子套盒子轮廓醒目
-//   - 深层（depth >= 3）：1px（高 DPI 下至少 1px），避免深层嵌套过度吞噬子区
+// Colored rim width, excluding the outer 1 px border.
+//   - depth <= 2: S(2) to distinguish the outer levels.
+//   - depth >= 3: 1 px to leave room for nested children.
 inline int ContainerRimPad(int depth, int dpi)
 {
     if (depth <= 2) return MaxVal(2, ScalePx(2, dpi));
@@ -201,21 +201,21 @@ inline int ContainerRimPad(int depth, int dpi)
 
 struct ContainerGeometry
 {
-    RECT headerRect;     // 标题带矩形（位于外框 1px 边框内侧顶部）
-    RECT childWellRect;  // 子区外边界（位于标题带下方且四周内缩，其边缘绘制 1px 深色内缝）
+    RECT headerRect;     // Header strip inside the outer border
+    RECT childWellRect;  // Inset child area with a 1 px inner seam
 };
 
-// 由容器外矩形计算标题带与子区：
-//   - 最外侧 1px：容器外边框（分隔同级兄弟）
-//   - 顶部紧接 headerH：标题带（背景为容器基色加深 8%）
-//   - 标题带下方留 1px 内缩 + 左右底留 rimPad（容器自身填充即“外框”）
-//   - 子项全部布局在 childWellRect 内，childWellRect 边线即 1px 深色内缝
+// Derive the header and child area from the outer box.
+//   - The outer 1 px border separates adjacent containers.
+//   - The header occupies the next headerH pixels and uses a darker fill.
+//   - A 1 px inset below the header and the side and bottom rim leave a visible frame.
+//   - Children stay inside childWellRect, whose edge forms the inner seam.
 inline ContainerGeometry ComputeContainerGeometry(const RECT& outer, int depth, int dpi)
 {
     int headerH = ContainerHeaderHeight(depth, dpi);
     int rimPad  = ContainerRimPad(depth, dpi);
-    int sideIn  = 1 + rimPad;            // 1px 外边框 + rimPad 彩色外框
-    int topIn   = 1 + headerH + 1;       // 1px 上外框 + 标题带 + 1px 上内缩
+    int sideIn  = 1 + rimPad;            // Outer border plus colored rim
+    int topIn   = 1 + headerH + 1;       // Top border, header, and inner inset
 
     int hdrBot = MinVal(outer.bottom - 1, outer.top + 1 + headerH);
     RECT hdr{ outer.left + 1, outer.top + 1, outer.right - 1, hdrBot };
@@ -229,7 +229,7 @@ inline ContainerGeometry ComputeContainerGeometry(const RECT& outer, int depth, 
 }
 
 // ============================================================================
-// 模块一：布局（Squarified 嵌套容器布局）
+// Nested squarified layout
 // ============================================================================
 
 struct RectD
@@ -324,8 +324,8 @@ void CollectNestedBoxes(const ss::Tree& t, uint32_t node, int depth,
     const int dpi = (opt.dpi > 0) ? opt.dpi : 96;
     const double minSz = MaxVal(1.0, opt.minElementSizePx);
 
-    // 深度大于 0 时，当前节点本身是一个容器盒子：
-    // 需在顶部预留标题带（S(17..19)）并四周内缩，再决定子区是否足以继续下钻。
+    // At positive depth this node has a container box.
+    // Reserve its header and rim before subdividing the remaining area.
     double cx = x, cy = y, cw = w, ch = h;
     if (depth > 0) {
         bool beyondBudget = (depth >= opt.detailLevel);
@@ -392,7 +392,7 @@ void CollectNestedBoxes(const ss::Tree& t, uint32_t node, int depth,
         box.depth = depth + 1;
         outBoxes.push_back(box);
 
-        // 仅文件夹/驱动器继续递归下钻；若下钻后未产生任何可见子项，该节点自然保持为叶子绘制
+        // Only directories subdivide. A directory without visible children is drawn as a leaf.
         if (t.nodes[kids[i]].IsFolder() && t.nodes[kids[i]].firstChild != ss::Node::kNone) {
             CollectNestedBoxes(t, kids[i], depth + 1, r.x, r.y, r.w, r.h, opt, outBoxes);
         }
@@ -400,7 +400,7 @@ void CollectNestedBoxes(const ss::Tree& t, uint32_t node, int depth,
 }
 
 // ============================================================================
-// 模块二：绘制（色彩与层级提亮 + 四档字体与字宽缓存 + 嵌套容器与标签渲染）
+// Rendering colors, fonts, labels, and containers
 // ============================================================================
 
 struct HslColor
@@ -472,7 +472,7 @@ inline COLORREF BlendColor(COLORREF a, COLORREF b, double t)
     return RGB(ClampByte(r), ClampByte(g), ClampByte(bl));
 }
 
-// sRGB -> 线性亮度查找表（256 项初始化一次）
+// sRGB-to-linear luminance lookup table initialized once.
 inline double SrgbByteToLinear(int ch)
 {
     static double table[256];
@@ -626,9 +626,9 @@ inline COLORREF ComputeBoxColor(const ss::Node& node, int depth, const TreemapSt
 }
 
 // ============================================================================
-// 静态 GDI 资源缓存（四档字号 10/9/8/7pt + ASCII/CJK 字宽表 + DIB 缓冲）
-// - 所有 CreateFontW / CreateCompatibleDC / CreateDIBSection 在析构时配对释放
-// - 运行期零每帧字体创建、零 GDI 泄漏
+// Cached GDI resources include four font sizes, ASCII and CJK widths, and DIBs.
+// Fonts, device contexts, and bitmaps are released by the cache destructor.
+// The cache avoids creating fonts each frame.
 // ============================================================================
 
 constexpr int kFontTierCount = 4; // 0: 10pt, 1: 9pt, 2: 8pt, 3: 7pt
@@ -656,13 +656,13 @@ struct GdiCache
     int   hTipTitle    = 18;
     int   hTipBody     = 15;
 
-    // 1x1 32-bit DIB 用于纯色半透明 AlphaBlend
+    // 1x1 32-bit DIB for blending a translucent solid color.
     HDC       alphaDc     = nullptr;
     HBITMAP   alphaBmp    = nullptr;
     HGDIOBJ   alphaOld    = nullptr;
     uint32_t* alphaBits   = nullptr;
 
-    // 可复用 32-bit 预乘 DIB，用于抗锯齿角标点与圆角阴影 Tooltip
+    // Reusable premultiplied DIB for antialiased tag dots and tooltip shadows.
     HDC       scratchDc   = nullptr;
     HBITMAP   scratchBmp  = nullptr;
     HGDIOBJ   scratchOld  = nullptr;
@@ -771,7 +771,7 @@ struct GdiCache
         }
         DestroyFonts();
 
-        // 默认 fontSize == 9 时四档严格为 10 / 9 / 8 / 7pt；若用户在配置中调整字号则整体平移且不低于 7pt
+        // The default 9 pt setting uses 10/9/8/7 pt. User settings shift all tiers, with a 7 pt minimum.
         int shift = ClampVal(basePt - 9, -2, 6);
         const int tierPts[kFontTierCount] = {
             MaxVal(7, 10 + shift),
@@ -789,7 +789,7 @@ struct GdiCache
             int fallbackAvg = MaxVal(4, ScalePx(pt - 2, dpi));
             FillCharWidthTable(dc, regFont[i],  fallbackAvg, regCharW[i],  regCjkW[i],  regEllipsisW[i]);
             FillCharWidthTable(dc, semiFont[i], fallbackAvg, semiCharW[i], semiCjkW[i], semiEllipsisW[i]);
-            // 快速剔除下限：3 个极窄字符的像素宽
+            // Fast reject threshold based on the width of three narrow characters.
             min3FloorW[i] = MaxVal(6, static_cast<int>(regCharW[i]['i']) * 3);
         }
 
@@ -913,7 +913,7 @@ inline GdiCache& GetGdiCache()
     return cache;
 }
 
-// 利用缓存字宽表在纯 CPU 侧 O(len) 估算像素宽（单帧零额外 GDI 度量调用）
+// Estimate text width in O(length) using the cached glyph widths.
 inline int EstimateTextWidthPx(const GdiCache& cache, int tier, bool semibold,
                                const wchar_t* s, size_t len)
 {
@@ -929,14 +929,14 @@ inline int EstimateTextWidthPx(const GdiCache& cache, int tier, bool semibold,
 }
 
 // ----------------------------------------------------------------------------
-// 标签字号分档策略（10 / 9 / 8 / 7pt）：
-//   1. 高度 < 9px 直接不绘制，避免产生挤扁噪点。
-//   2. 先按 10 -> 9 -> 8 -> 7pt 尝试能否放下“完整名字”（优先免省略号展示全名，
-//      例如小格子自动缩到 8pt/7pt 完整显示 cas_18.cas）。
-//   3. 若即使 7pt 也放不下完整名字，再按 10 -> 9 -> 8 -> 7pt 从大到小试：
-//      - 10/9/8pt 需同时容纳前 3 个字符 + 省略号宽度且高度匹配，避免只露出 1 字符；
-//      - 最低档 7pt 只要能放下前 min(3, len) 个字符且高度 >= 9px 即绘制（DT_END_ELLIPSIS）。
-//   4. 若 7pt 下仍放不下 3 个字符，返回 -1（不绘制）。
+// Choose among the 10, 9, 8, and 7 pt label fonts.
+//   1. Skip boxes below 9 px tall.
+//   2. Try to fit the full name from the largest font to the smallest.
+//      A smaller font can preserve a full name such as cas_18.cas.
+//   3. If the full name never fits, try truncation from largest to smallest.
+//      At 10, 9, and 8 pt, reserve space for three characters and the ellipsis.
+//      At 7 pt, allow truncation when the first min(3, len) characters fit.
+//   4. Return -1 when the smallest font still cannot fit the minimum label.
 // ----------------------------------------------------------------------------
 inline int SelectLabelFontTier(const GdiCache& cache, bool semibold,
                                const wchar_t* s, size_t len,
@@ -952,7 +952,7 @@ inline int SelectLabelFontTier(const GdiCache& cache, bool semibold,
         return availH >= cache.fontH[t] - 1;
     };
 
-    // Pass A：从大到小找能完整放下全名的最大字号
+    // Pass A finds the largest font that fits the full name.
     for (int t = minTier; t < kFontTierCount; ++t) {
         if (!heightFits(t)) continue;
         if (EstimateTextWidthPx(cache, t, semibold, s, len) <= availW) {
@@ -960,7 +960,7 @@ inline int SelectLabelFontTier(const GdiCache& cache, bool semibold,
         }
     }
 
-    // Pass B：全名放不下，按 10 -> 9 -> 8 -> 7pt 从大到小试能否放下 >= 3 字符
+    // Pass B finds the largest font that can show a meaningful truncated label.
     const size_t prefixLen = MinVal<size_t>(3, len);
     for (int t = minTier; t < kFontTierCount; ++t) {
         if (!heightFits(t)) continue;
@@ -975,7 +975,7 @@ inline int SelectLabelFontTier(const GdiCache& cache, bool semibold,
 }
 
 // ============================================================================
-// 高效零泄漏 GDI 绘制原语（DC_BRUSH + AlphaBlend）
+// GDI fill and blend primitives using cached resources.
 // ============================================================================
 
 struct FastBrushState
@@ -1066,7 +1066,7 @@ inline void DrawAlphaFrame1px(HDC dc, const RECT& r, COLORREF color, BYTE alpha)
     FillRectAlpha(dc, right, color, alpha);
 }
 
-// 支持小数像素宽（1.5px 悬停 / 2.5px 选中）的内描边
+// Inset outlines with fractional widths for hover (1.5 px) and selection (2.5 px).
 inline void DrawFractionalInnerStroke(HDC dc, const RECT& r, COLORREF color,
                                       double pxAt96, int dpi)
 {
@@ -1084,30 +1084,30 @@ inline void DrawFractionalInnerStroke(HDC dc, const RECT& r, COLORREF color,
     }
 }
 
-// 锐利直角标签角标（GDI 与 Direct2D 像素级一致）
+// Square tag badges shared by GDI and Direct2D.
 inline COLORREF TagBadgeColor(int tag)
 {
     switch (tag) {
-        case 1:  return RGB(0xEF, 0x44, 0x44); // 红
-        case 2:  return RGB(0xF5, 0xB8, 0x2E); // 黄
-        case 3:  return RGB(0x34, 0xC7, 0x59); // 绿
-        case 4:  return RGB(0x3B, 0x82, 0xF6); // 蓝
+        case 1:  return RGB(0xEF, 0x44, 0x44); // Red
+        case 2:  return RGB(0xF5, 0xB8, 0x2E); // Yellow
+        case 3:  return RGB(0x34, 0xC7, 0x59); // Green
+        case 4:  return RGB(0x3B, 0x82, 0xF6); // Blue
         default: return RGB(0x00, 0x00, 0x00);
     }
 }
 
 // ============================================================================
-// 零每帧分配渲染暂存缓冲（SnappedBox + 开放定址节点哈希表）
+// Reusable snapped boxes and an open-addressed node lookup table.
 // ============================================================================
 
 struct SnappedBox
 {
     uint32_t node;
     int      depth;
-    RECT     rc;                // 整数像素外框
-    COLORREF fill;              // 容器/叶子基色
-    COLORREF headerBg;          // 容器标题带背景色（fill 加深 8%）
-    bool     hasDrawnChildren;  // 是否有子节点在当前帧被绘制
+    RECT     rc;                // Pixel-aligned bounds
+    COLORREF fill;              // Base fill for a container or leaf
+    COLORREF headerBg;          // Darker fill used by the container header
+    bool     hasDrawnChildren;  // Whether the container has visible children this frame
 };
 
 struct FlatNodeMap
@@ -1175,7 +1175,7 @@ inline RenderScratch& GetRenderScratch()
 }
 
 // ============================================================================
-// Tooltip 路径中间省略 + 时间/年龄格式化
+// Middle-ellipsized tooltip paths and time formatting.
 // ============================================================================
 
 inline std::wstring TruncateMiddlePath(HDC dc, HFONT font, const wchar_t* value, int length, int maxW)
@@ -1293,23 +1293,23 @@ inline int MeasureTextWidth(HDC dc, HFONT font, const std::wstring& s)
 }
 
 // ============================================================================
-// 模块三：缩放动画（ease-out，节点匹配插值，>3000 盒自动跳过）
+// Focus zoom animation
 //
-// 动画插值与跳过条件说明：
-//   - 跳过条件：durationMs <= 0（用户关闭动画）、旧/新布局为空，或任一侧盒数 > 3000
-//     （规模保护，避免超大目录缩放掉帧）。
-//   - 缓动曲线：三次 ease-out：easeT = 1 - (1 - t)^3，t ∈ [0, 1]。
-//   - 节点匹配（以树节点索引 node 为 ID）：
-//       1. 旧新共存节点：rc = lerp(oldRc, newRc, easeT)。
-//       2. 仅新布局节点（展开进入）：
-//          - 若 node == oldFocus（返回上层）：从整个画布缩回新位置；
-//          - 若某祖先存在于旧布局：按比例映射进该祖先旧矩形内，形成平滑镜头放大展开；
-//          - 否则若父节点已在新布局中：随父节点起始矩形同步展开；
-//          - 其余顶层新兄弟：从自身中心展开。
-//       3. 仅旧布局节点（缩小淡出）：
-//          - 向新布局中最近可见祖先的中心（或旧父矩形/自身中心）缩小至 0×0，
-//            透明度按 (1 - easeT) 线性淡出。
-//   - 动画期间不重算布局，只对预构建轨迹做线性插值；结束后立即销毁 Session 释放内存。
+// Transition rules
+//   - Skip when disabled, a layout is empty, or either layout exceeds 3,000 boxes.
+//     The box limit prevents dropped frames on large layouts.
+//   - Use cubic ease-out (1 - (1 - t)^3).
+//   - Match boxes by tree node index.
+//       1. Interpolate matching nodes between their old and new rectangles.
+//       2. For nodes entering the layout:
+//          The old focus starts at the full canvas when navigating to its parent.
+//          Descendants start inside the closest ancestor visible in the old layout.
+//          Children of a parent already in the old layout expand with that parent.
+//          Other top-level siblings expand from their own centers.
+//       3. For nodes leaving the layout:
+//          Shrink toward the nearest visible ancestor or the old parent's center.
+//          Fade opacity linearly using 1 - t.
+//   - Interpolate precomputed tracks without laying out again, then release the session.
 // ============================================================================
 
 constexpr size_t kAnimMaxBoxes = 3000;
@@ -1329,9 +1329,9 @@ struct AnimSession
     int durationMs = ss::kDefaultZoomTimeMs;
     double   easeT      = 0.0;
 
-    std::vector<AnimTrack>  activeTracks; // 匹配节点 + 新展开节点
-    std::vector<AnimTrack>  exitTracks;   // 旧布局消失节点（向父中心缩小淡出）
-    std::vector<TreemapBox> currentBoxes; // 当前帧插值结果（复用于零拷贝绘制）
+    std::vector<AnimTrack>  activeTracks; // Matched and entering nodes
+    std::vector<AnimTrack>  exitTracks;   // Exiting nodes
+    std::vector<TreemapBox> currentBoxes; // Reusable interpolated boxes for the current frame
 };
 
 inline std::vector<AnimSession>& GetAnimSessions()
@@ -1413,7 +1413,7 @@ inline void UpdateAnimCurrentBoxes(AnimSession& sess, double easeT)
 } // anonymous namespace
 
 // ============================================================================
-// 公开接口实现
+// Public layout and rendering functions
 // ============================================================================
 
 void LayoutTreemap(const ss::Tree& tree, uint32_t focusNode,
@@ -1599,7 +1599,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
     const int dpi = (style.dpi > 0) ? style.dpi : 96;
     GdiCache& cache = GetGdiCache();
 
-    // 1) 过滤可见矩形、整数对齐（Round(x+w) 消除相邻拼缝），并复用静态暂存缓冲
+    // Filter visible boxes, snap shared edges, and reuse the rendering scratch buffer.
     RenderScratch& scratch = GetRenderScratch();
     auto& items = scratch.items;
     items.clear();
@@ -1633,12 +1633,12 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
 
     if (items.empty()) return;
 
-    // 按 depth 升序稳定排序：确保父容器先画、子项后画
+    // Stable depth sort draws parents first.
     std::stable_sort(items.begin(), items.end(), [](const SnappedBox& a, const SnappedBox& b) {
         return a.depth < b.depth;
     });
 
-    // O(N) 标记哪些容器本帧有子项被绘制（复用开放定址哈希表，零每帧大分配）
+    // Mark containers with visible children in one pass using the reusable node lookup.
     scratch.nodeToItem.Reset(items.size());
     for (size_t i = 0; i < items.size(); ++i) {
         scratch.nodeToItem.Insert(items[i].node, static_cast<uint32_t>(i));
@@ -1653,9 +1653,9 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
     }
 
     // ------------------------------------------------------------------------
-    // Pass 1：盒体填色 + 外框 + 标题带 + 子区内侧 1px 深色缝（“盒子套盒子”）
-    //   性能优化：普通矩形仅需 2 次 FillRect（先画外边框色再画内缩 1px 填充色），
-    //   比 1 填色 + 4 边框减少 60% GDI 调用，9000 盒单帧稳控在 < 15ms。
+    // Pass 1 draws fills, borders, headers, and the 1 px inner seam.
+    // Two fills draw an ordinary box: one for the border and one for its interior.
+    // This avoids four separate edge draws.
     // ------------------------------------------------------------------------
     const int bc = ClampVal(style.borderContrast, 0, 50);
     const double outerSeamStr = (bc <= 0) ? 0.0 : (0.34 + 0.50 * (static_cast<double>(bc) / 50.0));
@@ -1689,13 +1689,13 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
         if (sb.hasDrawnChildren && w >= 8 && h >= 18) {
             ContainerGeometry geom = ComputeContainerGeometry(sb.rc, sb.depth, dpi);
 
-            // 1) 顶部标题带（加深 8%）
+            // 1) Draw the header with a darker fill.
             if (geom.headerRect.right > geom.headerRect.left &&
                 geom.headerRect.bottom > geom.headerRect.top) {
                 paint.Fill(geom.headerRect, sb.headerBg);
             }
 
-            // 2) 容器子区边界 1px 深色缝（紧贴外框彩色边内侧，与子项外框对齐）
+            // 2) Draw the inner seam along the child area boundary.
             int ww = RectW(geom.childWellRect);
             int wh = RectH(geom.childWellRect);
             if (ww >= 3 && wh >= 3) {
@@ -1714,15 +1714,15 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
     }
 
     // ------------------------------------------------------------------------
-    // Pass 2：四档自适应标签绘制与标签角标（tag 1..4）
-    //   - 容器（hasDrawnChildren）：标题带左对齐 semibold 名字 + 右对齐小一号大小
-    //   - 叶子（!hasDrawnChildren）：整块垂直+水平居中绘制（名字 + 可选第二行大小）
+    // Pass 2 draws adaptive labels and tag badges.
+    //   - Containers use a left-aligned semibold name and a smaller right-aligned size.
+    //   - Leaves center the name and an optional second line for size.
     // ------------------------------------------------------------------------
 
-    const int hdrPadL     = ScalePx(4, dpi);   // 标题带左侧 4px 内边距
+    const int hdrPadL     = ScalePx(4, dpi);   // Left padding inside the header
     const int hdrPadR     = ScalePx(4, dpi);
     const int hdrSizeGap  = ScalePx(6, dpi);
-    const int hdrSizeMinSpare = ScalePx(60, dpi); // 右侧大小要求至少 60px 余量
+    const int hdrSizeMinSpare = ScalePx(60, dpi); // Minimum room for a right-aligned size
     const int dotDia      = MaxVal(5, ScalePx(7, dpi));
     const int dotMargin   = ScalePx(4, dpi);
     const COLORREF dotRim = style.dark ? RGB(0x10, 0x10, 0x16) : RGB(0xFF, 0xFF, 0xFF);
@@ -1737,8 +1737,8 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
         WStrSpan nameSpan = GetNodeNameSpan(tree, sb.node);
 
         if (sb.hasDrawnChildren) {
-            // ---- 容器：仅在顶部标题带绘制名字、右侧大小与可选标签角标 ----
-            // 若动画缩放过程中容器被压扁至不足以绘制标题带，则跳过以免文字覆盖子项
+            // Container labels and the tag badge are confined to the header.
+            // Skip the label when the animated container is too short to separate it from its children.
             if (w < 8 || h < 18) continue;
             ContainerGeometry geom = ComputeContainerGeometry(sb.rc, sb.depth, dpi);
             const RECT& hdr = geom.headerRect;
@@ -1758,7 +1758,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
             int availW = rightEdge - leftEdge;
             if (availW < cache.min3FloorW[kFontTierCount - 1] || nameSpan.len == 0) continue;
 
-            // 容器标题带优先使用 9/8/7pt（顶层 19px 时可上到 10pt），永远尝试画名字
+            // Try the largest header font that fits, including 10 pt on top-level boxes.
             int minTier = (sb.depth <= 1 && hdrH >= cache.fontH[0]) ? 0 : 1;
             int nameTier = SelectLabelFontTier(cache, true, nameSpan.data, nameSpan.len,
                                                availW, hdrH, minTier);
@@ -1770,13 +1770,13 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
 
             COLORREF primaryCol = TileText(style.dark);
 
-            // 检查是否绘制右对齐大小（无 60px 余量时省略）
+            // Show the right-aligned size only when the header has enough room.
             int nameRight = rightEdge;
             if (availW >= hdrSizeMinSpare + ScalePx(28, dpi)) {
                 int sizeTier = MinVal(kFontTierCount - 1, nameTier + 1);
                 std::wstring szText = ss::FmtSize(n.disk);
                 int szW = EstimateTextWidthPx(cache, sizeTier, false, szText.c_str(), szText.size());
-                int szBoxW = szW + ScalePx(4, dpi); // 留出 ClearType 微小余量避免左边缘裁剪
+                int szBoxW = szW + ScalePx(4, dpi); // Allow for ClearType overhang at the left edge.
                 int fullNameW = EstimateTextWidthPx(cache, nameTier, true, nameSpan.data, nameSpan.len);
 
                 bool enoughSpare =
@@ -1795,7 +1795,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
                 }
             }
 
-            // 若因绘制大小导致名字区变窄，重新确保名字字号适配剩余宽度
+            // Re-fit the name after reserving room for the size.
             int nameAvailW = nameRight - leftEdge;
             if (nameAvailW < availW) {
                 int refitTier = SelectLabelFontTier(cache, true, nameSpan.data, nameSpan.len,
@@ -1813,7 +1813,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
             continue;
         }
 
-        // ---- 叶子节点：标签角标（右上角）+ 名字与大小整块垂直居中绘制 ----
+        // Leaves use a top-right badge and centered labels.
         bool drewLeafBadge = false;
         if (tag >= 1 && tag <= 4 && w >= dotDia + dotMargin * 2 && h >= dotDia + dotMargin * 2) {
             int bx = sb.rc.right - dotMargin - dotDia;
@@ -1822,7 +1822,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
             drewLeafBadge = true;
         }
 
-        // 快速高度/宽度剪枝（高度 < 9px 或极窄直接跳过，不创建任何字符串或计算色彩）
+        // Reject short or very narrow boxes before formatting labels or choosing colors.
         int padX = (w >= 44) ? ScalePx(4, dpi) : ((w >= 24) ? 2 : 1);
         int padY = (h >= 24) ? ScalePx(2, dpi) : 1;
         int innerL = sb.rc.left + padX;
@@ -1847,7 +1847,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
         HFONT nameFont = isFolderLeaf ? cache.semiFont[nameTier] : cache.regFont[nameTier];
         int nameH = cache.fontH[nameTier];
 
-        // 判断是否有足够纵向与横向空间显示第二行大小（小一号字号）
+        // Check available height and width for a second line with the size.
         int sizeTier = MinVal(kFontTierCount - 1, nameTier + 1);
         int sizeH    = cache.fontH[sizeTier];
         int lineGap  = (availH >= nameH + sizeH + 4) ? ScalePx(1, dpi) : 0;
@@ -1858,7 +1858,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
             szText = ss::FmtSize(n.disk);
             if (!szText.empty()) {
                 int szW = EstimateTextWidthPx(cache, sizeTier, false, szText.c_str(), szText.size());
-                // 若当前字号装不下完整大小，则再降一档到 7pt 尝试
+                // Try a smaller name font if the complete name does not fit.
                 if (szW > availW && sizeTier < kFontTierCount - 1) {
                     sizeTier = kFontTierCount - 1;
                     sizeH = cache.fontH[sizeTier];
@@ -1887,7 +1887,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
             paint.Text(szText.c_str(), static_cast<int>(szText.size()), r2,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         } else {
-            // 单行垂直+水平居中
+            // Center the single-line label.
             RECT r1{ innerL, innerT, innerR, innerB };
             paint.Font(nameFont);
             paint.TextColor(primaryCol);
@@ -1897,7 +1897,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
     }
 
     // ------------------------------------------------------------------------
-    // Pass 3：悬停（轻度高光 + 1.5px 白/黑描边）与选中（2.5px 强调色描边）
+    // Pass 3 draws the hover highlight and selection outlines.
     // ------------------------------------------------------------------------
     if (hoverItemIdx >= 0) {
         const SnappedBox& hb = items[static_cast<size_t>(hoverItemIdx)];
@@ -2101,7 +2101,7 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::Tree& t
 } // namespace
 
 // ============================================================================
-// 缩放动画公开接口实现
+// Public focus animation functions
 // ============================================================================
 
 bool TreemapAnimStart(HWND hwnd, const ss::Tree& tree,
@@ -2113,7 +2113,7 @@ bool TreemapAnimStart(HWND hwnd, const ss::Tree& tree,
 {
     EraseAnimSession(hwnd);
 
-    // 跳过条件：关闭动画 / 无效窗口 / 任一布局为空 / 盒数 > 3000 规模保护
+    // Skip when disabled, the window or layouts are invalid, or the box limit is exceeded.
     if (!hwnd || durationMs <= 0) return false;
     if (oldBoxes.empty() || newBoxes.empty()) return false;
     if (oldBoxes.size() > kAnimMaxBoxes || newBoxes.size() > kAnimMaxBoxes) return false;
@@ -2137,7 +2137,7 @@ bool TreemapAnimStart(HWND hwnd, const ss::Tree& tree,
         newMap.Insert(newBoxes[i].node, static_cast<uint32_t>(i));
     }
 
-    // 预先按深度排序新盒子，保证计算展开起始矩形时父节点总先于子节点处理
+    // Sort new boxes by depth so parent start rectangles are available first.
     std::vector<uint32_t> newOrder(newBoxes.size());
     for (size_t i = 0; i < newBoxes.size(); ++i) newOrder[i] = static_cast<uint32_t>(i);
     std::stable_sort(newOrder.begin(), newOrder.end(), [&](uint32_t a, uint32_t b) {
@@ -2153,7 +2153,7 @@ bool TreemapAnimStart(HWND hwnd, const ss::Tree& tree,
     FlatNodeMap trackMap;
     trackMap.Reset(newBoxes.size());
 
-    // 1) 为所有新布局盒子构造轨迹（匹配节点平滑插值，新节点从父矩形展开）
+    // Build tracks for new boxes, including matched and entering nodes.
     for (uint32_t idx : newOrder) {
         const TreemapBox& nb = newBoxes[idx];
         if (!tree.Valid(nb.node)) continue;
@@ -2165,13 +2165,13 @@ bool TreemapAnimStart(HWND hwnd, const ss::Tree& tree,
 
         uint32_t oldIdx = 0;
         if (oldMap.Find(nb.node, oldIdx)) {
-            // 共存节点：直接从旧矩形插值到新矩形
+            // Matching node interpolates from its old rectangle.
             tr.start = BoxToRectD(oldBoxes[oldIdx]);
         } else if (nb.node == oldFocus) {
-            // 返回上层：原焦点目录从整个画布缩小至新位置
+            // The old focus shrinks from the full canvas when navigating back.
             tr.start = canvasD;
         } else {
-            // 新出现节点：向上寻找旧布局中的最近可见祖先，按比例从其旧矩形展开
+            // Map a new node into the nearest ancestor visible in the old layout.
             bool resolved = false;
             uint32_t anc = tree.nodes[nb.node].parent;
             for (int guard = 0; guard < 64 && anc != ss::Node::kNone && tree.Valid(anc); ++guard) {
@@ -2201,7 +2201,7 @@ bool TreemapAnimStart(HWND hwnd, const ss::Tree& tree,
             }
 
             if (!resolved) {
-                // 若父节点已分配展开轨迹，则随父节点起始矩形同步展开；否则从自身中心展开
+                // Use the parent's start rectangle to synchronize the child's expansion.
                 uint32_t parentNode = tree.nodes[nb.node].parent;
                 uint32_t parentTrackIdx = 0;
                 if (parentNode != ss::Node::kNone && trackMap.Find(parentNode, parentTrackIdx)) {
@@ -2218,7 +2218,7 @@ bool TreemapAnimStart(HWND hwnd, const ss::Tree& tree,
         trackMap.Insert(tr.node, trackIdx);
     }
 
-    // 2) 为仅存在于旧布局的节点构造缩小淡出轨迹（向父矩形中心收敛）
+    // Build fade-out tracks for boxes found only in the old layout.
     sess.exitTracks.reserve(oldBoxes.size() / 2);
     for (const TreemapBox& ob : oldBoxes) {
         if (!tree.Valid(ob.node)) continue;

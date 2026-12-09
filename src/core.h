@@ -20,6 +20,7 @@
 namespace ss {
 
 inline constexpr int kDefaultZoomTimeMs = 220;
+inline constexpr int kDefaultLevelContrast = 25;
 
 // ---------------------------------------------------------------- node model
 enum class Kind : uint8_t { Detached = 0, Drive = 1, Folder = 2, File = 3, FreeSpace = 4, Unknown = 5, Missing = 6 };
@@ -226,7 +227,7 @@ struct AppConfig
     int initialDetailLevel = 3;
     int fontSize = 8;
     int proportions = 0;
-    int levelContrast = 10;
+    int levelContrast = kDefaultLevelContrast;
     int borderContrast = 10;
     bool showFreeSpace = false;
     bool showUnknownSpace = true;

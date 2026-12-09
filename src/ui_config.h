@@ -17,6 +17,6 @@ ShellIntegrationStatus ApplyShellIntegration(bool enable);
 const ShellIntegrationStatus& GetShellIntegrationStatus();
 bool IsShellIntegrationRegistered();
 
-bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode);
+bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode, bool& forceShellUnregister);
 
 }

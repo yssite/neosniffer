@@ -990,6 +990,8 @@ LRESULT CALLBACK HelpDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         st->scrollY = 0;
                         st->hoverHitId = -1;
                         st->pressHitId = -1;
+                        st->copiedHitId = -1;
+                        KillTimer(hwnd, kCopyResetTimerId);
                         InvalidateRect(hwnd, nullptr, FALSE);
                     }
                     return 0;

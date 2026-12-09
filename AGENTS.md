@@ -72,6 +72,8 @@ Historical investigations, old reviews, and superseded design decisions belong i
 
 Update existing relevant documents when behavior changes instead of generating redundant progress reports. Keep public docs free of private paths, temporary scratch notes, and unverified performance claims.
 
+Write GitHub Release notes in English first, followed by Simplified Chinese.
+
 ## Completion
 
 Report meaningful changes, evidence, verification results, remaining risks, and trade-offs.

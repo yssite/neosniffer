@@ -126,6 +126,7 @@ struct Palette
     COLORREF bg = RGB(0x1B, 0x1B, 0x1F);
     COLORREF panel = RGB(0x22, 0x22, 0x27);
     COLORREF panelAlt = RGB(0x2A, 0x2A, 0x31);
+    COLORREF toolbar = RGB(0x28, 0x28, 0x2F);
     COLORREF inputBg = RGB(0x2A, 0x2A, 0x31);
     COLORREF hoverBg = RGB(0x31, 0x31, 0x3A);
     COLORREF pressedBg = RGB(0x26, 0x26, 0x2E);
@@ -280,6 +281,7 @@ static void InitTheme(bool dark)
         g_pal.bg = RGB(0x1B, 0x1B, 0x1F);
         g_pal.panel = RGB(0x22, 0x22, 0x27);
         g_pal.panelAlt = RGB(0x2A, 0x2A, 0x31);
+        g_pal.toolbar = RGB(0x28, 0x28, 0x2F);
         g_pal.inputBg = RGB(0x2A, 0x2A, 0x31);
         g_pal.hoverBg = RGB(0x31, 0x31, 0x3A);
         g_pal.pressedBg = RGB(0x26, 0x26, 0x2E);
@@ -306,6 +308,7 @@ static void InitTheme(bool dark)
         g_pal.bg = RGB(0xF4, 0xF5, 0xF8);
         g_pal.panel = RGB(0xFF, 0xFF, 0xFF);
         g_pal.panelAlt = RGB(0xEC, 0xEE, 0xF2);
+        g_pal.toolbar = g_pal.panelAlt;
         g_pal.inputBg = RGB(0xFF, 0xFF, 0xFF);
         g_pal.hoverBg = RGB(0xE3, 0xE6, 0xEC);
         g_pal.pressedBg = RGB(0xD7, 0xDC, 0xE5);
@@ -403,7 +406,7 @@ static void TextAt(HDC dc, const std::wstring& s, RECT r, COLORREF c, HFONT f, U
 // ---------------------------------------------------------------- window chrome (DWM)
 // DWMWA_USE_IMMERSIVE_DARK_MODE 20/19, DWMWA_BORDER_COLOR 34,
 // DWMWA_CAPTION_COLOR 35, DWMWA_TEXT_COLOR 36
-static void ApplyDwmChrome(HWND hwnd)
+static void ApplyDwmChrome(HWND hwnd, bool aboveToolbar = false)
 {
     if (!hwnd) return;
     BOOL dark = g_pal.dark ? TRUE : FALSE;
@@ -411,7 +414,7 @@ static void ApplyDwmChrome(HWND hwnd)
         DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
 
     COLORREF border = g_pal.border;
-    COLORREF caption = g_pal.dark ? RGB(0x18, 0x18, 0x1C) : RGB(0xEC, 0xEE, 0xF2);
+    COLORREF caption = aboveToolbar ? g_pal.toolbar : (g_pal.dark ? RGB(0x18, 0x18, 0x1C) : g_pal.panelAlt);
     COLORREF text = g_pal.text;
     DwmSetWindowAttribute(hwnd, 34, &border, sizeof(border));
     DwmSetWindowAttribute(hwnd, 35, &caption, sizeof(caption));
@@ -680,7 +683,7 @@ static void ApplyEffectiveTheme()
 {
     InitTheme(EffectiveDarkMode());
     RebuildFonts();
-    ApplyDwmChrome(g_main);
+    ApplyDwmChrome(g_main, true);
     if (g_start) InvalidateRect(g_start, nullptr, TRUE);
     for (auto& vp : g_views)
         if (vp->hwnd) InvalidateRect(vp->hwnd, nullptr, TRUE);
@@ -692,7 +695,8 @@ static void ApplyEffectiveTheme()
 static void ShowConfigDlg(HWND owner)
 {
     bool prevShell = g_cfg.shellIntegration;
-    if (ss::ui::ShowConfigDialog(owner, g_cfg, g_dpi, g_pal.dark))
+    bool forceShellUnregister = false;
+    if (ss::ui::ShowConfigDialog(owner, g_cfg, g_dpi, g_pal.dark, forceShellUnregister))
     {
         ++g_classesRevision;
         const auto saveResult = SaveGuiConfig();
@@ -701,7 +705,7 @@ static void ShowConfigDlg(HWND owner)
         g_isElevated = IsProcessElevated();
         InitTheme(EffectiveDarkMode());
         RebuildFonts();
-        ApplyDwmChrome(g_main);
+        ApplyDwmChrome(g_main, true);
         if (g_main) SetWindowTextW(g_main, AppTitle());
         // push the new settings into every open view
         for (auto& vp : g_views)
@@ -729,8 +733,15 @@ static void ShowConfigDlg(HWND owner)
         std::wstring message = std::wstring(ss::i18n::T(ConfigSaveKey(saveResult))) + g_cfg.path;
         LogLine(message);
         ShowStatusNotice(message);
-        if (g_cfg.shellIntegration != prevShell || g_cfg.shellIntegration)
-            SyncShellIntegration(g_cfg.shellIntegration, g_cfg.shellIntegration || prevShell);
+        if (forceShellUnregister && saveResult != ConfigSave::Saved)
+        {
+            g_cfg.shellIntegration = prevShell;
+            const wchar_t* error = ss::i18n::T(L"cfg.shell_cleanup_save_failed");
+            LogLine(error, LogLevel::Warning);
+            MessageBoxW(owner, error, ss::i18n::T(L"cfg.tab.general"), MB_OK | MB_ICONWARNING);
+        }
+        else if (forceShellUnregister || g_cfg.shellIntegration != prevShell || g_cfg.shellIntegration)
+            SyncShellIntegration(g_cfg.shellIntegration, true);
         if (g_main)
             RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
         RefreshMain();
@@ -1323,11 +1334,11 @@ static uint32_t HitTest(ViewState* v, int x, int y)
     return ss::ui::HitTestTreemap(current ? *current : v->boxes, POINT{ x, y });
 }
 
-static std::wstring FormatViewCounts(int64_t files, int64_t folders, int64_t bytes)
+static std::wstring FormatViewCounts(int64_t files, int64_t folders)
 {
     using ss::i18n::T;
-    return FmtCount(files) + T(files == 1 ? L"view.status.file" : L"view.status.files") +
-           FmtCount(folders) + T(folders == 1 ? L"view.status.dir" : L"view.status.dirs") + FmtSize(bytes);
+    return FmtCount(files) + T(files == 1 ? L"view.status.file" : L"view.status.files") + L" · " +
+           FmtCount(folders) + T(folders == 1 ? L"view.status.dir" : L"view.status.dirs");
 }
 
 static void FormatViewStatus(ViewState* v)
@@ -1337,7 +1348,7 @@ static void FormatViewStatus(ViewState* v)
     if (!t.Valid(t.root))
     {
         if (v->usingFiltered && !v->filterText.empty())
-            v->status = std::wstring(T(L"status.filtered_prefix")) + FormatViewCounts(0, 0, 0);
+            v->status = std::wstring(T(L"status.filtered_prefix")) + FormatViewCounts(0, 0);
         else
             v->status = L"";
         return;
@@ -1345,7 +1356,7 @@ static void FormatViewStatus(ViewState* v)
     std::wstring mode = v->isSnapshot ? T(L"view.mode.snap")
                       : (v->usedMft ? T(L"view.mode.mft") : T(L"view.mode.enum"));
     std::wstring prefix = (v->usingFiltered && !v->filterText.empty()) ? T(L"status.filtered_prefix") : L"";
-    v->status = prefix + FormatViewCounts(v->counts.files, v->counts.folders, t.nodes[t.root].disk) + L" · " + mode;
+    v->status = prefix + FormatViewCounts(v->counts.files, v->counts.folders) + L" · " + mode;
 }
 
 static void UpdateViewStatus(ViewState* v)
@@ -2180,7 +2191,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                     const auto dirs = InterlockedCompareExchange64(&progress.dirs, 0, 0);
                                     const auto bytes = InterlockedCompareExchange64(&progress.bytes, 0, 0);
                                     stats = files == 0 && dirs == 0 ? T(L"view.scan.enumerating") :
-                                            FormatViewCounts(files, dirs, bytes);
+                                            FormatViewCounts(files, dirs) + L" · " + FmtSize(bytes);
                                     break;
                                 }
                                 case Stage::PreparingResults:
@@ -2959,7 +2970,7 @@ static constexpr ToolDef kTools[] = {
     { CMD_FREE,         L"tb.free",         L"tb.free.tip",         0xE9D9, 4 },
     { CMD_UNKNOWN,      L"tb.unknown",      L"tb.unknown.tip",      0xE7BA, 4 },
     { CMD_EXPORT,       L"tb.export",       L"tb.export.tip",       0xE74E, 5 },
-    { CMD_SNAPSHOT,     L"tb.snapshot",     L"tb.snapshot.tip",     0xE722, 5 },
+    { CMD_SNAPSHOT,     L"tb.snapshot",     L"tb.snapshot",         0xE722, 5 },
     { CMD_LOG,          L"tb.log",          L"tb.log.tip",          0xE8A5, 6 },
     { CMD_HELP,         L"tb.help",         L"tb.help.tip",         0xE897, 6 },
 };
@@ -3106,7 +3117,7 @@ static void DrawToolbarButton(HDC dc, RECT r, int id, const wchar_t* label, wcha
 static void DrawToolbar(HDC dc)
 {
     using ss::i18n::T;
-    Fill(dc, g_rcToolbar, g_pal.panelAlt);
+    Fill(dc, g_rcToolbar, g_pal.toolbar);
     g_toolHits.clear();
     g_overflowTools.clear();
 
@@ -3250,7 +3261,7 @@ static void DrawToolbar(HDC dc)
             RECT plus{ value.right - 1, top, r.right, bottom };
             FillFrame(dc, minus, g_pal.panel, g_pal.border, true);
             FillFrame(dc, plus, g_pal.panel, g_pal.border, true);
-            FillFrame(dc, value, g_pal.panelAlt, g_pal.border, true);
+            FillFrame(dc, value, g_pal.toolbar, g_pal.border, true);
             TextAt(dc, std::to_wstring(g_cfg.initialDetailLevel), value,
                    enabled ? g_pal.text : DisabledFg(), g_fontUI, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             // The shared frame belongs to the value cell. Each step has its own hit region.
@@ -3535,34 +3546,38 @@ static void DrawStatus(HDC dc)
     }
 
     std::wstring right;
+    const int maxRightW = std::max(0, (int)g_rcStatus.right - S(132));
     if (v && !v->scanning && v->tree->Valid(v->tree->root))
     {
-        Tree& t = ActiveTree(v);
+        const Tree& source = *v->tree;
+        const Node& root = source.nodes[source.root];
+        right = std::wstring(T(v->isSnapshot ? L"status.snapshot_allocated" : L"status.scan_allocated")) +
+                FmtSize(root.disk);
         if (v->usingFiltered && !v->filterText.empty())
         {
-            int64_t matchedDisk = t.Valid(t.root) ? t.nodes[t.root].disk : 0;
-            right = std::wstring(T(L"status.filtered_prefix")) + FmtSize(matchedDisk) +
-                    L" / " + FmtSize(v->tree->nodes[v->tree->root].disk);
+            const Tree& filtered = ActiveTree(v);
+            const int64_t matchedDisk = filtered.Valid(filtered.root) ? filtered.nodes[filtered.root].disk : 0;
+            right += L" · ";
+            right += T(L"status.matched_allocated") + FmtSize(matchedDisk);
         }
-        else if (v->tree->volumeTotal > 0)
+
+        if (!v->isSnapshot && root.kind == (uint8_t)Kind::Drive && source.volumeTotal > 0)
         {
-            right = std::wstring(T(L"status.disk_usage")) + FmtSize(v->tree->nodes[v->tree->root].disk) +
-                    T(L"status.volume_free") + FmtSize(v->tree->volumeFree) +
-                    T(L"status.volume_total") + FmtSize(v->tree->volumeTotal);
-        }
-        else
-        {
-            right = std::wstring(T(L"status.disk_usage")) + FmtSize(v->tree->nodes[v->tree->root].disk);
+            std::wstring withVolume = right + L"   |   " + T(L"status.volume_free") + FmtSize(source.volumeFree) +
+                                      T(L"status.volume_total") + FmtSize(source.volumeTotal);
+            if (MeasureStrW(dc, g_fontSmall, withVolume) <= maxRightW)
+                right = std::move(withVolume);
         }
     }
 
-    int rightW = right.empty() ? 0 : std::min(S(420), MeasureStrW(dc, g_fontSmall, right) + S(20));
-    int leftRight = std::max(S(10), (int)g_rcStatus.right - rightW - S(12));
-    TextAt(dc, left, RECT{ S(10), g_rcStatus.top, leftRight, g_rcStatus.bottom },
+    const int rightW = right.empty() ? 0 : std::min(maxRightW, MeasureStrW(dc, g_fontSmall, right) + S(2));
+    const int rightEdge = g_rcStatus.right - S(12);
+    const int leftEdge = rightEdge - rightW;
+    TextAt(dc, left, RECT{ S(10), g_rcStatus.top, std::max(S(10), leftEdge - (rightW ? S(10) : 0)), g_rcStatus.bottom },
            g_pal.textDim, g_fontSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-    if (!right.empty())
+    if (rightW > 0)
     {
-        TextAt(dc, right, RECT{ leftRight + S(6), g_rcStatus.top, g_rcStatus.right - S(12), g_rcStatus.bottom },
+        TextAt(dc, right, RECT{ leftEdge, g_rcStatus.top, rightEdge, g_rcStatus.bottom },
                g_pal.textDim, g_fontSmall, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 }
@@ -4545,7 +4560,7 @@ static void SyncShellIntegration(bool enable, bool logSuccess)
         std::wstring msg = std::wstring(ss::i18n::T(L"log.shell_reg_failed")) +
                            std::to_wstring(st.errorCode) + L")";
         if (!st.detail.empty()) msg += L" [" + st.detail + L"]";
-        LogLine(msg);
+        LogLine(msg, LogLevel::Warning);
         // P1: notify user explicitly when interactive registration/removal fails.
         if (logSuccess && g_main && IsWindow(g_main))
         {
@@ -4554,7 +4569,9 @@ static void SyncShellIntegration(bool enable, bool logSuccess)
     }
     else if (logSuccess)
     {
-        LogLine(ss::i18n::T(enable ? L"log.shell_reg_ok" : L"log.shell_unreg_ok"));
+        const wchar_t* message = ss::i18n::T(enable ? L"log.shell_reg_ok" : L"log.shell_unreg_ok");
+        LogLine(message);
+        if (!enable) ShowStatusNotice(message);
     }
 }
 
@@ -5056,7 +5073,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
             if (!item || item->CtlID != CMD_CONFIG) break;
-            Fill(item->hDC, item->rcItem, g_pal.panelAlt);
+            Fill(item->hDC, item->rcItem, g_pal.toolbar);
             const wchar_t glyph = g_hasIconFont && HasGlyph(0xE713, g_fontIcon) ? 0xE713 : 0;
             DrawToolbarButton(item->hDC, item->rcItem, CMD_CONFIG, L"⚙", glyph, true, true,
                               g_toolHoverId == CMD_CONFIG, (item->itemState & ODS_SELECTED) != 0);
@@ -5724,7 +5741,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     if (hIconBig) SendMessageW(main, WM_SETICON, ICON_BIG, (LPARAM)hIconBig);
     if (hIconSm)  SendMessageW(main, WM_SETICON, ICON_SMALL, (LPARAM)hIconSm);
 
-    ApplyDwmChrome(main);
+    ApplyDwmChrome(main, true);
     DragAcceptFiles(main, TRUE);
     ShowWindow(main, show);
     UpdateWindow(main);
