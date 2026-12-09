@@ -128,6 +128,18 @@ struct ScanOptions
     bool includePseudo = true;
 };
 
+enum class ScanIssue {
+    None, EmptyTarget, NonNtfs, LocalVolumeRequired, OpenVolume, VolumeData, RecordLayout,
+    MftRuns, MftCoverage, MftRead, MftRecord, MftAttributeList, MftExtension, MftRoot, MftScope,
+    MftTotals, DirectoryOpen, DirectoryRead
+};
+
+struct ScanDiagnostic {
+    ScanIssue issue = ScanIssue::None;
+    DWORD error = ERROR_SUCCESS;
+    int64_t record = -1;
+};
+
 struct ScanProgress
 {
     enum class Stage : LONG { Preparing, ReadingMft, BuildingTree, Enumerating, PreparingResults };
@@ -139,7 +151,11 @@ struct ScanProgress
     volatile LONG64 mftBytesTotal = 0;
     volatile LONG stage = static_cast<LONG>(Stage::Preparing);
     volatile LONG cancelRequested = 0;
-    wchar_t  message[256] = {};
+    // Read these fields after the scan worker has completed.
+    ScanDiagnostic mftIssue, directoryIssue;
+    uint64_t incompleteDirectories = 0;
+    std::wstring firstIncompleteDirectory;
+    DWORD firstDirectoryError = ERROR_SUCCESS;
 
     Stage GetStage() { return static_cast<Stage>(InterlockedCompareExchange(&stage, 0, 0)); }
     void SetStage(Stage value) { InterlockedExchange(&stage, static_cast<LONG>(value)); }

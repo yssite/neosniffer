@@ -712,7 +712,10 @@ bool ScanDirectory(const std::wstring& dirPath, std::vector<Entry>& out, ScanPro
         e.accessed = fd.ftLastAccessTime;
         out.push_back(std::move(e));
     } while (FindNextFileW(h, &fd));
+    const DWORD error = GetLastError();
     FindClose(h);
+    if (outErr && error != ERROR_NO_MORE_FILES && !(progress && progress->CancellationRequested()))
+        *outErr = error;
     return true;
 }
 
@@ -736,16 +739,19 @@ void AddPseudoNodes(Tree& t)
     }
 }
 
-bool ScanFast(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanProgress* prog)
+bool ScanFast(const std::wstring& path, const ScanOptions& opt, const VolumeInfo& vi, Tree& t, ScanProgress* prog)
 {
     // P0-5: validate target exists and is a directory (using \\?\ for >MAX_PATH) so
     // inaccessible or invalid targets fail explicitly instead of silently returning an empty tree.
     std::wstring longRoot = ToLongPath(path);
     DWORD rootAttrs = GetFileAttributesW(longRoot.c_str());
     if (rootAttrs == INVALID_FILE_ATTRIBUTES || !(rootAttrs & FILE_ATTRIBUTE_DIRECTORY))
+    {
+        const DWORD error = rootAttrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_DIRECTORY;
+        if (prog) prog->directoryIssue = {ScanIssue::DirectoryOpen, error};
         return false;
+    }
 
-    VolumeInfo vi = QueryVolume(path);
     t.bytesPerCluster = vi.bytesPerCluster;
     t.rootPath = path;
     t.volumeFs = vi.fs;
@@ -805,12 +811,20 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPro
             bool ok = (vi.isNtfs && ScanNtfsDirectory(ToLongPath(item.path), entries, dirBuffer, prog,
                                                       item.node == t.root)) ||
                       ScanDirectory(item.path, entries, prog, &dirErr);
-            if (!ok)
+            if (dirErr != ERROR_SUCCESS && (ok || dirErr != ERROR_FILE_NOT_FOUND))
             {
-                if (item.node == t.root && dirErr != ERROR_FILE_NOT_FOUND)
-                    rootFailed = true;
                 ScopedSrwLock lock(treeMutex);
-                if (item.node < t.nodes.size()) t.nodes[item.node].attrs |= 0x80000000u;
+                if (!ok && item.node == t.root)
+                {
+                    rootFailed = true;
+                    if (prog) prog->directoryIssue = {ScanIssue::DirectoryOpen, dirErr};
+                }
+                else if (prog && prog->incompleteDirectories++ == 0)
+                {
+                    prog->firstIncompleteDirectory = item.path;
+                    prog->firstDirectoryError = dirErr;
+                }
+                t.nodes[item.node].attrs |= 0x80000000u;
             }
 
             subdirs.clear();
@@ -1042,16 +1056,26 @@ constexpr DWORD ATTR_DATA = 0x80;
 constexpr DWORD ATTR_END = 0xFFFFFFFF;
 constexpr int64_t kMaxSaneSize = (int64_t)1 << 62;
 
-bool ReadAt(HANDLE h, int64_t offset, void* buf, DWORD count)
+bool ReadAt(HANDLE h, int64_t offset, void* buf, DWORD count, DWORD* error = nullptr)
 {
     if (offset < 0) return false;
     LARGE_INTEGER li; li.QuadPart = offset;
-    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) return false;
+    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
+        if (error) *error = GetLastError();
+        return false;
+    }
     DWORD total = 0;
     while (total < count)
     {
         DWORD got = 0;
-        if (!ReadFile(h, (uint8_t*)buf + total, count - total, &got, nullptr) || got == 0) return false;
+        if (!ReadFile(h, (uint8_t*)buf + total, count - total, &got, nullptr)) {
+            if (error) *error = GetLastError();
+            return false;
+        }
+        if (got == 0) {
+            if (error) *error = ERROR_HANDLE_EOF;
+            return false;
+        }
         total += got;
     }
     return true;
@@ -1279,7 +1303,7 @@ bool ExtractDataExtent(const uint8_t* rec, DWORD recSize, DWORD aoff, DWORD attr
 }
 
 bool ReadAttrListPayload(HANDLE h, const uint8_t* rec, DWORD recSize, DWORD aoff, DWORD attrLen,
-                         bool nonRes, int cluster, std::vector<uint8_t>& outBuf)
+                         bool nonRes, int cluster, std::vector<uint8_t>& outBuf, DWORD* error = nullptr)
 {
     outBuf.clear();
     if (aoff + attrLen > recSize) return false;
@@ -1314,7 +1338,7 @@ bool ReadAttrListPayload(HANDLE h, const uint8_t* rec, DWORD recSize, DWORD aoff
         {
             int64_t diskOff = 0;
             if (!ClustersToBytes(r.lcn, cluster, diskOff)) return false;
-            if (!ReadAt(h, diskOff, outBuf.data() + written, (DWORD)take))
+            if (!ReadAt(h, diskOff, outBuf.data() + written, (DWORD)take, error))
                 return false;
         }
         written += take;
@@ -1507,13 +1531,13 @@ bool ReadMftRecordByNumber(HANDLE h, const std::vector<Run>& mftRuns, int cluste
     return true;
 }
 
-bool ReadMftRuns(HANDLE h, int64_t mftStartLcn, int cluster, DWORD recSize, std::vector<Run>& outRuns)
+bool ReadMftRuns(HANDLE h, int64_t mftStartLcn, int cluster, DWORD recSize, std::vector<Run>& outRuns, DWORD* error)
 {
     outRuns.clear();
     int64_t mftStartOff = 0;
     if (!ClustersToBytes(mftStartLcn, cluster, mftStartOff)) return false;
     std::vector<uint8_t> rec0(recSize);
-    if (!ReadAt(h, mftStartOff, rec0.data(), recSize)) return false;
+    if (!ReadAt(h, mftStartOff, rec0.data(), recSize, error)) return false;
     if (rec0[0] != 'F' || rec0[1] != 'I' || rec0[2] != 'L' || rec0[3] != 'E') return false;
     if (!ApplyFixup(rec0.data(), recSize)) return false;
 
@@ -1668,29 +1692,31 @@ bool ParseMftRecord(uint8_t* rec, DWORD recSize, int cluster, MftEntry& e, bool 
 }
 #endif
 
-bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanProgress* prog)
+bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInfo& vi,
+               Tree& t, ScanProgress* prog)
 {
-#ifdef SS_TEST_HOOKS
-    auto fail = [](const char* stage) {
-        std::printf("  [MFT] %s (Win32 last error %lu)\n", stage, GetLastError());
+    auto fail = [&](ScanIssue issue, DWORD error = ERROR_SUCCESS, int64_t record = -1) {
+        if (prog && prog->mftIssue.issue == ScanIssue::None) prog->mftIssue = {issue, error, record};
         return false;
     };
-#else
-    auto fail = [](const char*) { return false; };
-#endif
     wchar_t drv = ExtractDriveLetter(path);
-    if (!drv) return false;
+    if (!drv || vi.root.starts_with(L"\\\\") ||
+        (!vi.root.empty() && GetDriveTypeW(vi.root.c_str()) == DRIVE_REMOTE))
+        return fail(ScanIssue::LocalVolumeRequired);
+    if (!vi.fs.empty() && !vi.isNtfs) return fail(ScanIssue::NonNtfs);
     wchar_t dev[16] = { L'\\', L'\\', L'.', L'\\', drv, L':', 0 };
     HANDLE h = CreateFileW(dev, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    if (h == INVALID_HANDLE_VALUE) return fail(ScanIssue::OpenVolume, GetLastError());
+    EnableBackupPrivilege();
 
     DWORD bytes = 0;
     NtfsVolumeData nvd{};
     if (!DeviceIoControl(h, FSCTL_GET_NTFS_VOLUME_DATA_CODE, nullptr, 0, &nvd, sizeof(nvd), &bytes, nullptr))
     {
+        DWORD error = GetLastError();
         CloseHandle(h);
-        return fail("querying NTFS volume data");
+        return fail(ScanIssue::VolumeData, error);
     }
 
     DWORD recSize = nvd.BytesPerFileRecordSegment;
@@ -1703,14 +1729,15 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
     if (recSize < 512 || recSize > 65536 || cluster < 512 || cluster > 1024 * 1024)
     {
         CloseHandle(h);
-        return fail("validating NTFS record and cluster sizes");
+        return fail(ScanIssue::RecordLayout);
     }
 
     std::vector<Run> runs;
-    if (!ReadMftRuns(h, nvd.MftStartLcn.QuadPart, cluster, recSize, runs))
+    DWORD readError = ERROR_SUCCESS;
+    if (!ReadMftRuns(h, nvd.MftStartLcn.QuadPart, cluster, recSize, runs, &readError))
     {
         CloseHandle(h);
-        return fail("reading record 0 and its runs");
+        return fail(ScanIssue::MftRuns, readError, 0);
     }
 
     int64_t available = 0;
@@ -1723,12 +1750,8 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
     const int64_t mftBytes = nvd.MftValidDataLength.QuadPart;
     if (mftBytes <= 0 || mftBytes > available || mftBytes % recSize != 0)
     {
-#ifdef SS_TEST_HOOKS
-        std::printf("  [MFT] valid length %lld, mapped length %lld, record size %lu\n",
-                    mftBytes, available, recSize);
-#endif
         CloseHandle(h);
-        return fail("validating file record stream coverage");
+        return fail(ScanIssue::MftCoverage);
     }
     if (prog)
     {
@@ -1752,7 +1775,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
     const DWORD chunkRecords = std::min<DWORD>(8192, (8 * 1024 * 1024) / recSize);
     DWORD chunkBytes = chunkRecords * recSize;
     std::unique_ptr<uint8_t[]> chunk(new (std::nothrow) uint8_t[chunkBytes]);
-    if (!chunk) { CloseHandle(h); return false; }
+    if (!chunk) { CloseHandle(h); return fail(ScanIssue::MftRead, ERROR_NOT_ENOUGH_MEMORY); }
     // P0-6: carry partial FILE record bytes across run/chunk boundaries (e.g. cluster < recSize)
     // so a FILE record is never truncated or misaligned.
     std::vector<uint8_t> carry;
@@ -1766,9 +1789,17 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
     auto processRecord = [&](uint8_t* rec, int64_t recIdx)
     {
         if (rec[0] == 'B' && rec[1] == 'A' && rec[2] == 'A' && rec[3] == 'D')
+        {
             incomplete = true;
+            fail(ScanIssue::MftRecord, ERROR_SUCCESS, recIdx);
+        }
         if (rec[0] != 'F' || rec[1] != 'I' || rec[2] != 'L' || rec[3] != 'E') return;
-        if (!ApplyFixup(rec, recSize)) { incomplete = true; fail("record fixup"); return; }
+        if (!ApplyFixup(rec, recSize))
+        {
+            incomplete = true;
+            fail(ScanIssue::MftRecord, ERROR_SUCCESS, recIdx);
+            return;
+        }
 
         WORD flags = *(const WORD*)(rec + 0x16);
         if (!(flags & 0x1)) return;   // free record
@@ -1802,12 +1833,13 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
         if (e.hasAttrList) ParseAttributes(rec, recSize, 0, [&](DWORD type, bool nonRes, DWORD aoff, DWORD attrLen)
         {
             if (type != ATTR_ATTRIBUTE_LIST) return;
-            if (ReadAttrListPayload(h, rec, recSize, aoff, attrLen, nonRes, cluster, alPayload))
+            DWORD error = ERROR_SUCCESS;
+            if (ReadAttrListPayload(h, rec, recSize, aoff, attrLen, nonRes, cluster, alPayload, &error))
                 ParseAttrListEntries(alPayload.data(), alPayload.size(), recNo, attrListRefs, opt.scanAds);
             else
             {
                 incomplete = true;
-                fail("reading attribute list");
+                fail(ScanIssue::MftAttributeList, error, recIdx);
             }
         });
 
@@ -1865,10 +1897,10 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
             }
             DWORD want = (DWORD)std::min<int64_t>(chunkBytes, runBytes - runOff);
             if (want == 0) break;
-            if (!ReadAt(h, runDiskBase + runOff, chunk.get(), want))
+            if (!ReadAt(h, runDiskBase + runOff, chunk.get(), want, &readError))
             {
                 CloseHandle(h);
-                return fail("reading record stream");
+                return fail(ScanIssue::MftRead, readError, recordIndex);
             }
 
             DWORD pos = 0;
@@ -1884,24 +1916,23 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
                     carry.clear();
                 }
             }
-            while (pos + recSize <= want)
+            while (!incomplete && pos + recSize <= want)
             {
                 processRecord(chunk.get() + pos, recordIndex++);
                 pos += recSize;
             }
+            if (incomplete) { CloseHandle(h); return false; }
             if (pos < want)
             {
                 carry.assign(chunk.get() + pos, chunk.get() + want);
             }
-            if (incomplete) { CloseHandle(h); return fail("invalid record in stream"); }
-
             runOff += want;
             left -= want;
             if (prog) InterlockedExchange64(&prog->mftBytesDone, mftBytes - left);
         }
     }
 
-    if (incomplete || left != 0 || entries.empty()) { CloseHandle(h); return fail("finishing record stream"); }
+    if (incomplete || left != 0 || entries.empty()) { CloseHandle(h); return fail(ScanIssue::MftCoverage); }
     if (prog) prog->SetStage(ScanProgress::Stage::BuildingTree);
 
     // The linear pass keeps refs in record number order.
@@ -2017,13 +2048,8 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
         uint32_t bIdx = lookupBase(ref.baseRecNo);
         uint32_t eIdx = lookupExt(ref.extRecNo);
         if (bIdx == kNone) continue;
-        if (eIdx == kNone || extRecords[eIdx].baseRecNo != refs[bIdx]) {
-#ifdef SS_TEST_HOOKS
-            std::printf("  [MFT] base %llu, extension %llu, type 0x%lx, found %d\n",
-                        ref.baseRecNo, ref.extRecNo, ref.type, eIdx != kNone);
-#endif
-            return fail("missing extension record");
-        }
+        if (eIdx == kNone || extRecords[eIdx].baseRecNo != refs[bIdx])
+            return fail(ScanIssue::MftExtension, ERROR_SUCCESS, (int64_t)ref.extRecNo);
         mergeExtIntoBase(bIdx, eIdx);
     }
     for (uint32_t eIdx = 0; eIdx < (uint32_t)extRecords.size(); ++eIdx)
@@ -2054,7 +2080,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
     }
 
     const uint32_t volumeRoot = lookupBase(5);
-    if (volumeRoot == kNone || !entries[volumeRoot].isDir) return fail("missing root record");
+    if (volumeRoot == kNone || !entries[volumeRoot].isDir) return fail(ScanIssue::MftRoot);
 
     // Find the scope from directory records before allocating any display nodes.
     uint32_t focus = volumeRoot;
@@ -2079,7 +2105,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
                 }
             }
         }
-        if (cleanPath.size() <= 3 || cleanPath[2] != L'\\') return false;
+        if (cleanPath.size() <= 3 || cleanPath[2] != L'\\') return fail(ScanIssue::MftScope);
         std::vector<std::wstring> parts;
         for (size_t first = 3; first < cleanPath.size();)
         {
@@ -2088,7 +2114,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
             if (end == cleanPath.npos) break;
             first = end + 1;
         }
-        if (parts.empty() || parts.size() > 512) return false;
+        if (parts.empty() || parts.size() > 512) return fail(ScanIssue::MftScope);
         focus = kNone;
         for (uint32_t i = 0; i < entries.size(); ++i)
         {
@@ -2104,10 +2130,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
             }
             if (focus != kNone) break;
         }
-        if (focus == kNone)
-        {
-            return fail("locating requested subdirectory");
-        }
+        if (focus == kNone) return fail(ScanIssue::MftScope);
         rootName = cleanPath;
         while (rootName.size() > 3 && rootName.back() == L'\\') rootName.pop_back();
     }
@@ -2137,7 +2160,6 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
         if (result == 2) scopeDirs += chain.size();
     }
 
-    VolumeInfo vi = QueryVolume(path);
     t.bytesPerCluster = vi.bytesPerCluster;
     t.rootPath = rootName;
     t.volumeFs = vi.fs;
@@ -2221,19 +2243,31 @@ bool ScanPath(const std::wstring& path, const ScanOptions& opt, Tree& out,
     if (usedMft) *usedMft = false;
     out.Clear();
     if (progress && progress->CancellationRequested()) return false;
-    // an empty/blank path (e.g. "%V" expanded to nothing) would spin the worker pool forever
-    if (path.empty() || path.find_first_not_of(L" \t\r\n") == std::wstring::npos)
-        return false;
-
-    bool wantMft = opt.mode != ScanOptions::Fast;
-    if (wantMft && CanReadVolume(path))
+    if (progress)
     {
-        EnableBackupPrivilege();
-        if (ScanMftEx(path, opt, out, progress) &&
-            (!IsWholeVolumePath(path) || out.volumeTotal <= 0 || out.nodes[out.root].disk <= out.volumeTotal))
+        progress->mftIssue = {};
+        progress->directoryIssue = {};
+        progress->incompleteDirectories = 0;
+        progress->firstIncompleteDirectory.clear();
+        progress->firstDirectoryError = ERROR_SUCCESS;
+    }
+    if (path.empty() || path.find_first_not_of(L" \t\r\n") == std::wstring::npos)
+    {
+        if (progress) progress->directoryIssue = {ScanIssue::EmptyTarget};
+        return false;
+    }
+
+    const auto volume = QueryVolume(path);
+    if (opt.mode != ScanOptions::Fast)
+    {
+        if (ScanMftEx(path, opt, volume, out, progress))
         {
-            if (usedMft) *usedMft = true;
-            return true;
+            if (!IsWholeVolumePath(path) || out.volumeTotal <= 0 || out.nodes[out.root].disk <= out.volumeTotal)
+            {
+                if (usedMft) *usedMft = true;
+                return true;
+            }
+            if (progress) progress->mftIssue = {ScanIssue::MftTotals};
         }
         out.Clear();
     }
@@ -2245,7 +2279,7 @@ bool ScanPath(const std::wstring& path, const ScanOptions& opt, Tree& out,
         InterlockedExchange64(&progress->bytes, 0);
         progress->SetStage(ScanProgress::Stage::Enumerating);
     }
-    return ScanFast(path, opt, out, progress);
+    return ScanFast(path, opt, volume, out, progress);
 }
 
 } // namespace ss

@@ -86,6 +86,7 @@ flowchart LR
 ### Threading and Non-Blocking Lifecycle
 
 - Scans and snapshot loads run on native Win32 worker threads (`CreateThread`) inside `ViewState::scanJob`. Workers never touch `HWND`, `ViewState::tree`, or `g_cfg`; they write only to `ScanJob` and atomic `ScanProgress` / `done` counters.
+- The scan worker stores typed diagnostics in `ScanProgress`. The UI reads them after the worker finishes and writes localized messages to the session log. Incomplete directory enumeration contributes one summary per scan.
 - `ViewProc` polls `scanJob->Ready()` on a 16 ms timer (~60 FPS) to animate the scanning progress bar via dirty-rect invalidation (`rcProgressBar` + `ps.rcPaint`-clipped painting in both `DrawView` and `PaintMain`), throttling counter/status updates to ~80 ms intervals, and publishes results on the UI thread in `FinishScan()`.
 - Closing a busy tab or exiting the application calls `RetireScanJob()`, which sets `cancelRequested` and moves the `ScanJob` into `g_closedJobs` so destroying a view never blocks the UI thread. `MainProc` timer ID `9` (400 ms) reaps completed retired jobs; process shutdown drains any remaining jobs after windows close.
 - A live scan tab watches the scanned directory recursively via overlapped `ReadDirectoryChangesW`. A worker batches removal notices and verifies missing paths and volume space off the UI thread. The main timer applies verified removals to the source and projected trees. Closing a tab or rescanning signals the old worker without waiting for filesystem I/O. Snapshot tabs and MCP do not attach watches.

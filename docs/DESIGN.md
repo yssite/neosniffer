@@ -82,6 +82,7 @@ Every view tab transitions cleanly through explicit states rendered either on th
 | Open file from a live scan | Double-click file tile to use its Windows association. Executables, scripts, and shortcuts prompt for confirmation. |
 | Navigate Back / Forward | `Backspace` / `Shift+Backspace`, `Alt+Left` / `Alt+Right`, or Mouse `XBUTTON1` / `XBUTTON2` |
 | Navigate Up / Root | `Ctrl+Up` or `Alt+Up` / `Ctrl+Home`, or click ancestor in breadcrumb bar |
+| Open a folder's Windows context menu | Right-click its segment in the live scan breadcrumb bar |
 | Open Start / Browse / Settings | `Ctrl+N` / `Ctrl+O` / `Ctrl+,` |
 | Switch / Close tab | Click tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Ctrl+W`, tab `×`, or middle-click tab |
 | Filter bar | `Ctrl+L` toggle; `Enter` apply; `Esc` return focus (hides bar when empty); tooltips hide while filter edit has focus |
@@ -104,3 +105,7 @@ The Start page refreshes drive data in the background after Windows reports a vo
 - **About** contains the version, license, repository link, a button to open the configuration in the Windows default XML app, and a copyable MCP executable path. Restart to apply external XML edits.
 
 Legacy SpaceSniffer XML fields that are not exposed in Settings (`refreshDelayMs`, `useRealZoom`, `mouseHover`, `logPopup`, `logIssue`, `logWarning`) remain parsed and preserved in XML for configuration compatibility (see [FORMATS.md](FORMATS.md)).
+
+## Diagnostic Log
+
+The Log window keeps a bounded session history with information, warning, and error levels. Scan entries include the requested path and the reason for MFT fallback when available. The toolbar marks unread warnings and errors until the Log window opens. Directory enumeration due to standard-user permissions or a non-NTFS volume is informational.

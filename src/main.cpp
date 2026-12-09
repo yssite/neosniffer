@@ -579,6 +579,7 @@ static int g_activeView = -1;
 static HWND g_main = nullptr;
 static HWND g_start = nullptr;
 static HWND g_log = nullptr;
+static bool g_logAttention = false;
 static HWND g_settingsButton = nullptr;
 static HWND g_toolbarTip = nullptr;
 static int g_toolTipId = 0;
@@ -617,7 +618,8 @@ enum
     CMD_FILTERBAR, CMD_OPEN_FOLDER, CMD_OPEN_SNAPSHOT, CMD_CLOSE_TAB, CMD_COPY_PATH, CMD_HELP
 };
 
-static void LogLine(const std::wstring& s);
+enum class LogLevel { Info, Warning, Error };
+static void LogLine(const std::wstring& s, LogLevel level = LogLevel::Info);
 static void ShowStatusNotice(const std::wstring& s, uint64_t durationMs = 3500);
 static void ApplyFilter(ViewState* v);
 static void RebuildFilter(ViewState* v);
@@ -1461,6 +1463,7 @@ static void StartScan(ViewState* v, const std::wstring& path, bool snapshot = fa
     StopLiveWatch(v);
     v->liveStale = false;
     v->path = path;
+    LogLine(std::wstring(T(snapshot ? L"log.snap_start" : L"log.scan_start")) + path);
     CancelFilter(v);
     v->tree = std::make_shared<Tree>();
     v->filtered = std::make_shared<Tree>();
@@ -1523,10 +1526,50 @@ static void StartScan(ViewState* v, const std::wstring& path, bool snapshot = fa
         v->scanFailed = true;
         v->title = v->path;
         v->status = T(snapshot ? L"view.load_failed_title" : L"view.status.scan_failed");
-        LogLine(v->status + L" · " + v->path);
+        LogLine(v->status + L" · " + v->path + L" · " + T(L"log.scan_worker_failed"), LogLevel::Error);
     }
     if (v->scanning) SetTimer(v->hwnd, 1, 16, nullptr);
     RefreshMain();
+}
+
+static std::wstring DescribeScanIssue(const ScanDiagnostic& diagnostic)
+{
+    using ss::i18n::T;
+    const wchar_t* key = nullptr;
+    switch (diagnostic.issue)
+    {
+        case ScanIssue::None: return {};
+        case ScanIssue::EmptyTarget: key = L"scan.issue.empty"; break;
+        case ScanIssue::NonNtfs: key = L"scan.issue.non_ntfs"; break;
+        case ScanIssue::LocalVolumeRequired: key = L"scan.issue.local_volume"; break;
+        case ScanIssue::OpenVolume: key = L"scan.issue.open_volume"; break;
+        case ScanIssue::VolumeData: key = L"scan.issue.volume_data"; break;
+        case ScanIssue::RecordLayout: key = L"scan.issue.record_layout"; break;
+        case ScanIssue::MftRuns: key = L"scan.issue.mft_runs"; break;
+        case ScanIssue::MftCoverage: key = L"scan.issue.mft_coverage"; break;
+        case ScanIssue::MftRead: key = L"scan.issue.mft_read"; break;
+        case ScanIssue::MftRecord: key = L"scan.issue.mft_record"; break;
+        case ScanIssue::MftAttributeList: key = L"scan.issue.mft_attrlist"; break;
+        case ScanIssue::MftExtension: key = L"scan.issue.mft_extension"; break;
+        case ScanIssue::MftRoot: key = L"scan.issue.mft_root"; break;
+        case ScanIssue::MftScope: key = L"scan.issue.mft_scope"; break;
+        case ScanIssue::MftTotals: key = L"scan.issue.mft_totals"; break;
+        case ScanIssue::DirectoryOpen: key = L"scan.issue.dir_open"; break;
+        case ScanIssue::DirectoryRead: key = L"scan.issue.dir_read"; break;
+    }
+    std::wstring reason = T(key);
+    if (diagnostic.record >= 0)
+        reason += L" · " + std::wstring(T(L"log.mft_record")) + std::to_wstring(diagnostic.record);
+    if (diagnostic.error != ERROR_SUCCESS)
+    {
+        reason += L" (Win32 " + std::to_wstring(diagnostic.error) + L")";
+        wchar_t systemMessage[512]{};
+        if (FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS |
+                           FORMAT_MESSAGE_MAX_WIDTH_MASK, nullptr, diagnostic.error, 0,
+                           systemMessage, _countof(systemMessage), nullptr))
+            reason += L" " + Trim(systemMessage);
+    }
+    return reason;
 }
 
 static void FinishScan(ViewState* v)
@@ -1540,7 +1583,25 @@ static void FinishScan(ViewState* v)
     job->Join();
     bool ok = job->succeeded;
     const bool cancelled = job->progress.CancellationRequested();
-    if (job->progress.message[0] != 0) LogLine(job->progress.message);
+    if (!cancelled && !v->isSnapshot)
+    {
+        const auto& issue = job->progress.mftIssue;
+        if (issue.issue != ScanIssue::None)
+        {
+            const bool expected = issue.issue == ScanIssue::NonNtfs || issue.issue == ScanIssue::LocalVolumeRequired ||
+                (issue.issue == ScanIssue::OpenVolume && !g_isElevated &&
+                 (issue.error == ERROR_ACCESS_DENIED || issue.error == ERROR_PRIVILEGE_NOT_HELD));
+            LogLine(std::wstring(T(L"log.mft_fallback")) + DescribeScanIssue(issue) + L" · " + job->path,
+                    expected ? LogLevel::Info : LogLevel::Warning);
+        }
+        if (job->progress.incompleteDirectories)
+        {
+            LogLine(std::wstring(T(L"log.dir_partial")) + FmtCount(job->progress.incompleteDirectories) +
+                    L" · " + DescribeScanIssue({ScanIssue::DirectoryRead, job->progress.firstDirectoryError}) +
+                    L" · " + T(L"log.dir_first") + job->progress.firstIncompleteDirectory + L" · " + job->path,
+                    LogLevel::Warning);
+        }
+    }
 
     if (ok && !cancelled && job->tree.Valid(job->tree.root))
     {
@@ -1563,11 +1624,13 @@ static void FinishScan(ViewState* v)
         StopLiveWatch(v);
         v->scanCancelled = cancelled;
         v->scanFailed = !cancelled;
-        if (!cancelled) v->scanError = v->isSnapshot ? job->error : job->progress.message;
+        if (!cancelled)
+            v->scanError = v->isSnapshot ? job->error : DescribeScanIssue(job->progress.directoryIssue);
         v->title = v->path;
         v->status = T(cancelled ? L"view.status.scan_cancelled"
             : v->isSnapshot ? L"view.load_failed_title" : L"view.status.scan_failed");
-        LogLine(v->status + L" · " + v->path);
+        LogLine(v->status + (v->scanError.empty() ? L"" : L" · " + v->scanError) + L" · " + v->path,
+                cancelled ? LogLevel::Info : LogLevel::Error);
     }
     RelayoutView(v);
     if (v->hwnd) InvalidateRect(v->hwnd, nullptr, FALSE);
@@ -2032,11 +2095,25 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         case WM_RBUTTONUP:
         {
-            if (!v || !ViewHasTreemapContent(v)) return 0;
+            if (!v || v->scanning) return 0;
             POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            if (pt.y < ViewCanvasTop(v)) return 0;
-            uint32_t hit = HitTest(v, pt.x, pt.y);
             Tree& t = ActiveTree(v);
+            if (pt.y < ViewCanvasTop(v))
+            {
+                if (v->isSnapshot) return 0;
+                for (const auto& segment : v->crumbHits)
+                {
+                    if (!PtInRect(&segment.rect, pt) || !t.Valid(segment.node) ||
+                        !t.nodes[segment.node].IsFolder()) continue;
+                    POINT screen = pt;
+                    ClientToScreen(hwnd, &screen);
+                    ShowShellContextMenu(g_main, t.Path(segment.node), screen);
+                    break;
+                }
+                return 0;
+            }
+            if (!ViewHasTreemapContent(v)) return 0;
+            uint32_t hit = HitTest(v, pt.x, pt.y);
             if (!t.Valid(hit) || t.nodes[hit].IsVirtual()) return 0;
             v->selected = hit;
             v->hover = Node::kNone;      // the tooltip must disappear under the menu
@@ -3125,6 +3202,13 @@ static void DrawToolbar(HDC dc)
         const bool enabled = IsToolEnabled(id);
         DrawToolbarButton(dc, r, id, label, glyph, iconOnly, enabled,
                           enabled && id == g_toolHoverId, enabled && id == g_toolPressId);
+        if (g_logAttention && (id == CMD_LOG || (id == CMD_MORE &&
+                std::find(g_overflowTools.begin(), g_overflowTools.end(), CMD_LOG) != g_overflowTools.end())))
+        {
+            const COLORREF orange = g_pal.dark ? RGB(255, 190, 92) : RGB(164, 87, 0);
+            Fill(dc, RECT{r.right - S(6), r.top + S(2), r.right - S(2), r.top + S(6)}, orange);
+            if (id == CMD_LOG) tip = L"log.notice";
+        }
         g_toolHits.push_back({ id, r, tip, enabled });
     };
     for (const auto& item : items)
@@ -3877,13 +3961,16 @@ static void ShowStatusNotice(const std::wstring& s, uint64_t durationMs)
     if (g_main) InvalidateRect(g_main, &g_rcStatus, FALSE);
 }
 
-static void LogLine(const std::wstring& s)
+static void LogLine(const std::wstring& s, LogLevel level)
 {
+    using ss::i18n::T;
     SYSTEMTIME st;
     GetLocalTime(&st);
     wchar_t buf[32];
     _snwprintf_s(buf, 32, _TRUNCATE, L"%02d:%02d:%02d  ", st.wHour, st.wMinute, st.wSecond);
-    std::wstring line = buf + s;
+    const wchar_t* levelKey = level == LogLevel::Error ? L"log.level.error" :
+        level == LogLevel::Warning ? L"log.level.warning" : L"log.level.info";
+    std::wstring line = std::wstring(buf) + L"[" + T(levelKey) + L"] " + s;
     bool trimmed = false;
     g_logLines.push_back(line);
     if (g_logLines.size() > 4000)
@@ -3907,8 +3994,15 @@ static void LogLine(const std::wstring& s)
             SendMessageW(g_logEdit, EM_SETSEL, (WPARAM)len, (LPARAM)len);
             SendMessageW(g_logEdit, EM_REPLACESEL, FALSE, (LPARAM)append.c_str());
         }
-        SendMessageW(g_logEdit, EM_SETSEL, (WPARAM)-2, (LPARAM)-1);
+        const int end = GetWindowTextLengthW(g_logEdit);
+        SendMessageW(g_logEdit, EM_SETSEL, (WPARAM)end, (LPARAM)end);
         SendMessageW(g_logEdit, EM_SCROLLCARET, 0, 0);
+    }
+    if (level != LogLevel::Info && (!g_log || !IsWindowVisible(g_log) || IsIconic(g_log)))
+    {
+        g_logAttention = true;
+        if (g_main) InvalidateRect(g_main, &g_rcToolbar, FALSE);
+        ShowStatusNotice(T(L"log.notice"), 6500);
     }
 }
 
@@ -3972,11 +4066,12 @@ static LRESULT CALLBACK LogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_CREATE:
         {
             g_logEdit = CreateWindowExW(0, L"EDIT", L"",
-                                        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
+                                        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
                                             ES_READONLY | ES_AUTOVSCROLL,
                                         0, 0, 100, 100, hwnd, (HMENU)1, GetModuleHandleW(nullptr), nullptr);
             if (g_logEdit)
             {
+                SendMessageW(g_logEdit, EM_SETLIMITTEXT, 0, 0);
                 SetWindowTheme(g_logEdit, g_pal.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
                 UpdateViewerFont(hwnd, g_logEdit);
             }
@@ -4036,10 +4131,13 @@ static LRESULT CALLBACK LogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static void ShowLogWindow(HWND owner)
 {
+    g_logAttention = false;
+    if (g_main) InvalidateRect(g_main, &g_rcToolbar, FALSE);
+    if (g_statusNotice == ss::i18n::T(L"log.notice")) ShowStatusNotice(L"");
     if (g_log && IsWindow(g_log))
     {
         ApplyThemeToEditWindow(g_log, g_logEdit);
-        ShowWindow(g_log, SW_SHOW);
+        ShowWindow(g_log, IsIconic(g_log) ? SW_RESTORE : SW_SHOW);
         SetForegroundWindow(g_log);
         return;
     }
@@ -4118,16 +4216,28 @@ static void OpenScannedFile(HWND owner, const std::wstring& path)
 static void ShowShellContextMenu(HWND owner, const std::wstring& path, POINT screenPt)
 {
     if (!owner || path.empty()) return;
+    auto logFailure = [&](const wchar_t* key, HRESULT hr) {
+        wchar_t code[16]{};
+        swprintf_s(code, _countof(code), L"0x%08lX", static_cast<unsigned long>(hr));
+        LogLine(std::wstring(ss::i18n::T(key)) + path + L" (" + code + L")", LogLevel::Warning);
+    };
     PIDLIST_ABSOLUTE pidl = nullptr;
-    if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr)) || !pidl)
+    HRESULT hr = SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr);
+    if (FAILED(hr) || !pidl)
+    {
+        logFailure(L"log.shell_menu_failed", FAILED(hr) ? hr : E_FAIL);
         return;
+    }
 
     IShellFolder* parent = nullptr;
     PCUITEMID_CHILD child = nullptr;
-    if (SUCCEEDED(SHBindToParent(pidl, IID_IShellFolder, (void**)&parent, &child)) && parent && child)
+    bool shown = false;
+    hr = SHBindToParent(pidl, IID_IShellFolder, (void**)&parent, &child);
+    if (SUCCEEDED(hr) && parent && child)
     {
         IContextMenu* cm = nullptr;
-        if (SUCCEEDED(parent->GetUIObjectOf(owner, 1, &child, IID_IContextMenu, nullptr, (void**)&cm)) && cm)
+        hr = parent->GetUIObjectOf(owner, 1, &child, IID_IContextMenu, nullptr, (void**)&cm);
+        if (SUCCEEDED(hr) && cm)
         {
             IContextMenu2* cm2 = nullptr;
             IContextMenu3* cm3 = nullptr;
@@ -4135,8 +4245,10 @@ static void ShowShellContextMenu(HWND owner, const std::wstring& path, POINT scr
             if (!cm3) cm->QueryInterface(IID_IContextMenu2, (void**)&cm2);
 
             HMENU menu = CreatePopupMenu();
-            if (menu && SUCCEEDED(cm->QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL)))
+            hr = menu ? cm->QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL) : E_FAIL;
+            if (SUCCEEDED(hr))
             {
+                shown = true;
                 g_shellCm2 = cm2;
                 g_shellCm3 = cm3;
                 SetForegroundWindow(owner);
@@ -4156,7 +4268,9 @@ static void ShowShellContextMenu(HWND owner, const std::wstring& path, POINT scr
                     info.lpVerbW = MAKEINTRESOURCEW(cmd - 1);
                     info.ptInvoke = screenPt;
                     info.nShow = SW_SHOWNORMAL;
-                    cm->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&info));
+                    HRESULT invoked = cm->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&info));
+                    if (FAILED(invoked) && invoked != HRESULT_FROM_WIN32(ERROR_CANCELLED) && invoked != E_ABORT)
+                        logFailure(L"log.shell_command_failed", invoked);
                 }
             }
             if (menu) DestroyMenu(menu);
@@ -4164,9 +4278,10 @@ static void ShowShellContextMenu(HWND owner, const std::wstring& path, POINT scr
             if (cm2) cm2->Release();
             cm->Release();
         }
-        parent->Release();
     }
+    if (parent) parent->Release();
     CoTaskMemFree(pidl);
+    if (!shown) logFailure(L"log.shell_menu_failed", FAILED(hr) ? hr : E_FAIL);
 }
 
 
@@ -4498,7 +4613,6 @@ static ViewState* OpenScanView(const std::wstring& path, const std::wstring& fil
     }
     StartScan(v, path, snapshot);
     ShowView((int)g_views.size() - 1);
-    if (!snapshot) LogLine(std::wstring(ss::i18n::T(L"log.scan_start")) + path);
     return v;
 }
 
@@ -4660,7 +4774,8 @@ static void DoCommand(int cmd)
                     for (const auto& tool : kTools)
                         if (id == tool.id) key = tool.textKey;
                 }
-                if (key) entries.push_back({ id, ss::i18n::T(key), {}, false,
+                if (key) entries.push_back({ id, ss::i18n::T(key),
+                                             id == CMD_LOG && g_logAttention ? L"!" : L"", false,
                                              IsToolActive(id), IsToolEnabled(id) });
             }
             g_toolbarOverflowOpen = true;
@@ -4738,7 +4853,7 @@ static void DoCommand(int cmd)
                 }
                 else
                 {
-                    LogLine(T(L"log.snap_save_failed"));
+                    LogLine(std::wstring(T(L"log.snap_save_failed")) + L" · " + fileBuf.data(), LogLevel::Error);
                     ShowStatusNotice(T(L"log.snap_save_failed"));
                 }
             }
@@ -5405,7 +5520,7 @@ static void StartExport(ViewState* v, const ExportConfig& cfg, const std::wstrin
         const wchar_t* log = automatic
             ? (result->ok ? L"log.auto_export_done" : L"log.auto_export_failed")
             : (result->ok ? L"log.export_done" : L"log.export_failed");
-        LogLine(std::wstring(T(log)) + path);
+        LogLine(std::wstring(T(log)) + path, result->ok ? LogLevel::Info : LogLevel::Error);
         if (!automatic && g_main)
         {
             auto msg = std::wstring(T(result->ok ? L"export.done_msg" : L"export.fail_msg")) + path;

@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.2.3] - 2026-12-09
+
+### Added
+
+- Right-click a directory segment in the path bar to open its Windows context menu.
+- The session log reports why MFT scanning fell back, records Windows error codes, and summarizes directories that could not be fully enumerated. New warnings and errors mark the Log button.
+
 ### Fixed
 
 - Read non-resident NTFS attribute lists with aligned raw volume requests so that a partial final sector does not force directory enumeration.

@@ -150,8 +150,9 @@ static void CheckSparseAllocation(const std::wstring& directory)
             ss::ScanProgress fallback;
             bool usedMft = true;
             Check(ss::ScanPath(directory, options, tree, &fallback, &usedMft) && !usedMft &&
-                  fallback.GetStage() == ss::ScanProgress::Stage::Enumerating && fallback.files == 1,
-                  "auto scan reports directory progress without raw volume access");
+                  fallback.GetStage() == ss::ScanProgress::Stage::Enumerating && fallback.files == 1 &&
+                  fallback.mftIssue.issue != ss::ScanIssue::None,
+                  "auto scan reports the reason for fallback and directory progress");
         }
         ss::ScanProgress cancelled;
         cancelled.RequestCancel();
@@ -161,6 +162,15 @@ static void CheckSparseAllocation(const std::wstring& directory)
     }
     else std::printf("  [skip] sparse allocation unavailable on the test filesystem\n");
     DeleteFileW(path.c_str());
+
+    ss::Tree missingTree;
+    ss::ScanProgress missing;
+    ss::ScanOptions opt;
+    opt.mode = ss::ScanOptions::Fast;
+    Check(!ss::ScanPath(path, opt, missingTree, &missing, nullptr) &&
+          missing.directoryIssue.issue == ss::ScanIssue::DirectoryOpen &&
+          missing.directoryIssue.error == ERROR_FILE_NOT_FOUND,
+          "a missing scan target reports the original Win32 error");
 }
 
 static void CheckNtfsAccounting(const std::wstring& directory)
@@ -196,11 +206,13 @@ static void CheckNtfsAccounting(const std::wstring& directory)
             opt.mode = mode;
             ss::Tree tree;
             bool usedMft = false;
-            bool withoutAds = ss::ScanPath(directory, opt, tree, nullptr, &usedMft);
+            ss::ScanProgress progress;
+            bool withoutAds = ss::ScanPath(directory, opt, tree, &progress, &usedMft);
             if (mode == ss::ScanOptions::Mft)
-                std::printf("  [MFT fixture] scanned=%d, used=%d, logical=%lld, alloc=%lld\n",
+                std::printf("  [MFT fixture] scanned=%d, used=%d, logical=%lld, alloc=%lld, issue=%d, error=%lu\n",
                             withoutAds, usedMft, tree.Valid(tree.root) ? tree.nodes[tree.root].size : -1,
-                            tree.Valid(tree.root) ? tree.nodes[tree.root].disk : -1);
+                            tree.Valid(tree.root) ? tree.nodes[tree.root].disk : -1,
+                            (int)progress.mftIssue.issue, progress.mftIssue.error);
             Check(withoutAds &&
                   usedMft == (mode == ss::ScanOptions::Mft) && tree.nodes[tree.root].disk == bytes &&
                   tree.nodes[tree.root].size == 2 * bytes + 3,
