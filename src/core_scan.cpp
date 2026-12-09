@@ -1670,6 +1670,14 @@ bool ParseMftRecord(uint8_t* rec, DWORD recSize, int cluster, MftEntry& e, bool 
 
 bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanProgress* prog)
 {
+#ifdef SS_TEST_HOOKS
+    auto fail = [](const char* stage) {
+        std::printf("  [MFT] %s (Win32 last error %lu)\n", stage, GetLastError());
+        return false;
+    };
+#else
+    auto fail = [](const char*) { return false; };
+#endif
     wchar_t drv = ExtractDriveLetter(path);
     if (!drv) return false;
     wchar_t dev[16] = { L'\\', L'\\', L'.', L'\\', drv, L':', 0 };
@@ -1682,7 +1690,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
     if (!DeviceIoControl(h, FSCTL_GET_NTFS_VOLUME_DATA_CODE, nullptr, 0, &nvd, sizeof(nvd), &bytes, nullptr))
     {
         CloseHandle(h);
-        return false;
+        return fail("querying NTFS volume data");
     }
 
     DWORD recSize = nvd.BytesPerFileRecordSegment;
@@ -1695,14 +1703,14 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
     if (recSize < 512 || recSize > 65536 || cluster < 512 || cluster > 1024 * 1024)
     {
         CloseHandle(h);
-        return false;
+        return fail("validating NTFS record and cluster sizes");
     }
 
     std::vector<Run> runs;
     if (!ReadMftRuns(h, nvd.MftStartLcn.QuadPart, cluster, recSize, runs))
     {
         CloseHandle(h);
-        return false;
+        return fail("reading record 0 and its runs");
     }
 
     int64_t available = 0;
@@ -1715,8 +1723,12 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
     const int64_t mftBytes = nvd.MftValidDataLength.QuadPart;
     if (mftBytes <= 0 || mftBytes > available || mftBytes % recSize != 0)
     {
+#ifdef SS_TEST_HOOKS
+        std::printf("  [MFT] valid length %lld, mapped length %lld, record size %lu\n",
+                    mftBytes, available, recSize);
+#endif
         CloseHandle(h);
-        return false;
+        return fail("validating file record stream coverage");
     }
     if (prog)
     {
@@ -1756,7 +1768,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
         if (rec[0] == 'B' && rec[1] == 'A' && rec[2] == 'A' && rec[3] == 'D')
             incomplete = true;
         if (rec[0] != 'F' || rec[1] != 'I' || rec[2] != 'L' || rec[3] != 'E') return;
-        if (!ApplyFixup(rec, recSize)) { incomplete = true; return; }
+        if (!ApplyFixup(rec, recSize)) { incomplete = true; fail("record fixup"); return; }
 
         WORD flags = *(const WORD*)(rec + 0x16);
         if (!(flags & 0x1)) return;   // free record
@@ -1793,7 +1805,10 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
             if (ReadAttrListPayload(h, rec, recSize, aoff, attrLen, nonRes, cluster, alPayload))
                 ParseAttrListEntries(alPayload.data(), alPayload.size(), recNo, attrListRefs, opt.scanAds);
             else
+            {
                 incomplete = true;
+                fail("reading attribute list");
+            }
         });
 
         if (recNo != 5 && e.primary.name.empty() && !e.hasAttrList) return;
@@ -1853,7 +1868,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
             if (!ReadAt(h, runDiskBase + runOff, chunk.get(), want))
             {
                 CloseHandle(h);
-                return false;
+                return fail("reading record stream");
             }
 
             DWORD pos = 0;
@@ -1878,7 +1893,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
             {
                 carry.assign(chunk.get() + pos, chunk.get() + want);
             }
-            if (incomplete) { CloseHandle(h); return false; }
+            if (incomplete) { CloseHandle(h); return fail("invalid record in stream"); }
 
             runOff += want;
             left -= want;
@@ -1886,7 +1901,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
         }
     }
 
-    if (incomplete || left != 0 || entries.empty()) { CloseHandle(h); return false; }
+    if (incomplete || left != 0 || entries.empty()) { CloseHandle(h); return fail("finishing record stream"); }
     if (prog) prog->SetStage(ScanProgress::Stage::BuildingTree);
 
     // The linear pass keeps refs in record number order.
@@ -2002,7 +2017,13 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
         uint32_t bIdx = lookupBase(ref.baseRecNo);
         uint32_t eIdx = lookupExt(ref.extRecNo);
         if (bIdx == kNone) continue;
-        if (eIdx == kNone || extRecords[eIdx].baseRecNo != refs[bIdx]) return false;
+        if (eIdx == kNone || extRecords[eIdx].baseRecNo != refs[bIdx]) {
+#ifdef SS_TEST_HOOKS
+            std::printf("  [MFT] base %llu, extension %llu, type 0x%lx, found %d\n",
+                        ref.baseRecNo, ref.extRecNo, ref.type, eIdx != kNone);
+#endif
+            return fail("missing extension record");
+        }
         mergeExtIntoBase(bIdx, eIdx);
     }
     for (uint32_t eIdx = 0; eIdx < (uint32_t)extRecords.size(); ++eIdx)
@@ -2033,7 +2054,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
     }
 
     const uint32_t volumeRoot = lookupBase(5);
-    if (volumeRoot == kNone || !entries[volumeRoot].isDir) return false;
+    if (volumeRoot == kNone || !entries[volumeRoot].isDir) return fail("missing root record");
 
     // Find the scope from directory records before allocating any display nodes.
     uint32_t focus = volumeRoot;
@@ -2066,7 +2087,13 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, Tree& t, ScanPr
             }
             if (focus != kNone) break;
         }
-        if (focus == kNone) return false;
+        if (focus == kNone)
+        {
+#ifdef SS_TEST_HOOKS
+            std::printf("  [MFT] requested path: %ls\n", cleanPath.c_str());
+#endif
+            return fail("locating requested subdirectory");
+        }
         rootName = cleanPath;
         while (rootName.size() > 3 && rootName.back() == L'\\') rootName.pop_back();
     }

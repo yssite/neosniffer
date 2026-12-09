@@ -196,7 +196,12 @@ static void CheckNtfsAccounting(const std::wstring& directory)
             opt.mode = mode;
             ss::Tree tree;
             bool usedMft = false;
-            Check(ss::ScanPath(directory, opt, tree, nullptr, &usedMft) &&
+            bool withoutAds = ss::ScanPath(directory, opt, tree, nullptr, &usedMft);
+            if (mode == ss::ScanOptions::Mft)
+                std::printf("  [MFT fixture] scanned=%d, used=%d, logical=%lld, alloc=%lld\n",
+                            withoutAds, usedMft, tree.Valid(tree.root) ? tree.nodes[tree.root].size : -1,
+                            tree.Valid(tree.root) ? tree.nodes[tree.root].disk : -1);
+            Check(withoutAds &&
                   usedMft == (mode == ss::ScanOptions::Mft) && tree.nodes[tree.root].disk == bytes &&
                   tree.nodes[tree.root].size == 2 * bytes + 3,
                   "two paths retain logical size but share one allocation; resident data adds no clusters");
