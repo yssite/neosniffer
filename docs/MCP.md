@@ -5,7 +5,7 @@
 ## Transport, Framing, and Limits
 
 - **Transport:** Newline-delimited UTF-8 JSON-RPC 2.0 messages over `stdin` (binary mode) and `stdout` (`\n`-terminated, flushed per message).
-- **Protocol metadata:** `initialize` returns `protocolVersion: "2024-11-05"`, `capabilities: { "tools": {} }`, `serverInfo: { "name": "NeoSniffer", "version": "1.2.1" }`.
+- **Protocol metadata:** `initialize` returns `protocolVersion: "2024-11-05"`, `capabilities: { "tools": {} }`, and `serverInfo` with the name `NeoSniffer` and the build's release version.
 - **Notifications:** Requests without an `id` field (such as `notifications/initialized`) produce no response.
 - **Unicode & IDs:** Preserves string, numeric, and `null` request IDs verbatim, including UTF-8 and `\uD800..\uDFFF` surrogate-pair escapes in IDs and paths.
 - **Safety bounds:**

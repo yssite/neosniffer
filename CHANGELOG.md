@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-09
+
+### Added
+
+- Check for updates from Settings → About. When the latest stable GitHub release has a newer portable package for the running build's architecture, NeoSniffer opens that release page.
+
 ## [1.2.1] - 2026-12-09
 
 ### Fixed

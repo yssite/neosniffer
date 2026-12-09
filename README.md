@@ -24,6 +24,7 @@ and a standalone read-only MCP server.
 | Filter DSL | Semicolon-separated AND filters with `\|` negation, e.g. `*.iso;>1gb;>2weeks;:red` |
 | Export templates | Built-in templates (`Summary`, `Simple file list`, `File report`, `First level`, `CSV`) using `{script}`, `if`, and `leftpad`/`rightpad` |
 | Snapshots | `.ssx` (native read/write), `.du` (text read/write), `.sns` (SpaceSniffer-compatible read) |
+| Check for updates | Settings → About checks the latest stable GitHub release and opens it when a newer portable ZIP is available for the running build's architecture |
 | Bilingual UI | Simplified Chinese and English, following the Windows UI language by default |
 | Explorer integration | Optional per-user (`HKCU`) “Analyze with NeoSniffer” context menu for folders, directory backgrounds, and drives |
 | MCP server | Standalone `NeoSniffer.Mcp.exe` speaking JSON-RPC 2.0 over stdio with 11 read-only analysis tools |

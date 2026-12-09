@@ -62,7 +62,7 @@ if (-not $Symbols) {
 $guiLibs = @(
     "-lgdi32", "-luser32", "-lcomctl32", "-ldwmapi", "-lshell32", "-lole32",
     "-luxtheme", "-ladvapi32", "-lmsimg32", "-lcomdlg32",
-    "-luuid", "-ld2d1", "-ldwrite"
+    "-luuid", "-ld2d1", "-ldwrite", "-lwinhttp"
 )
 
 $consoleLibs = @(
@@ -175,11 +175,14 @@ if ($Test) {
 }
 
 if ($Package) {
-    $ver = "dev"
-    if (Test-Path $rcFile) {
-        $m = Select-String -Path $rcFile -Pattern 'PRODUCTVERSION\s+(\d+),(\d+),(\d+)' | Select-Object -First 1
-        if ($m) { $ver = "{0}.{1}.{2}" -f $m.Matches[0].Groups[1].Value, $m.Matches[0].Groups[2].Value, $m.Matches[0].Groups[3].Value }
+    $versionHeader = Get-Content -Raw (Join-Path $srcDir "app_version.h")
+    $parts = foreach ($component in "MAJOR", "MINOR", "PATCH") {
+        if ($versionHeader -notmatch "(?m)^#define NEOSNIFFER_VERSION_$component\s+(\d+)\s*$") {
+            throw "Missing $component version in app_version.h"
+        }
+        $Matches[1]
     }
+    $ver = $parts -join "."
     $zipPath = Join-Path $outDir ("NeoSniffer-{0}-win-{1}.zip" -f $ver, $Target)
     if (Test-Path $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
     $pkgItems = @(

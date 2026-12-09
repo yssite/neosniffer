@@ -15,7 +15,7 @@
 
 | 特性 | 说明 |
 |---|---|
-| 便携轻量 | 桌面端为**小于 2 MB 的单个独立 exe**，静态链接、免安装、无运行库、无第三方 DLL，仅调用 Windows 系统 DLL |
+| 便携轻量 | 桌面端为**小于 1 MB 的单个独立 exe**，静态链接、免安装、无运行库、无第三方 DLL，仅调用 Windows 系统 DLL |
 | 高 DPI | Per-Monitor V2 高 DPI 缩放，覆盖主窗口、视图及设置 / 日志 / 帮助窗口 |
 | 系统 / 深色 / 浅色主题 | 默认跟随 Windows 系统主题；保留 Win11 原生窗口圆角，应用内工具栏、标签页、弹出菜单、提示卡片、设置与帮助窗口统一为硬朗直角风格 |
 | 双扫描引擎 | 管理员权限下支持 NTFS `$MFT` 直读，无权限或非 NTFS 时自动回退到并行目录枚举 |
@@ -23,6 +23,7 @@
 | 过滤器 DSL | 分号分隔的“与”条件与 `\|` 取反，例如 `*.iso;>1gb;>2weeks;:red` |
 | 导出模板 | 内置模板（`Summary`、`Simple file list`、`File report`、`First level`、`CSV`），支持 `{script}`、`if` 与 `leftpad`/`rightpad` |
 | 快照 | `.ssx`（自有读写）、`.du`（文本读写）、`.sns`（兼容 SpaceSniffer，只读） |
+| 检查更新 | 在「设置 → 关于」手动检查 GitHub 最新稳定版，有适合当前程序架构的新版便携包时打开发布页 |
 | 中英双语 | 简体中文 / 英文，默认跟随 Windows 系统界面语言 |
 | 资源管理器集成 | 可选的用户级（`HKCU`）右键菜单「使用 NeoSniffer 分析占用」，覆盖文件夹、目录空白处与驱动器 |
 | MCP 服务 | 独立进程 `NeoSniffer.Mcp.exe`，通过 stdio JSON-RPC 2.0 提供 11 个只读分析工具 |

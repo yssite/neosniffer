@@ -1,4 +1,5 @@
 #include "i18n.h"
+#include "app_version.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -23,7 +24,7 @@ Lang g_lang = Lang::Zh;
 
 constexpr Entry kTable[] = {
     // ---- window & dialog titles ----
-    { L"app.title",          L"NeoSniffer 1.2.1",                  L"NeoSniffer 1.2.1" },
+    { L"app.title",          L"NeoSniffer " NEOSNIFFER_VERSION_TEXT, L"NeoSniffer " NEOSNIFFER_VERSION_TEXT },
     { L"log.title",          L"NeoSniffer 日志",                   L"NeoSniffer Log" },
     { L"cfg.window_title",   L"设置 - NeoSniffer",                 L"Settings - NeoSniffer" },
     { L"help.filter.title",  L"过滤器帮助",                        L"Filter Help" },
@@ -296,7 +297,13 @@ constexpr Entry kTable[] = {
 
     // ---- about text ----
     { L"about.heading",      L"NeoSniffer",                                L"NeoSniffer" },
-    { L"about.license",      L"MIT License · v1.2.1",                      L"MIT License · v1.2.1" },
+    { L"about.license",      L"MIT License · v" NEOSNIFFER_VERSION_TEXT, L"MIT License · v" NEOSNIFFER_VERSION_TEXT },
+    { L"about.check_update", L"检查更新",                         L"Check for updates" },
+    { L"about.checking",     L"正在检查…",                         L"Checking…" },
+    { L"about.up_to_date",   L"当前版本已是最新版本。",             L"NeoSniffer is up to date." },
+    { L"about.no_update_asset", L"最新发布没有适用于当前架构的便携包。", L"The latest release has no package for this architecture." },
+    { L"about.update_failed", L"暂时无法检查更新，请检查网络后重试。", L"Could not check for updates. Check your connection and try again." },
+    { L"about.update_open_failed", L"Windows 无法打开发布页面。",   L"Windows could not open the release page." },
     { L"about.repo_label",   L"项目仓库",                        L"Project repository" },
     { L"about.repo_url",     L"https://github.com/yssite/neosniffer", L"https://github.com/yssite/neosniffer" },
     { L"about.config_path",  L"配置文件",                        L"Configuration file" },

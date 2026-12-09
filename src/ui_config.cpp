@@ -17,11 +17,13 @@
 #include "ui_config.h"
 #include "ui_help.h"
 #include "i18n.h"
+#include "app_version.h"
 
 #include <windowsx.h>
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <winhttp.h>
 
 #include <algorithm>
 #include <array>
@@ -30,6 +32,8 @@
 #include <cstdint>
 #include <cwchar>
 #include <cwctype>
+#include <memory>
+#include <string_view>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -45,6 +49,104 @@ namespace {
 constexpr int kMinInt(int a, int b) { return a < b ? a : b; }
 constexpr int kMaxInt(int a, int b) { return a > b ? a : b; }
 constexpr int kClampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+constexpr wchar_t kReleaseRoot[] = L"/yssite/neosniffer/releases";
+constexpr wchar_t kGitHub[] = L"https://github.com";
+constexpr UINT_PTR kUpdateTimer = 1;
+constexpr int kUpdateAction = 3;
+
+enum class UpdateStatus { Failed, Current, NoPackage, Available };
+struct UpdateCheck {
+    std::atomic<bool> done{false};
+    UpdateStatus status = UpdateStatus::Failed;
+    std::wstring releaseUrl;
+};
+
+bool ParseReleaseVersion(std::wstring_view version, std::array<unsigned, 3>& parts)
+{
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const size_t end = version.find(L'.');
+        if ((end == version.npos) != (i == parts.size() - 1)) return false;
+        const auto component = version.substr(0, end);
+        if (component.empty() || component.size() > 5) return false;
+        for (wchar_t digit : component) {
+            if (digit < L'0' || digit > L'9') return false;
+            parts[i] = parts[i] * 10 + (digit - L'0');
+        }
+        if (end != version.npos) version.remove_prefix(end + 1);
+    }
+    return true;
+}
+
+DWORD ReleaseHead(HINTERNET connection, const std::wstring& path, std::wstring* location = nullptr)
+{
+    using HttpHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+    HttpHandle request(WinHttpOpenRequest(connection, L"HEAD", path.c_str(), nullptr,
+                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE),
+                       WinHttpCloseHandle);
+    DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if (!request || !WinHttpSetOption(request.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)) ||
+        !WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr)) return 0;
+
+    DWORD status = 0, bytes = sizeof(status);
+    if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &bytes, WINHTTP_NO_HEADER_INDEX)) return 0;
+    if (location) {
+        wchar_t value[256]{};
+        bytes = sizeof(value);
+        if (WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                                value, &bytes, WINHTTP_NO_HEADER_INDEX)) *location = value;
+    }
+    return status;
+}
+
+UpdateStatus FindRelease(std::wstring& url)
+{
+    using HttpHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+    HttpHandle session(WinHttpOpen(L"NeoSniffer/" NEOSNIFFER_VERSION_TEXT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0), WinHttpCloseHandle);
+    if (!session || !WinHttpSetTimeouts(session.get(), 4000, 4000, 4000, 4000))
+        return UpdateStatus::Failed;
+    HttpHandle connection(WinHttpConnect(session.get(), L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0),
+                          WinHttpCloseHandle);
+    if (!connection) return UpdateStatus::Failed;
+
+    std::wstring location;
+    if (ReleaseHead(connection.get(), std::wstring(kReleaseRoot) + L"/latest", &location) != 302)
+        return UpdateStatus::Failed;
+    std::wstring_view path = location;
+    if (path.starts_with(kGitHub)) path.remove_prefix(std::wstring_view(kGitHub).size());
+    const std::wstring tagPrefix = std::wstring(kReleaseRoot) + L"/tag/v";
+    if (!path.starts_with(tagPrefix)) return UpdateStatus::Failed;
+    const auto version = path.substr(tagPrefix.size());
+    std::array<unsigned, 3> latest{};
+    if (!ParseReleaseVersion(version, latest)) return UpdateStatus::Failed;
+    constexpr std::array<unsigned, 3> current{NEOSNIFFER_VERSION_MAJOR, NEOSNIFFER_VERSION_MINOR,
+                                              NEOSNIFFER_VERSION_PATCH};
+    if (latest <= current) return UpdateStatus::Current;
+
+    const std::wstring versionText(version);
+#if defined(_M_ARM64) || defined(__aarch64__)
+    constexpr auto archiveSuffix = L"-win-arm64.zip";
+#else
+    constexpr auto archiveSuffix = L"-win-x64.zip";
+#endif
+    const DWORD status = ReleaseHead(connection.get(), std::wstring(kReleaseRoot) + L"/download/v" + versionText +
+                                     L"/NeoSniffer-" + versionText + archiveSuffix);
+    if (status == 404) return UpdateStatus::NoPackage;
+    if (status != 302 && status != 200) return UpdateStatus::Failed;
+    url = std::wstring(kGitHub) + tagPrefix + versionText;
+    return UpdateStatus::Available;
+}
+
+DWORD WINAPI RunUpdateCheck(void* param)
+{
+    std::unique_ptr<std::shared_ptr<UpdateCheck>> job(static_cast<std::shared_ptr<UpdateCheck>*>(param));
+    (*job)->status = FindRelease((*job)->releaseUrl);
+    (*job)->done.store(true, std::memory_order_release);
+    return 0;
+}
 
 struct ScopedFont {
     HFONT handle = nullptr;
@@ -790,6 +892,7 @@ struct DialogState {
     std::wstring mcpPath;
     bool mcpPresent = false;
     int copiedAboutAction = -1;
+    std::shared_ptr<UpdateCheck> updateCheck;
 
     TabId activeTab = TabId::General;
     std::vector<SettingRow> rows;
@@ -1222,9 +1325,10 @@ struct DialogState {
     }
 
     RECT AboutActionRect(int index) const {
-        const RECT row = AboutRowRect(index);
+        const RECT row = AboutRowRect(index == kUpdateAction ? 0 : index);
         const int height = m.S(26);
-        const int top = row.top + (row.bottom - row.top - height) / 2;
+        const int top = index == kUpdateAction ? layout.bodyRect.top + m.PadTop() + m.S(3)
+                                             : row.top + (row.bottom - row.top - height) / 2;
         return RECT{row.right - m.S(108), top, row.right, top + height};
     }
 
@@ -1246,9 +1350,10 @@ struct DialogState {
 
         // Content area
         if (activeTab == TabId::About && PtInRect(&layout.bodyRect, pt)) {
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i <= kUpdateAction; ++i) {
                 RECT action = AboutActionRect(i);
-                if (PtInRect(&action, pt) && (i != 1 || !configPath.empty()))
+                if (PtInRect(&action, pt) && (i != 1 || !configPath.empty()) &&
+                    (i != kUpdateAction || !updateCheck))
                     return {HitKind::AboutAction, i, 0};
             }
             return {};
@@ -1904,12 +2009,17 @@ void DrawAboutBody(HDC hdc, const DialogState& st) {
     const int top = body.top + st.m.PadTop();
     const int icon = st.m.S(32);
     const int titleLeft = left + icon + st.m.S(10);
+    const RECT update = st.AboutActionRect(kUpdateAction);
+    const int titleRight = update.left - st.m.S(12);
     DrawIconEx(hdc, left, top, LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1)),
                icon, icon, 0, nullptr, DI_NORMAL);
     DrawTextClipped(hdc, st.fonts.title, st.pal.text, T(L"about.heading"), -1,
-                    RECT{titleLeft, top, right, top + st.m.S(18)}, DT_LEFT | DT_SINGLELINE);
+                    RECT{titleLeft, top, titleRight, top + st.m.S(18)}, DT_LEFT | DT_SINGLELINE);
     DrawTextClipped(hdc, st.fonts.small, st.pal.textMuted, T(L"about.license"), -1,
-                    RECT{titleLeft, top + st.m.S(19), right, top + st.m.S(38)}, DT_LEFT | DT_SINGLELINE);
+                    RECT{titleLeft, top + st.m.S(19), titleRight, top + st.m.S(38)}, DT_LEFT | DT_SINGLELINE);
+    const bool updateHot = st.hover.kind == HitKind::AboutAction && st.hover.index == kUpdateAction;
+    DrawButtonFlat(hdc, st, update, T(st.updateCheck ? L"about.checking" : L"about.check_update"),
+                   false, updateHot, !st.updateCheck, updateHot && st.pressed == st.hover);
     DrawTextClipped(hdc, st.fonts.ui, st.pal.text, T(L"about.body"), -1,
                     RECT{left, top + st.m.S(48), right, top + st.m.S(89)}, DT_LEFT | DT_WORDBREAK);
 
@@ -2349,7 +2459,23 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     } else if (pressed.kind == HitKind::TableDelete) {
                         st->DeleteSelectedFileClass();
                     } else if (pressed.kind == HitKind::AboutAction) {
-                        if (pressed.index == 0)
+                        if (pressed.index == kUpdateAction) {
+                            auto check = std::make_shared<UpdateCheck>();
+                            // The worker owns a separate reference so closing Settings does not wait on HTTPS.
+                            auto* arg = new std::shared_ptr<UpdateCheck>(check);
+                            HANDLE thread = nullptr;
+                            if (SetTimer(hwnd, kUpdateTimer, 100, nullptr))
+                                thread = CreateThread(nullptr, 0, RunUpdateCheck, arg, 0, nullptr);
+                            if (thread) {
+                                CloseHandle(thread);
+                                st->updateCheck = std::move(check);
+                            } else {
+                                delete arg;
+                                KillTimer(hwnd, kUpdateTimer);
+                                MessageBoxW(hwnd, ss::i18n::T(L"about.update_failed"),
+                                            ss::i18n::T(L"cfg.tab.about"), MB_OK | MB_ICONWARNING);
+                            }
+                        } else if (pressed.index == 0)
                             ShellExecuteW(hwnd, L"open", ss::i18n::T(L"about.repo_url"), nullptr, nullptr, SW_SHOWNORMAL);
                         else if (pressed.index == 1) {
                             if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, nullptr, st->configPath.c_str(),
@@ -2437,6 +2563,27 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 return 0;
             }
             break;
+
+        case WM_TIMER:
+            if (wParam == kUpdateTimer && st->updateCheck &&
+                st->updateCheck->done.load(std::memory_order_acquire)) {
+                KillTimer(hwnd, kUpdateTimer);
+                auto result = std::move(st->updateCheck);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                const wchar_t* notice = L"about.update_failed";
+                UINT icon = MB_ICONWARNING;
+                if (result->status == UpdateStatus::Available) {
+                    if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", result->releaseUrl.c_str(),
+                                                              nullptr, nullptr, SW_SHOWNORMAL)) > 32)
+                        return 0;
+                    notice = L"about.update_open_failed";
+                } else if (result->status == UpdateStatus::Current || result->status == UpdateStatus::NoPackage) {
+                    notice = result->status == UpdateStatus::Current ? L"about.up_to_date" : L"about.no_update_asset";
+                    icon = MB_ICONINFORMATION;
+                }
+                MessageBoxW(hwnd, ss::i18n::T(notice), ss::i18n::T(L"cfg.tab.about"), MB_OK | icon);
+            }
+            return 0;
 
         case WM_CLOSE:
             st->accepted = false;

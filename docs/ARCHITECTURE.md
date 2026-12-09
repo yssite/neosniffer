@@ -92,6 +92,7 @@ flowchart LR
 - Canvas zoom animations pace via Direct2D V-Sync (`InvalidateRect` after `EndDraw`) or a 16 ms canvas timer under GDI/occlusion.
 - Filter projection and report export read shared trees on background workers. UI mutations copy a tree if a worker still holds it. Filter replacement, refresh, and tab close cancel obsolete projections. The UI publishes completed results, and command-line export waits for the requested projection and report before auto-close.
 - Snapshot saves (`SaveSnapshot`) run synchronously on the UI thread.
+- The About page's manual update check uses WinHTTP on a worker. It reads the latest release redirect and checks the architecture-specific ZIP with HTTP HEAD. The dialog can close while the request finishes.
 
 ### Explorer Integration and Localization
 

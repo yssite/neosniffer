@@ -18,6 +18,7 @@
 #include <memory>
 #include <algorithm>
 #include "core.h"
+#include "app_version.h"
 
 using namespace ss;
 
@@ -789,7 +790,7 @@ static std::string Dispatch(const std::string& method, const json::Value& params
     if (method == "initialize")
     {
         return "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},"
-               "\"serverInfo\":{\"name\":\"NeoSniffer\",\"version\":\"1.2.1\"}}";
+               "\"serverInfo\":{\"name\":\"NeoSniffer\",\"version\":\"" NEOSNIFFER_VERSION_TEXT "\"}}";
     }
     if (method == "tools/list")
     {

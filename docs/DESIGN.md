@@ -98,6 +98,7 @@ The Start page refreshes drive data in the background after Windows reports a vo
 
 - **General** contains theme, language, and Explorer context menu integration.
 - **Scanning** contains the preference for local NTFS MFT reads and the administrator startup and prompt options.
+- **About** includes **Check for updates**. It checks the latest stable GitHub release for a newer portable ZIP matching the running build's architecture and opens the release page if available.
 - **Treemap** contains virtual space visibility, sorting, file colors, tooltip contents, layout, animation, and the renderer selection under Advanced. Renderer changes apply after restart.
 - **File Types** contains names, semicolon-separated extensions, and colors. Double-click a text cell to position the caret, click or drag to select text, use Tab to switch columns, and use Enter or Esc to finish editing or cancel.
 - **About** contains the version, license, repository link, a button to open the configuration in the Windows default XML app, and a copyable MCP executable path. Restart to apply external XML edits.
