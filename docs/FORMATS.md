@@ -59,6 +59,8 @@ Export templates evaluate once per node in pre-order traversal (children sorted 
 | **`.du`** (UTF-8 text) | Read & Write | 256 MiB | Portable text format; single size column (disk size), so logical and allocated size are equal on load. |
 | **`.sns`** (legacy SpaceSniffer binary) | Read (core API also has writer) | 512 MiB | Interoperability format; preserves file slack (`disk = size + slack`), attributes, and timestamps. |
 
+SSX and DU store the allocation charged to each path at save time. They have no field for the shared identity of hard links, so reopening a snapshot preserves the charge but cannot reassign it when filtering.
+
 ### `.ssx` (`SSX1`) Wire Layout
 All integers are little-endian; max tree depth is `512`. Truncated records or trailing bytes are rejected.
 - Header: 4-byte ASCII magic `"SSX1"`.
@@ -93,7 +95,8 @@ All integers are little-endian; max tree depth is `512`. Truncated records or tr
 - **Validation:** `AppConfig::Load()` requires both `<SpaceSnifferConfig` and closing `</SpaceSnifferConfig>` before applying any values.
 - **Structure:** Root `<SpaceSnifferConfig>` with scalar settings, `<colors>` (`#AARRGGBB` hex colors plus `levelContrast`/`borderContrast`), and `<fileGroups><fileGroup><name/><extensions/><color/></fileGroup></fileGroups>`.
 - **Default file groups:** The 1.2.0 defaults replace the exact earlier built-in preset when loading a configuration. Custom names, membership, colors, and order are preserved.
-- **Compatibility-only keys:** `refreshDelayMs`, `useRealZoom`, `scanADS`, `mouseHover`, `logPopup`, `logIssue`, `logWarning` are preserved on load/save for SpaceSniffer XML compatibility even though they are not shown in Settings UI.
+- **Named NTFS streams:** Set `<scanADS>true</scanADS>` to include named file streams in allocated bytes in both scan modes. Logical file size remains the unnamed stream length. In directory mode this adds a metadata query per accessible non-reparse file, so the option is off by default.
+- **Compatibility-only keys:** `refreshDelayMs`, `useRealZoom`, `mouseHover`, `logPopup`, `logIssue`, `logWarning` are preserved on load/save for SpaceSniffer XML compatibility even though they are not shown in Settings UI.
 
 ## 5. GUI Command-Line Interface (`NeoSniffer.exe`)
 

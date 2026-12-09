@@ -18,11 +18,13 @@ NeoSniffer enforces strict separation across five space concepts:
 
 | Concept | Source | Behavior |
 |---|---|---|
-| **Logical size** (`Node::size`) | `WIN32_FIND_DATAW` size (Fast) or `$DATA` real size (MFT) | Uncompressed byte length of file content; aggregated bottom-up for folders. |
-| **Allocated / Disk size** (`Node::disk`) | Fast: `AlignToCluster()` for regular files, `GetCompressedFileSizeW()` for non-reparse sparse/compressed files (cluster-aligned fallback on failure). MFT: compressed size / non-sparse data runs / `WofCompressedData` / allocated size. | Primary weight for treemap area, sorting, percentage shares, and default size filters. |
+| **Logical size** (`Node::size`) | Length of the unnamed data stream | Uncompressed byte length of file content; aggregated bottom-up for folders. |
+| **Allocated / Disk size** (`Node::disk`) | Fast uses reported allocation and sparse/compressed size when available, with a cluster-aligned estimate as fallback. MFT uses the per-stream allocation and data runs. NTFS resident data occupies no separate data clusters. | Primary weight for treemap area, sorting, percentage shares, and default size filters. |
 | **Volume capacity / free / used** | `GetDiskFreeSpaceExW` via `QueryVolume()` (`Tree::volumeTotal`, `Tree::volumeFree`) | Reported independently of scanned file totals on the Start page, status bar, and MCP `scan` / `volume_info`. |
 | **Free Space** (`Kind::FreeSpace`) | Virtual child on whole-volume roots (`disk = size = volumeFree`) | Shown in the treemap only when `showFreeSpace` (`Ctrl+F`) is enabled (default `false`). Excluded from `Tree::Aggregate()`, file/folder counts, filter projection, path copy, and Explorer context menus. |
 | **Unknown Space** (`Kind::Unknown`) | Virtual child on whole-volume roots when `(volumeTotal - volumeFree) - root.disk > 1 MiB` | Represents unmeasured, inaccessible, or system-reserved space (e.g. `$MFT`, shadow copies, protected folders in non-admin mode). Shown by default (`showUnknownSpace = true`, `Ctrl+U`) and excluded from scanned aggregates and counts. |
+
+Each hard-link path contributes its logical size. The shared allocated bytes are charged once to the first path in lexical order within the scan or filtered tree. When that path disappears, the next surviving path carries the charge. Directory enumeration requires usable file IDs for this accounting.
 
 ### Where Each Metric Appears
 
@@ -31,7 +33,7 @@ NeoSniffer enforces strict separation across five space concepts:
   - Left: clickable ancestor chain from scan root to current focus (collapsing middle segments to `…` in narrow windows while preserving the current focus segment).
   - Right: focused node's **Disk** and **Logical** sizes side-by-side (`Disk X · Logical Y`), plus an active filter pill with one-click `×` clear when filtered.
 - **Status bar:**
-  - Left priority: active scan/error state → hovered tab full path → timed notice (e.g. copied path / saved snapshot, 3.5 s) → stale view hint, Start ready hint, or view summary (`<files> files · <folders> folders · <disk> · <MFT Direct | Dir Enum | Snapshot>`).
+  - Left priority: active scan/error state → filtering or exporting → hovered tab full path → timed notice (e.g. copied path / saved snapshot, 3.5 s) → stale view hint, Start ready hint, or view summary (`<files> files · <folders> folders · <disk> · <MFT Direct | Dir Enum | Snapshot>`).
   - Right: when filtered, `Filtered · <matched disk> / <unfiltered root disk>`; when unfiltered on a volume with known capacity, `Scanned <root disk> · Free <volumeFree> / Volume <volumeTotal>`; otherwise `Scanned <root disk>`.
   - Log messages write to the Log window and never overwrite the view summary.
 - **Treemap tooltip:**
@@ -100,4 +102,4 @@ The Start page refreshes drive data in the background after Windows reports a vo
 - **File Types** contains names, semicolon-separated extensions, and colors. Double-click a text cell to position the caret, click or drag to select text, use Tab to switch columns, and use Enter or Esc to finish editing or cancel.
 - **About** contains the version, license, repository link, a button to open the configuration in the Windows default XML app, and a copyable MCP executable path. Restart to apply external XML edits.
 
-Legacy SpaceSniffer XML fields that are not exposed in Settings (`refreshDelayMs`, `useRealZoom`, `scanADS`, `mouseHover`, `logPopup`, `logIssue`, `logWarning`) remain parsed and preserved in XML for configuration compatibility (see [FORMATS.md](FORMATS.md)).
+Legacy SpaceSniffer XML fields that are not exposed in Settings (`refreshDelayMs`, `useRealZoom`, `mouseHover`, `logPopup`, `logIssue`, `logWarning`) remain parsed and preserved in XML for configuration compatibility (see [FORMATS.md](FORMATS.md)).

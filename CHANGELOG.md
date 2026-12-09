@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-09
+
+### Fixed
+
+- Preserve NTFS hard-link paths in direct MFT scans and count their shared allocation once in either scanner when file identities are available. Filters and live removals recalculate which path carries the allocation.
+- Account for resident NTFS data without charging a separate cluster. Enable allocated-byte accounting for named file streams in both scanners with the existing `scanADS` setting.
+- Validate the MFT record stream and required extension records before accepting results. Build display nodes only for the requested subtree.
+
+### Changed
+
+- Park idle directory workers and run filter projection and report export on background threads.
+- Guide users toward project-scoped MCP setup in the copyable prompt and client documentation.
+- Reduce peak memory for legacy SNS and DU snapshot imports, and limit the MCP scan cache to two trees within an estimated 128 MiB budget.
+- Verify the pinned compiler archive before extracting it in CI. Add regression tests that exercise allocation on a real NTFS temporary directory.
+
 ## [1.2.0] - 2026-12-06
 
 ### Changed

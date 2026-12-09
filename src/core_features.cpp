@@ -657,7 +657,8 @@ bool FilterExpr::Matches(const Tree& t, uint32_t node, const FileClasses& fc) co
 }
 
 static uint32_t ProjectNode(const Tree& src, uint32_t node, const FilterExpr& fx, const FileClasses& fc,
-                            Tree& out, std::vector<uint32_t>* sourceNodes, uint32_t parentOut, int depth)
+                            Tree& out, std::vector<uint32_t>* sourceNodes, uint32_t parentOut, int depth,
+                            const std::atomic<bool>* cancelled)
 {
     if (!src.Valid(node) || src.nodes[node].IsVirtual() || depth > 512) return kNone;
     const Node& n = src.nodes[node];
@@ -668,6 +669,8 @@ static uint32_t ProjectNode(const Tree& src, uint32_t node, const FilterExpr& fx
         if (sourceNodes) sourceNodes->push_back(node);
         Node& d = out.nodes[idx];
         d.size = n.size; d.disk = n.disk; d.attrs = n.attrs; d.tag = n.tag;
+        if (auto link = src.hardLinks.find(node); link != src.hardLinks.end())
+            out.hardLinks.emplace(idx, link->second);
         d.group = n.group;
         d.created = n.created; d.modified = n.modified; d.accessed = n.accessed;
         return idx;
@@ -681,7 +684,8 @@ static uint32_t ProjectNode(const Tree& src, uint32_t node, const FilterExpr& fx
     bool any = false;
     for (uint32_t c = n.firstChild; c != kNone; c = src.nodes[c].nextSibling)
     {
-        uint32_t sub = ProjectNode(src, c, fx, fc, out, sourceNodes, idx, depth + 1);
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) break;
+        uint32_t sub = ProjectNode(src, c, fx, fc, out, sourceNodes, idx, depth + 1, cancelled);
         if (sub != kNone) any = true;
     }
     if (!any && parentOut != kNone)
@@ -696,14 +700,14 @@ static uint32_t ProjectNode(const Tree& src, uint32_t node, const FilterExpr& fx
 }
 
 bool ProjectFilter(const Tree& src, uint32_t node, const FilterExpr& fx, const FileClasses& fc,
-                   Tree& out, std::vector<uint32_t>* sourceNodes)
+                   Tree& out, std::vector<uint32_t>* sourceNodes, const std::atomic<bool>* cancelled)
 {
     out.Clear();
     if (sourceNodes) sourceNodes->clear();
     if (!src.Valid(node)) return false;
     out.bytesPerCluster = src.bytesPerCluster;
-    uint32_t idx = ProjectNode(src, node, fx, fc, out, sourceNodes, kNone, 0);
-    if (idx == kNone) return false;
+    uint32_t idx = ProjectNode(src, node, fx, fc, out, sourceNodes, kNone, 0, cancelled);
+    if (idx == kNone || (cancelled && cancelled->load(std::memory_order_relaxed))) return false;
     out.root = idx;
     out.rootPath = src.Path(node);
     if (node != src.root) out.SetName(out.nodes[idx], out.rootPath);
@@ -1414,7 +1418,7 @@ std::string B64Decode(const std::string& in)
     return out;
 }
 
-std::wstring Utf8ToW(const std::string& s)
+std::wstring Utf8ToW(std::string_view s)
 {
     if (s.empty()) return L"";
     int need = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
@@ -1497,8 +1501,8 @@ bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error)
     if ((uint8_t)d[0] == 2)
     {
         // Legacy .sns: reconstruct the hierarchy using size containment.
-        struct Flat { uint8_t type; std::wstring name; int64_t size, disk; DWORD attrs; FILETIME c, m, a; };
-        std::vector<Flat> flat;
+        Tree parsed;
+        std::vector<uint32_t> stack;
         size_t p = 0;
         while (p + 6 <= d.size())
         {
@@ -1512,9 +1516,7 @@ bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error)
             std::wstring name = Utf8ToW(raw);
             size_t qStart = p + 6 + nlen;
             size_t q = qStart;
-            Flat f{};
-            f.type = type;
-            f.name = name;
+            Node f;
             if (type == 2)
             {
                 if (qStart + 46 > d.size()) { error = L"Incomplete SNS file record"; return false; }
@@ -1524,9 +1526,9 @@ bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error)
                 f.size = (int64_t)size;
                 f.disk = f.size + slack;
                 f.attrs = GetU32(d, q);
-                f.c = U64ToFt(GetU64(d, q));
-                f.m = U64ToFt(GetU64(d, q));
-                f.a = U64ToFt(GetU64(d, q));
+                f.created = U64ToFt(GetU64(d, q));
+                f.modified = U64ToFt(GetU64(d, q));
+                f.accessed = U64ToFt(GetU64(d, q));
                 p = qStart + 46;
             }
             else
@@ -1539,31 +1541,28 @@ bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error)
                 f.disk = (int64_t)disk;
                 p = qStart + 48;
             }
-            flat.push_back(std::move(f));
-        }
-        if (flat.empty()) { error = L"Bad file format"; return false; }
-
-        out.Clear();
-        out.nodes.reserve(flat.size());
-        out.names.reserve(flat.size() * 8);
-        out.root = out.AddNode(kNone, flat[0].name, flat[0].name.size() <= 3 ? Kind::Drive : Kind::Folder);
-        out.nodes[out.root].size = flat[0].size;
-        out.nodes[out.root].disk = flat[0].disk;
-        std::vector<uint32_t> stack{ out.root };
-        for (size_t i = 1; i < flat.size(); ++i)
-        {
-            while (stack.size() > 1 && out.nodes[stack.back()].disk < flat[i].disk) stack.pop_back();
-            uint32_t parent = stack.back();
-            Kind kind = flat[i].type == 2 ? Kind::File : Kind::Folder;
-            uint32_t idx = out.AddNode(parent, flat[i].name, kind);
-            out.nodes[idx].size = flat[i].size;
-            out.nodes[idx].disk = flat[i].disk;
-            out.nodes[idx].attrs = flat[i].attrs;
-            out.nodes[idx].created = flat[i].c;
-            out.nodes[idx].modified = flat[i].m;
-            out.nodes[idx].accessed = flat[i].a;
+            const bool isRoot = !parsed.Valid(parsed.root);
+            while (stack.size() > 1 && parsed.nodes[stack.back()].disk < f.disk) stack.pop_back();
+            if (stack.size() > kMaxSnapshotDepth)
+            {
+                error = L"Invalid SNS snapshot hierarchy";
+                return false;
+            }
+            Kind kind = isRoot ? (name.size() <= 3 ? Kind::Drive : Kind::Folder)
+                               : (type == 2 ? Kind::File : Kind::Folder);
+            uint32_t idx = parsed.AddNode(isRoot ? kNone : stack.back(), name, kind);
+            Node& dst = parsed.nodes[idx];
+            dst.size = f.size;
+            dst.disk = f.disk;
+            dst.attrs = f.attrs;
+            dst.created = f.created;
+            dst.modified = f.modified;
+            dst.accessed = f.accessed;
+            if (isRoot) parsed.root = idx;
             if (kind != Kind::File) stack.push_back(idx);
         }
+        if (!parsed.Valid(parsed.root)) { error = L"Bad file format"; return false; }
+        out = std::move(parsed);
         out.Aggregate();
         out.rootPath = out.Path(out.root);
         return true;
@@ -1571,16 +1570,16 @@ bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error)
 
     // .du text
     if (d.size() > 256u * 1024 * 1024) { error = L"DU snapshot is too large"; return false; }
-    std::wstring text = Utf8ToW(d);
     out.Clear();
     std::vector<std::pair<uint32_t, std::wstring>> stack;
-    size_t pos = !text.empty() && text.front() == L'\uFEFF' ? 1 : 0;
-    while (pos < text.size())
+    size_t pos = d.starts_with("\xEF\xBB\xBF") ? 3 : 0;
+    while (pos < d.size())
     {
-        size_t nl = text.find(L'\n', pos);
-        std::wstring line = text.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos);
-        pos = (nl == std::wstring::npos) ? text.size() : nl + 1;
-        line = Trim(line);
+        size_t nl = d.find('\n', pos);
+        size_t endOfLine = nl == d.npos ? d.size() : nl;
+        auto encodedLine = std::string_view(d).substr(pos, endOfLine - pos);
+        pos = nl == d.npos ? d.size() : nl + 1;
+        std::wstring line = Trim(Utf8ToW(encodedLine));
         if (line.empty()) continue;
         bool isDir = line.starts_with(L"<dir>");
         if (isDir) line = Trim(line.substr(5));

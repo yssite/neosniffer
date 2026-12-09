@@ -23,7 +23,7 @@ Lang g_lang = Lang::Zh;
 
 constexpr Entry kTable[] = {
     // ---- window & dialog titles ----
-    { L"app.title",          L"NeoSniffer 1.2.0",                  L"NeoSniffer 1.2.0" },
+    { L"app.title",          L"NeoSniffer 1.2.1",                  L"NeoSniffer 1.2.1" },
     { L"log.title",          L"NeoSniffer 日志",                   L"NeoSniffer Log" },
     { L"cfg.window_title",   L"设置 - NeoSniffer",                 L"Settings - NeoSniffer" },
     { L"help.filter.title",  L"过滤器帮助",                        L"Filter Help" },
@@ -118,6 +118,8 @@ constexpr Entry kTable[] = {
     { L"view.scanning_prefix",   L"正在扫描 ",                     L"Scanning " },
     { L"view.scanning_ellipsis", L" …",                            L"..." },
     { L"view.status.scanning",       L"扫描中…",                   L"Scanning..." },
+    { L"view.status.filtering",      L"正在筛选…",                 L"Filtering..." },
+    { L"view.status.exporting",      L"正在导出…",                 L"Exporting..." },
     { L"view.scan.preparing",        L"正在准备扫描…",             L"Preparing scan…" },
     { L"view.scan.mft",              L"正在读取 NTFS 文件记录",    L"Reading NTFS file records" },
     { L"view.scan.building",         L"正在构建目录树…",           L"Building the folder tree…" },
@@ -294,7 +296,7 @@ constexpr Entry kTable[] = {
 
     // ---- about text ----
     { L"about.heading",      L"NeoSniffer",                                L"NeoSniffer" },
-    { L"about.license",      L"MIT License · v1.2.0",                      L"MIT License · v1.2.0" },
+    { L"about.license",      L"MIT License · v1.2.1",                      L"MIT License · v1.2.1" },
     { L"about.repo_label",   L"项目仓库",                        L"Project repository" },
     { L"about.repo_url",     L"https://github.com/yssite/neosniffer", L"https://github.com/yssite/neosniffer" },
     { L"about.config_path",  L"配置文件",                        L"Configuration file" },

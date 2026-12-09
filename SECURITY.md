@@ -4,6 +4,7 @@
 
 | Version | Supported |
 |---|---|
+| 1.2.x | Yes |
 | 1.1.x | Yes |
 
 ## Running as Administrator
@@ -12,7 +13,7 @@ NeoSniffer does **not** require administrator privileges for normal use. Elevati
 
 When running NeoSniffer elevated (via **Restart as Admin** or **Always run as administrator**), please keep the following security considerations in mind:
 
-1. **Least privilege by default:** Standard user mode uses parallel `FindFirstFileExW` directory enumeration and never opens raw disk devices. Prefer non-elevated mode unless you specifically need `$MFT` speed or access to protected system folders.
+1. **Least privilege by default:** Standard user mode uses parallel directory enumeration and never opens raw disk devices. Prefer non-elevated mode unless you specifically need `$MFT` speed or access to protected system folders.
 2. **Untrusted files:** Avoid opening untrusted snapshot files (`.ssx`, `.sns`, `.du`) or untrusted XML configuration files while running as Administrator.
 3. **Shell context menu:** Invoking the system Explorer context menu from inside an elevated NeoSniffer process may launch third-party shell extensions or target files with elevated privileges.
 4. **Automatic fallback:** If UAC is declined or raw volume access fails, NeoSniffer falls back to standard directory enumeration without retrying elevation.
@@ -21,7 +22,7 @@ When running NeoSniffer elevated (via **Restart as Admin** or **Always run as ad
 
 - All analysis tools are **read-only** and never delete, rename, or modify scanned files.
 - `export_report` returns report text through stdio. Upgrade clients using 1.0.x, whose report tool accepted a caller-supplied filesystem destination.
-- `NeoSniffer.Mcp.exe` communicates strictly over local `stdio` and does not open listening network sockets.
+- `NeoSniffer.Mcp.exe` communicates over local `stdio`. It inherits the process account’s filesystem access. Use OS permissions or process isolation for directory restrictions and connect it to a trusted MCP client.
 
 ## Reporting a Vulnerability
 

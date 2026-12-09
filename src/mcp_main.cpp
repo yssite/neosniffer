@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <memory>
 #include <algorithm>
 #include "core.h"
 
@@ -267,11 +268,13 @@ static std::string Esc(const std::wstring& w) { return Escape(W2U(w)); }
 struct CacheEntry
 {
     std::wstring path;
-    Tree tree;
+    std::shared_ptr<Tree> tree;
+    size_t bytes;
 };
 
 static std::list<CacheEntry> g_cache;
 static constexpr size_t kMaxCachedTrees = 2;
+static constexpr size_t kCacheBudget = 128 * 1024 * 1024;
 static AppConfig g_cfg;
 
 static std::wstring NormalizePathForMatch(std::wstring p)
@@ -283,7 +286,7 @@ static std::wstring NormalizePathForMatch(std::wstring p)
     return p;
 }
 
-static bool GetTree(const std::wstring& pathIn, Tree** out, std::wstring& error, bool refresh = false)
+static bool GetTree(const std::wstring& pathIn, std::shared_ptr<Tree>& out, std::wstring& error, bool refresh = false)
 {
     std::wstring path = Trim(pathIn);
     if (path.empty()) { error = L"path is required"; return false; }
@@ -299,25 +302,39 @@ static bool GetTree(const std::wstring& pathIn, Tree** out, std::wstring& error,
     if (cached != g_cache.end()) {
         if (!refresh) {
             g_cache.splice(g_cache.begin(), g_cache, cached);
-            *out = &g_cache.front().tree;
+            out = g_cache.front().tree;
             return true;
         }
         g_cache.erase(cached);
     }
-    if (g_cache.size() >= kMaxCachedTrees) g_cache.pop_back();
-    Tree tree;
+    auto tree = std::make_shared<Tree>();
     ScanOptions opt;
     opt.mode = normKey.size() == 3 && normKey[1] == L':' && normKey[2] == L'\\'
         ? ScanOptions::Auto : ScanOptions::Fast;
     opt.includePseudo = false;
-    if (!ScanPath(path, opt, tree, nullptr, nullptr))
+    opt.scanAds = g_cfg.scanAds;
+    if (!ScanPath(path, opt, *tree, nullptr, nullptr))
     {
         error = L"scan failed: " + path;
         return false;
     }
-    tree.ApplyGroups(g_cfg.classes);
-    g_cache.push_front({std::move(normKey), std::move(tree)});
-    *out = &g_cache.front().tree;
+    tree->ApplyGroups(g_cfg.classes);
+    const size_t bytes = sizeof(CacheEntry) + sizeof(Tree) +
+        tree->nodes.capacity() * sizeof(Node) + tree->names.capacity() * sizeof(wchar_t) +
+        (normKey.capacity() + tree->rootPath.capacity() + tree->volumeFs.capacity()) * sizeof(wchar_t) +
+        tree->hardLinks.size() * (sizeof(decltype(tree->hardLinks)::value_type) + 5 * sizeof(void*));
+    if (bytes <= kCacheBudget)
+    {
+        size_t retained = 0;
+        for (const auto& entry : g_cache) retained += entry.bytes;
+        while (!g_cache.empty() && (g_cache.size() >= kMaxCachedTrees || retained > kCacheBudget - bytes))
+        {
+            retained -= g_cache.back().bytes;
+            g_cache.pop_back();
+        }
+        g_cache.push_front({std::move(normKey), tree, bytes});
+    }
+    out = std::move(tree);
     return true;
 }
 
@@ -414,9 +431,9 @@ static std::string ToolScan(const json::Value& args)
 {
     std::wstring path = json::U2W(args["path"].AsString());
     if (path.empty()) return ToolResult("path is required", true);
-    Tree* t = nullptr;
+    std::shared_ptr<Tree> t;
     std::wstring err;
-    if (!GetTree(path, &t, err, true)) return ToolResult(json::W2U(err), true);
+    if (!GetTree(path, t, err, true)) return ToolResult(json::W2U(err), true);
 
     int64_t files = 0, dirs = 0;
     std::vector<uint32_t> all;
@@ -452,9 +469,9 @@ static std::string ToolListChildren(const json::Value& args)
 {
     std::wstring path = json::U2W(args["path"].AsString());
     int limit = BoundedCount(args["limit"], 100);
-    Tree* t = nullptr;
+    std::shared_ptr<Tree> t;
     std::wstring err;
-    if (!GetTree(path, &t, err)) return ToolResult(json::W2U(err), true);
+    if (!GetTree(path, t, err)) return ToolResult(json::W2U(err), true);
     uint32_t n = ResolveNode(*t, path);
     if (n == Node::kNone) return ToolResult("path not found", true);
 
@@ -473,9 +490,9 @@ static std::string ToolLargest(const json::Value& args, bool files)
 {
     std::wstring path = json::U2W(args["path"].AsString());
     int limit = BoundedCount(args["limit"], 50);
-    Tree* t = nullptr;
+    std::shared_ptr<Tree> t;
     std::wstring err;
-    if (!GetTree(path, &t, err)) return ToolResult(json::W2U(err), true);
+    if (!GetTree(path, t, err)) return ToolResult(json::W2U(err), true);
 
     std::vector<uint32_t> all;
     CollectAll(*t, t->root, all);
@@ -505,9 +522,9 @@ static std::string ToolSearch(const json::Value& args)
     std::wstring path = json::U2W(args["path"].AsString());
     std::wstring expr = json::U2W(args["filter"].AsString());
     int limit = BoundedCount(args["limit"], 100);
-    Tree* t = nullptr;
+    std::shared_ptr<Tree> t;
     std::wstring err;
-    if (!GetTree(path, &t, err)) return ToolResult(json::W2U(err), true);
+    if (!GetTree(path, t, err)) return ToolResult(json::W2U(err), true);
     FilterExpr fx = FilterExpr::Parse(expr);
     if (fx.empty()) return ToolResult("filter is required", true);
 
@@ -541,9 +558,9 @@ static std::string ToolTree(const json::Value& args)
     std::wstring path = json::U2W(args["path"].AsString());
     int depth = BoundedCount(args["depth"], 2, 64);
     int maxNodes = BoundedCount(args["max_nodes"], 500, 10000);
-    Tree* t = nullptr;
+    std::shared_ptr<Tree> t;
     std::wstring err;
-    if (!GetTree(path, &t, err)) return ToolResult(json::W2U(err), true);
+    if (!GetTree(path, t, err)) return ToolResult(json::W2U(err), true);
     uint32_t start = ResolveNode(*t, path);
     if (start == Node::kNone) return ToolResult("path not found", true);
 
@@ -569,9 +586,9 @@ static std::string ToolFileTypes(const json::Value& args)
 {
     std::wstring path = json::U2W(args["path"].AsString());
     int top = BoundedCount(args["top"], 20);
-    Tree* t = nullptr;
+    std::shared_ptr<Tree> t;
     std::wstring err;
-    if (!GetTree(path, &t, err)) return ToolResult(json::W2U(err), true);
+    if (!GetTree(path, t, err)) return ToolResult(json::W2U(err), true);
 
     struct St { int64_t count = 0, size = 0; };
     std::map<std::wstring, St> map;
@@ -608,9 +625,9 @@ static std::string ToolDuplicates(const json::Value& args)
     std::wstring path = json::U2W(args["path"].AsString());
     int64_t minSize = static_cast<int64_t>(std::clamp(args["min_size_mb"].AsNum(1), 0.0, 0x1p42) * (1024 * 1024));
     int limit = BoundedCount(args["limit"], 30);
-    Tree* t = nullptr;
+    std::shared_ptr<Tree> t;
     std::wstring err;
-    if (!GetTree(path, &t, err)) return ToolResult(json::W2U(err), true);
+    if (!GetTree(path, t, err)) return ToolResult(json::W2U(err), true);
 
     std::map<std::pair<std::wstring, int64_t>, std::vector<uint32_t>> groups;
     std::vector<uint32_t> all;
@@ -651,9 +668,9 @@ static std::string ToolCleanup(const json::Value& args)
 {
     std::wstring path = json::U2W(args["path"].AsString());
     int limit = BoundedCount(args["limit"], 100);
-    Tree* t = nullptr;
+    std::shared_ptr<Tree> t;
     std::wstring err;
-    if (!GetTree(path, &t, err)) return ToolResult(json::W2U(err), true);
+    if (!GetTree(path, t, err)) return ToolResult(json::W2U(err), true);
 
     struct Item { std::wstring cat, reason, path; int64_t size; };
     std::vector<Item> items;
@@ -755,9 +772,9 @@ static std::string ToolExport(const json::Value& args)
     const ExportConfig* cfg = nullptr;
     for (auto& e : g_cfg.exports) if (_wcsicmp(e.name.c_str(), name.c_str()) == 0) cfg = &e;
     if (!cfg) return ToolResult("unknown export config: " + json::W2U(name), true);
-    Tree* t = nullptr;
+    std::shared_ptr<Tree> t;
     std::wstring err;
-    if (!GetTree(path, &t, err)) return ToolResult(json::W2U(err), true);
+    if (!GetTree(path, t, err)) return ToolResult(json::W2U(err), true);
     bool truncated = false;
     int maxNodes = BoundedCount(args["max_nodes"], 500);
     auto report = ExportPreview(*t, t->root, *cfg, g_cfg.classes, maxNodes, 256 * 1024, truncated);
@@ -772,7 +789,7 @@ static std::string Dispatch(const std::string& method, const json::Value& params
     if (method == "initialize")
     {
         return "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},"
-               "\"serverInfo\":{\"name\":\"NeoSniffer\",\"version\":\"1.2.0\"}}";
+               "\"serverInfo\":{\"name\":\"NeoSniffer\",\"version\":\"1.2.1\"}}";
     }
     if (method == "tools/list")
     {

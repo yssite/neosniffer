@@ -5,7 +5,7 @@
 ## Transport, Framing, and Limits
 
 - **Transport:** Newline-delimited UTF-8 JSON-RPC 2.0 messages over `stdin` (binary mode) and `stdout` (`\n`-terminated, flushed per message).
-- **Protocol metadata:** `initialize` returns `protocolVersion: "2024-11-05"`, `capabilities: { "tools": {} }`, `serverInfo: { "name": "NeoSniffer", "version": "1.1.1" }`.
+- **Protocol metadata:** `initialize` returns `protocolVersion: "2024-11-05"`, `capabilities: { "tools": {} }`, `serverInfo: { "name": "NeoSniffer", "version": "1.2.1" }`.
 - **Notifications:** Requests without an `id` field (such as `notifications/initialized`) produce no response.
 - **Unicode & IDs:** Preserves string, numeric, and `null` request IDs verbatim, including UTF-8 and `\uD800..\uDFFF` surrogate-pair escapes in IDs and paths.
 - **Safety bounds:**
@@ -18,18 +18,19 @@
 
 ## Configuration, Scan Mode, and Caching
 
-- **Config loading:** At startup, loads `NeoSnifferConfig.xml` beside `NeoSniffer.Mcp.exe` (falling back to `SpaceSnifferConfig.xml`) for `FileClasses` and built-in export templates.
-- **LRU cache:** Keeps the **2 most recently used** scanned trees in memory (`kMaxCachedTrees = 2`), keyed by case-insensitive normalized path (`/` → `\`, strips `\\?\` / `\\?\UNC\`, trims trailing `\` except drive roots).
-  - `scan` always forces a fresh scan and updates the cache.
+- **Config loading:** At startup, loads `NeoSnifferConfig.xml` beside `NeoSniffer.Mcp.exe` (falling back to `SpaceSnifferConfig.xml`) for file classes, export templates, and the optional `scanADS` setting.
+- **LRU cache:** Retains up to **2** recently used scan trees within an estimated **128 MiB** budget, keyed by case-insensitive normalized path (`/` → `\`, strips `\\?\` / `\\?\UNC\`, trims trailing `\` except drive roots).
+  - `scan` always forces a fresh scan. A tree above the cache budget serves its current request and is released afterward. The budget covers retained trees between requests.
   - All other tree-backed tools reuse a cached tree for the same path when present, or scan on cache miss.
 - **Scan backend rule:**
-  - Whole drive roots (`X:\`) use `ScanOptions::Auto` (NTFS `$MFT` if volume is readable, otherwise parallel `FindFirstFileExW`).
+  - Whole drive roots (`X:\`) use `ScanOptions::Auto` (NTFS `$MFT` if volume is readable, otherwise parallel directory enumeration).
   - Subdirectory paths use `ScanOptions::Fast` (parallel directory enumeration).
   - `includePseudo = false`: virtual `Free Space` and `Unknown` nodes are not inserted into MCP trees; volume capacity, free space, and used space are reported separately in `scan` and `volume_info`.
 
 ## Read-Only Guarantees
 
 - No tool deletes, renames, moves, or writes user files.
+- The MCP client can request any path readable by the server process, and there is no per-directory authorization list. Use a trusted client and OS permissions or process isolation to limit readable data.
 - `export_report` returns bounded report text over stdio and explicitly rejects the legacy `output` parameter with `isError: true`.
 - `duplicates` and `cleanup_candidates` return heuristic candidates for manual review only.
 
@@ -57,6 +58,20 @@ Returned by `top_children`, `list_children`, `largest_files`, `largest_folders`,
 `name`, `type` (`"file"` | `"folder"` | `"drive"`), `size` (logical bytes), `disk_size` (allocated bytes), `size_human`, `attributes`, `modified`, `children` (direct child count), `path`, and optional `tag` (if `1..4`).
 
 ## Client Configuration Example
+
+Prefer project or workspace scope when your client supports it. A client can start a separate stdio process for each chat that loads the server. The process waits for requests and exits when the client closes its standard input.
+
+### Codex
+
+Add this entry to `.codex/config.toml` in the trusted project. If NeoSniffer is already registered in your user-level Codex configuration, disable or remove that entry when switching to project scope so unrelated chats stop starting it. Restart or reload Codex after changing the configuration.
+
+```toml
+[mcp_servers.neosniffer]
+command = 'C:\Tools\NeoSniffer\NeoSniffer.Mcp.exe'
+args = []
+```
+
+### Clients using MCP JSON
 
 Replace `<path-to-neosniffer>` with the directory where you extracted or built `NeoSniffer.Mcp.exe`:
 

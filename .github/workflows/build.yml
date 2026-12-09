@@ -10,14 +10,19 @@ on:
 jobs:
   build-x64:
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install llvm-mingw 20.1.2
         shell: pwsh
         env:
           LLVM_MINGW_RELEASE: "20250402"
+          LLVM_MINGW_SHA256: "4EDC13D878B4EC49C2F1A6E9161ABB093BBAEFC8B7D129F3B3F57A22A4A41D38"
         run: |
           $ErrorActionPreference = "Stop"
           $release = $env:LLVM_MINGW_RELEASE
@@ -25,6 +30,9 @@ jobs:
           $zipPath = Join-Path $env:RUNNER_TEMP "llvm-mingw.zip"
           $extractDir = Join-Path $env:RUNNER_TEMP "llvm-mingw"
           Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$release/$archive" -OutFile $zipPath
+          if ((Get-FileHash -Path $zipPath -Algorithm SHA256).Hash -ne $env:LLVM_MINGW_SHA256) {
+            throw "llvm-mingw archive SHA-256 mismatch"
+          }
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
           $binDir = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName "bin" }
           if (-not (Test-Path $binDir)) { throw "llvm-mingw bin directory not found" }
@@ -43,7 +51,7 @@ jobs:
           powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Test
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: neosniffer-win-x64
           path: |

@@ -474,6 +474,36 @@ struct ScanJob
     }
 };
 
+static constexpr UINT kTreeJobReady = WM_APP + 1;
+
+struct TreeJob
+{
+    HWND notify = nullptr;
+    HANDLE thread = nullptr;
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> ready{false};
+    std::function<void(TreeJob&)> work;
+    std::function<void(TreeJob&)> finish;
+
+    ~TreeJob()
+    {
+        if (thread)
+        {
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+        }
+    }
+
+    static DWORD WINAPI Run(void* param)
+    {
+        auto& job = *static_cast<TreeJob*>(param);
+        job.work(job);
+        job.ready.store(true, std::memory_order_release);
+        PostMessageW(job.notify, kTreeJobReady, 0, 0);
+        return 0;
+    }
+};
+
 struct CrumbHit
 {
     uint32_t node = Node::kNone;
@@ -493,8 +523,9 @@ struct ViewState
     std::wstring title;
     std::wstring status;
     Tree::Removed counts;
-    Tree tree;
-    Tree filtered;
+    std::shared_ptr<Tree> tree = std::make_shared<Tree>();
+    std::shared_ptr<Tree> filtered = std::make_shared<Tree>();
+    TreeJob* filterJob = nullptr;
     std::vector<uint32_t> filterSources;
     bool usingFiltered = false;
     bool isSnapshot = false;
@@ -540,6 +571,8 @@ struct ViewState
 
 static std::vector<std::unique_ptr<ViewState>> g_views;
 static std::vector<std::unique_ptr<ScanJob>> g_closedJobs;
+static std::vector<std::unique_ptr<TreeJob>> g_treeJobs;
+static TreeJob* g_exportJob = nullptr;
 static unsigned g_classesRevision = 0;
 static unsigned g_layoutRevision = 0;
 static int g_activeView = -1;
@@ -605,6 +638,42 @@ static void SyncShellIntegration(bool enable, bool logSuccess);
 static void ApplyThemeToEditWindow(HWND hwnd, HWND edit);
 static void RefreshAuxWindows(bool updateText);
 static void ApplyEffectiveTheme();
+static Tree& EditTree(std::shared_ptr<Tree>& tree)
+{
+    if (tree.use_count() > 1) tree = std::make_shared<Tree>(*tree);
+    return *tree;
+}
+
+static void CancelFilter(ViewState* view)
+{
+    if (!view->filterJob) return;
+    view->filterJob->cancelled.store(true, std::memory_order_relaxed);
+    view->filterJob = nullptr;
+}
+
+static TreeJob* StartTreeJob(std::unique_ptr<TreeJob> job)
+{
+    auto* pending = job.get();
+    pending->notify = g_main;
+    g_treeJobs.push_back(std::move(job));
+    pending->thread = CreateThread(nullptr, 0, TreeJob::Run, pending, 0, nullptr);
+    if (!pending->thread) TreeJob::Run(pending);
+    return pending;
+}
+
+static void FinishTreeJobs()
+{
+    for (;;)
+    {
+        auto it = std::find_if(g_treeJobs.begin(), g_treeJobs.end(),
+            [](const auto& job) { return job->ready.load(std::memory_order_acquire); });
+        if (it == g_treeJobs.end()) return;
+        auto job = std::move(*it);
+        g_treeJobs.erase(it);
+        if (!job->cancelled.load(std::memory_order_relaxed)) job->finish(*job);
+    }
+}
+
 static void ApplyEffectiveTheme()
 {
     InitTheme(EffectiveDarkMode());
@@ -638,9 +707,10 @@ static void ShowConfigDlg(HWND owner)
             if (!vp->hwnd) continue;
             if (!vp->scanning)
             {
-                if (vp->tree.Valid(vp->tree.root)) vp->tree.ApplyGroups(g_cfg.classes);
-                if (vp->usingFiltered && vp->filtered.Valid(vp->filtered.root))
-                    vp->filtered.ApplyGroups(g_cfg.classes);
+                if (vp->tree->Valid(vp->tree->root)) EditTree(vp->tree).ApplyGroups(g_cfg.classes);
+                if (vp->usingFiltered && vp->filtered->Valid(vp->filtered->root))
+                    EditTree(vp->filtered).ApplyGroups(g_cfg.classes);
+                if (vp->filterJob) RebuildFilter(vp.get());
                 UpdateViewStatus(vp.get());
             }
             if (vp->editFilter) SendMessageW(vp->editFilter, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
@@ -682,7 +752,7 @@ static ViewState* CurrentView()
     return g_views[g_activeView].get();
 }
 
-static Tree& ActiveTree(ViewState* v) { return v->usingFiltered ? v->filtered : v->tree; }
+static Tree& ActiveTree(ViewState* v) { return *(v->usingFiltered ? v->filtered : v->tree); }
 
 static bool CanStopScan(const ViewState* v)
 {
@@ -853,7 +923,7 @@ static ss::ui::TreemapOverlay ViewTreemapOverlay(const ViewState* v)
     int64_t totalDisk = 0;
     if (v && !v->scanning)
     {
-        const Tree& t = v->usingFiltered ? v->filtered : v->tree;
+        const Tree& t = *(v->usingFiltered ? v->filtered : v->tree);
         if (t.Valid(v->focus)) totalDisk = t.nodes[v->focus].disk;
     }
     const bool allowHover = !v->filterFocused;
@@ -1336,7 +1406,7 @@ static bool RefreshVolumeSpace(Tree& tree, const ss::ui::DirectoryChanges& chang
 
 static void ReconcileLiveView(ViewState* v)
 {
-    if (!v->watch || v->scanning || !v->tree.Valid(v->tree.root)) return;
+    if (!v->watch || v->scanning || !v->tree->Valid(v->tree->root)) return;
     auto changes = v->watch->TakeChanges();
     if (changes.stale && !v->liveStale)
     {
@@ -1345,14 +1415,17 @@ static void ReconcileLiveView(ViewState* v)
     }
     if (changes.removed.empty()) return;
 
-    const auto removed = v->tree.Prune(changes.removed);
-    const bool volumeChanged = RefreshVolumeSpace(v->tree, changes);
+    Tree& raw = EditTree(v->tree);
+    const auto removed = raw.Prune(changes.removed);
+    const bool volumeChanged = RefreshVolumeSpace(raw, changes);
     if (!removed.files && !removed.folders && !volumeChanged) return;
     if (v == CurrentView()) InvalidateRect(g_main, &g_rcStatus, FALSE);
 
+    if (v->filterJob) RebuildFilter(v);
+
     // A filter matches files and their ancestors. Removing entries can only
     // remove matches, so the projection can retain its existing node IDs.
-    const auto visibleRemoved = v->usingFiltered ? v->filtered.Prune(changes.removed, true) : removed;
+    const auto visibleRemoved = v->usingFiltered ? EditTree(v->filtered).Prune(changes.removed, true) : removed;
     if (!visibleRemoved.files && !visibleRemoved.folders && (!volumeChanged || v->usingFiltered)) return;
     v->counts.files -= visibleRemoved.files;
     v->counts.folders -= visibleRemoved.folders;
@@ -1388,8 +1461,9 @@ static void StartScan(ViewState* v, const std::wstring& path, bool snapshot = fa
     StopLiveWatch(v);
     v->liveStale = false;
     v->path = path;
-    v->tree.Clear();
-    v->filtered.Clear();
+    CancelFilter(v);
+    v->tree = std::make_shared<Tree>();
+    v->filtered = std::make_shared<Tree>();
     v->filterSources.clear();
     v->usingFiltered = false;
     v->isSnapshot = snapshot;
@@ -1470,11 +1544,11 @@ static void FinishScan(ViewState* v)
 
     if (ok && !cancelled && job->tree.Valid(job->tree.root))
     {
-        v->tree = std::move(job->tree);
+        v->tree = std::make_shared<Tree>(std::move(job->tree));
         v->usedMft = job->usedMft;
-        if (job->classesRevision != g_classesRevision) v->tree.ApplyGroups(g_cfg.classes);
-        v->focus = v->tree.root;
-        v->title = v->tree.Path(v->tree.root);
+        if (job->classesRevision != g_classesRevision) v->tree->ApplyGroups(g_cfg.classes);
+        v->focus = v->tree->root;
+        v->title = v->tree->Path(v->tree->root);
         UpdateViewStatus(v);
         if (v->isSnapshot) LogLine(std::wstring(T(L"log.snap_loaded")) + v->path);
         else LogLine(std::wstring(T(L"log.scan_done")) + v->title + L"  (" + v->status + L")");
@@ -1502,6 +1576,7 @@ static void FinishScan(ViewState* v)
 
 static void RetireScanJob(ViewState* v)
 {
+    CancelFilter(v);
     if (!v->scanJob) return;
     v->scanJob->progress.RequestCancel();
     g_closedJobs.push_back(std::move(v->scanJob));
@@ -2859,7 +2934,7 @@ static void LayoutMain(HWND hwnd)
 static bool IsToolEnabled(int id)
 {
     ViewState* v = g_showStart ? nullptr : CurrentView();
-    bool hasView = (v != nullptr && !v->scanning && !v->scanFailed && !v->scanCancelled && v->tree.Valid(v->tree.root));
+    bool hasView = (v != nullptr && !v->scanning && !v->scanFailed && !v->scanCancelled && v->tree->Valid(v->tree->root));
     bool hasActiveFocus = false;
     bool hasParent = false;
     bool notAtRoot = false;
@@ -2886,10 +2961,10 @@ static bool IsToolEnabled(int id)
         case CMD_HOME:         return notAtRoot;
         case CMD_REFRESH:      return v != nullptr && !v->scanning && !v->isSnapshot;
         case CMD_STOP:         return CanStopScan(v);
-        case CMD_FILTERBAR:    return v != nullptr && !v->scanning && v->tree.Valid(v->tree.root);
+        case CMD_FILTERBAR:    return v != nullptr && !v->scanning && v->tree->Valid(v->tree->root);
         case CMD_DETAIL_MINUS: return hasActiveFocus && g_cfg.initialDetailLevel > 1;
         case CMD_DETAIL_PLUS:  return hasActiveFocus && g_cfg.initialDetailLevel < 15;
-        case CMD_EXPORT:
+        case CMD_EXPORT:       return hasView && !v->filterJob && !g_exportJob;
         case CMD_SNAPSHOT:     return hasView;
         default:               return false;
     }
@@ -3352,6 +3427,14 @@ static void DrawStatus(HDC dc)
     {
         left = v->status;
     }
+    else if (v && v->filterJob)
+    {
+        left = T(L"view.status.filtering");
+    }
+    else if (g_exportJob)
+    {
+        left = T(L"view.status.exporting");
+    }
     else if (g_tabHoverIdx > 0)
     {
         left = TabFullPath(g_tabHoverIdx);
@@ -3368,24 +3451,24 @@ static void DrawStatus(HDC dc)
     }
 
     std::wstring right;
-    if (v && !v->scanning && v->tree.Valid(v->tree.root))
+    if (v && !v->scanning && v->tree->Valid(v->tree->root))
     {
         Tree& t = ActiveTree(v);
         if (v->usingFiltered && !v->filterText.empty())
         {
             int64_t matchedDisk = t.Valid(t.root) ? t.nodes[t.root].disk : 0;
             right = std::wstring(T(L"status.filtered_prefix")) + FmtSize(matchedDisk) +
-                    L" / " + FmtSize(v->tree.nodes[v->tree.root].disk);
+                    L" / " + FmtSize(v->tree->nodes[v->tree->root].disk);
         }
-        else if (v->tree.volumeTotal > 0)
+        else if (v->tree->volumeTotal > 0)
         {
-            right = std::wstring(T(L"status.disk_usage")) + FmtSize(v->tree.nodes[v->tree.root].disk) +
-                    T(L"status.volume_free") + FmtSize(v->tree.volumeFree) +
-                    T(L"status.volume_total") + FmtSize(v->tree.volumeTotal);
+            right = std::wstring(T(L"status.disk_usage")) + FmtSize(v->tree->nodes[v->tree->root].disk) +
+                    T(L"status.volume_free") + FmtSize(v->tree->volumeFree) +
+                    T(L"status.volume_total") + FmtSize(v->tree->volumeTotal);
         }
         else
         {
-            right = std::wstring(T(L"status.disk_usage")) + FmtSize(v->tree.nodes[v->tree.root].disk);
+            right = std::wstring(T(L"status.disk_usage")) + FmtSize(v->tree->nodes[v->tree->root].disk);
         }
     }
 
@@ -4443,15 +4526,16 @@ static void ClearFilter(ViewState* v)
     if (!v || v->scanning) return;
     if (v->editFilter) SetWindowTextW(v->editFilter, L"");
     v->filterText.clear();
+    CancelFilter(v);
     v->usingFiltered = false;
-    v->filtered.Clear();
+    v->filtered = std::make_shared<Tree>();
     v->filterSources.clear();
     v->back.clear();
     v->forward.clear();
     v->selected = Node::kNone;
     v->hover = Node::kNone;
     v->mouseX = -1;
-    v->focus = v->tree.Valid(v->tree.root) ? v->tree.root : 0;
+    v->focus = v->tree->Valid(v->tree->root) ? v->tree->root : 0;
     UpdateViewStatus(v);
     RelayoutView(v);
     RefreshMain();
@@ -4467,41 +4551,56 @@ static void ApplyFilter(ViewState* v)
     LogLine(std::wstring(ss::i18n::T(L"log.filter_applied")) + v->filterText);
 }
 
-static void RebuildFilter(ViewState* v)
+static void PublishFilter(ViewState* v, std::shared_ptr<Tree> result, std::vector<uint32_t> sources)
 {
     v->back.clear();
     v->forward.clear();
     v->selected = Node::kNone;
     v->hover = Node::kNone;
     v->mouseX = -1;
-    FilterExpr fx = FilterExpr::Parse(v->filterText);
-    if (fx.empty())
-    {
-        v->usingFiltered = false;
-        v->filtered.Clear();
-        v->filterSources.clear();
-        v->focus = v->tree.Valid(v->tree.root) ? v->tree.root : 0;
-    }
-    else
-    {
-        Tree out;
-        if (ProjectFilter(v->tree, v->tree.root, fx, g_cfg.classes, out, &v->filterSources) &&
-            out.Valid(out.root) && out.nodes[out.root].firstChild != Node::kNone)
-        {
-            v->filtered = std::move(out);
-            v->usingFiltered = true;
-            v->focus = v->filtered.root;
-        }
-        else
-        {
-            v->usingFiltered = true;
-            v->filtered.Clear();
-            v->filterSources.clear();
-            v->focus = Node::kNone;
-        }
-    }
+    v->usingFiltered = (bool)result;
+    v->filtered = result ? std::move(result) : std::make_shared<Tree>();
+    v->filterSources = std::move(sources);
+    v->focus = ActiveTree(v).root;
     UpdateViewStatus(v);
     RelayoutView(v);
+    RefreshMain();
+}
+
+static void RebuildFilter(ViewState* v)
+{
+    CancelFilter(v);
+    auto fx = FilterExpr::Parse(v->filterText);
+    if (fx.empty())
+    {
+        PublishFilter(v, nullptr, {});
+        return;
+    }
+
+    auto job = std::make_unique<TreeJob>();
+    auto output = std::make_shared<Tree>();
+    auto sources = std::make_shared<std::vector<uint32_t>>();
+    job->work = [input = std::shared_ptr<const Tree>(v->tree), output, sources,
+                 fx = std::move(fx), classes = g_cfg.classes](TreeJob& task)
+    {
+        if (!ProjectFilter(*input, input->root, fx, classes, *output, sources.get(), &task.cancelled) ||
+            output->nodes[output->root].firstChild == Node::kNone)
+        {
+            output->Clear();
+            sources->clear();
+        }
+    };
+    job->finish = [output, sources](TreeJob& task)
+    {
+        for (const auto& view : g_views)
+        {
+            if (view->filterJob != &task) continue;
+            view->filterJob = nullptr;
+            PublishFilter(view.get(), output, std::move(*sources));
+            break;
+        }
+    };
+    v->filterJob = StartTreeJob(std::move(job));
     RefreshMain();
 }
 
@@ -4614,7 +4713,7 @@ static void DoCommand(int cmd)
         case CMD_SNAPSHOT:
         {
             using ss::i18n::T;
-            if (!v || v->scanning || !v->tree.Valid(v->tree.root)) { LogLine(T(L"log.snap_none")); break; }
+            if (!v || v->scanning || !v->tree->Valid(v->tree->root)) { LogLine(T(L"log.snap_none")); break; }
             std::vector<wchar_t> fileBuf(4096, L'\0');
             std::wstring filter = MakeFileFilter({
                 { T(L"dlg.snap_filter_ssx"), L"*.ssx" },
@@ -4631,7 +4730,7 @@ static void DoCommand(int cmd)
             if (GetSaveFileNameW(&ofn))
             {
                 bool native = false;
-                if (SaveSnapshot(v->tree, fileBuf.data(), native))
+                if (SaveSnapshot(*v->tree, fileBuf.data(), native))
                 {
                     std::wstring msg = std::wstring(T(L"log.snap_saved")) + std::wstring(fileBuf.data());
                     LogLine(msg);
@@ -4703,7 +4802,7 @@ static void DoCommand(int cmd)
             if (v && !v->scanning && !v->isSnapshot) { StartScan(v, v->path); }
             break;
         case CMD_FILTERBAR:
-            if (v && !v->scanning && v->tree.Valid(v->tree.root))
+            if (v && !v->scanning && v->tree->Valid(v->tree->root))
             {
                 v->filterVisible = !v->filterVisible;
                 v->hover = Node::kNone;
@@ -4782,14 +4881,14 @@ static void DoCommand(int cmd)
         case CMD_TAG1: case CMD_TAG2: case CMD_TAG3: case CMD_TAG4:
             if (v && !v->scanning)
             {
-                Tree& t = ActiveTree(v);
+                Tree& t = EditTree(v->usingFiltered ? v->filtered : v->tree);
                 if (t.Valid(v->selected))
                 {
                     uint8_t tag = (uint8_t)(cmd - CMD_TAG1 + 1);
                     auto& selected = t.nodes[v->selected];
                     selected.tag = (selected.tag == tag) ? 0 : tag;
-                    if (v->usingFiltered) v->tree.nodes[v->filterSources[v->selected]].tag = selected.tag;
-                    if (UsesTagFilter(v)) RebuildFilter(v);
+                    if (v->usingFiltered) EditTree(v->tree).nodes[v->filterSources[v->selected]].tag = selected.tag;
+                    if (v->filterJob || UsesTagFilter(v)) RebuildFilter(v);
                     else RefreshMain();
                 }
             }
@@ -4797,11 +4896,11 @@ static void DoCommand(int cmd)
         case CMD_TAG0:
             if (v && !v->scanning)
             {
-                for (auto& n : v->tree.nodes) n.tag = 0;
-                if (UsesTagFilter(v)) RebuildFilter(v);
+                for (auto& n : EditTree(v->tree).nodes) n.tag = 0;
+                if (v->filterJob || UsesTagFilter(v)) RebuildFilter(v);
                 else
                 {
-                    for (auto& n : v->filtered.nodes) n.tag = 0;
+                    for (auto& n : EditTree(v->filtered).nodes) n.tag = 0;
                     RefreshMain();
                 }
             }
@@ -4892,6 +4991,9 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case kTreeJobReady:
+            FinishTreeJobs();
+            return 0;
         case WM_COMMAND:
             DoCommand(LOWORD(wp));
             return 0;
@@ -4901,6 +5003,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (wp == 9)
             {
                 std::erase_if(g_closedJobs, [](const auto& job) { return job->Ready(); });
+                FinishTreeJobs();
+                if (!g_main) return 0;
                 for (const auto& view : g_views) ReconcileLiveView(view.get());
                 RECT crc;
                 if (GetClientRect(hwnd, &crc) &&
@@ -5283,11 +5387,41 @@ static void RefreshAuxWindows(bool updateText)
     }
 }
 
+static void StartExport(ViewState* v, const ExportConfig& cfg, const std::wstring& path, bool automatic)
+{
+    const std::shared_ptr<const Tree> tree = v->usingFiltered ? v->filtered : v->tree;
+    if (v->filterJob || g_exportJob || !tree->Valid(tree->root)) return;
+    auto job = std::make_unique<TreeJob>();
+    auto result = std::make_shared<ExportResult>();
+    job->work = [tree, result, cfg, path, classes = g_cfg.classes](TreeJob&)
+    {
+        *result = ExportRun(*tree, tree->root, cfg, classes, path, nullptr);
+    };
+    job->finish = [result, path, automatic](TreeJob&)
+    {
+        using ss::i18n::T;
+        g_exportJob = nullptr;
+        RefreshMain();
+        const wchar_t* log = automatic
+            ? (result->ok ? L"log.auto_export_done" : L"log.auto_export_failed")
+            : (result->ok ? L"log.export_done" : L"log.export_failed");
+        LogLine(std::wstring(T(log)) + path);
+        if (!automatic && g_main)
+        {
+            auto msg = std::wstring(T(result->ok ? L"export.done_msg" : L"export.fail_msg")) + path;
+            MessageBoxW(g_main, msg.c_str(), T(L"export.title"),
+                        MB_OK | (result->ok ? MB_ICONINFORMATION : MB_ICONERROR));
+        }
+    };
+    g_exportJob = StartTreeJob(std::move(job));
+    RefreshMain();
+}
+
 static void ShowExportDlg(HWND owner)
 {
     using ss::i18n::T;
     ViewState* v = CurrentView();
-    if (!v || v->scanning || !v->tree.Valid(v->tree.root))
+    if (!v || v->scanning || !v->tree->Valid(v->tree->root))
     {
         MessageBoxW(owner, T(L"export.no_view"), T(L"export.title"), MB_OK | MB_ICONINFORMATION);
         return;
@@ -5328,16 +5462,7 @@ static void ShowExportDlg(HWND owner)
     // Re-fetch current view safely after modal file dialog
     v = g_showStart ? nullptr : CurrentView();
     if (!v || v->scanning) return;
-    Tree& exportTree = ActiveTree(v);
-    if (!exportTree.Valid(exportTree.root)) return;
-    std::wstring outPath(fileBuf.data());
-    ExportResult r = ExportRun(exportTree, exportTree.root, cfg, g_cfg.classes, outPath,
-                               [](int64_t done, int64_t total) { (void)done; (void)total; });
-    {
-        std::wstring msg2 = std::wstring(r.ok ? T(L"export.done_msg") : T(L"export.fail_msg")) + outPath;
-        MessageBoxW(owner, msg2.c_str(), T(L"export.title"), MB_OK | (r.ok ? MB_ICONINFORMATION : MB_ICONERROR));
-    }
-    LogLine(std::wstring(r.ok ? T(L"log.export_done") : T(L"log.export_failed")) + outPath);
+    StartExport(v, cfg, fileBuf.data(), false);
 }
 
 // ---------------------------------------------------------------- startup / command line
@@ -5349,10 +5474,7 @@ static void DoAutoExport(ViewState* v, const std::wstring& name, const std::wstr
     for (auto& e : g_cfg.exports)
     {
         if (_wcsicmp(e.name.c_str(), name.c_str()) != 0) continue;
-        Tree& exportTree = ActiveTree(v);
-        if (!exportTree.Valid(exportTree.root)) return;
-        ExportResult r = ExportRun(exportTree, exportTree.root, e, g_cfg.classes, path, nullptr);
-        LogLine(std::wstring(r.ok ? T(L"log.auto_export_done") : T(L"log.auto_export_failed")) + path);
+        StartExport(v, e, path, true);
         return;
     }
     std::wstring warn = std::wstring(T(L"export.cfg_not_found")) + name;
@@ -5567,15 +5689,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
         if (opened && !r.exportName.empty())
         {
             HWND viewWindow = opened->hwnd;
+            bool exportStarted = false;
             while (g_main)
             {
                 auto view = std::find_if(g_views.begin(), g_views.end(),
                     [viewWindow](const auto& v) { return v->hwnd == viewWindow; });
                 if (view == g_views.end()) break;
-                if (!(*view)->scanning)
+                if (!g_exportJob && !(*view)->scanning && !(*view)->filterJob)
                 {
+                    if (exportStarted) break;
                     DoAutoExport(view->get(), r.exportName, r.exportPath);
-                    break;
+                    if (!g_exportJob) break;
+                    exportStarted = true;
                 }
                 MsgWaitForMultipleObjects(0, nullptr, FALSE, INFINITE, QS_ALLINPUT);
                 MSG m;
@@ -5613,5 +5738,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     if (oleInited) OleUninitialize();
     // Windows have closed. Let any remaining synchronous filesystem calls unwind.
     g_closedJobs.clear();
+    g_treeJobs.clear();
     return 0;
 }

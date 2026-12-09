@@ -18,7 +18,7 @@
 | 便携轻量 | 桌面端为**小于 2 MB 的单个独立 exe**，静态链接、免安装、无运行库、无第三方 DLL，仅调用 Windows 系统 DLL |
 | 高 DPI | Per-Monitor V2 高 DPI 缩放，覆盖主窗口、视图及设置 / 日志 / 帮助窗口 |
 | 系统 / 深色 / 浅色主题 | 默认跟随 Windows 系统主题；保留 Win11 原生窗口圆角，应用内工具栏、标签页、弹出菜单、提示卡片、设置与帮助窗口统一为硬朗直角风格 |
-| 双扫描引擎 | 管理员权限下支持 NTFS `$MFT` 直读，无权限或非 NTFS 时自动回退到并行 `FindFirstFileExW` 目录枚举 |
+| 双扫描引擎 | 管理员权限下支持 NTFS `$MFT` 直读，无权限或非 NTFS 时自动回退到并行目录枚举 |
 | 嵌套矩形图 | 支持硬件加速的设备默认使用 Direct2D + DirectWrite 与垂直同步，支持自动或手动回退到 GDI |
 | 过滤器 DSL | 分号分隔的“与”条件与 `\|` 取反，例如 `*.iso;>1gb;>2weeks;:red` |
 | 导出模板 | 内置模板（`Summary`、`Simple file list`、`File report`、`First level`、`CSV`），支持 `{script}`、`if` 与 `leftpad`/`rightpad` |
@@ -93,7 +93,7 @@ NeoSniffer.exe scan D:\ export "Summary" "report.txt" autoclose
 ## 已知限制
 
 - 启动时取消 UAC 提权，程序会以普通权限继续运行并使用目录枚举。
-- NTFS `$MFT` 解析器的自动化测试使用合成记录；原生 4Kn 磁盘、特殊 UNC 路径与多屏混合 DPI 切换仍依赖实机验证。
+- 测试使用合成 MFT 记录和隔离的 NTFS 临时目录，覆盖硬链接、驻留数据、稀疏文件和命名流。原始卷测试需要管理员权限。原生 4Kn、特殊 UNC 路径与混合 DPI 切换仍依赖实机验证。
 - 旧版 `.sns` 快照不包含显式父节点 ID，目录层级按聚合大小推断，相邻目录聚合大小相同时可能存在歧义。
 
 ## 文档

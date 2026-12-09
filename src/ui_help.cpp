@@ -167,18 +167,20 @@ std::wstring BuildMcpAgentPrompt(const std::wstring& mcpPath, bool en)
                L"- Command: " + mcpPath + L"\r\n"
                L"- Args: []\r\n\r\n"
                L"Please follow these steps:\r\n"
-               L"1. If you can update your MCP configuration directly, add this server now; otherwise tell me where to add it for this client.\r\n"
-               L"2. Once configured or connected, do not start scanning automatically — briefly explain how I can use it (e.g. analyzing a drive or folder for largest folders/files, file types, duplicates, or cleanup candidates) and wait for me to specify a target path.\r\n"
-               L"3. Permissions note: standard user mode works out of the box via parallel directory enumeration; for faster whole-volume NTFS $MFT direct reading, the MCP host client or terminal must be launched as Administrator (via Windows UAC). Always list candidates for my confirmation before any cleanup or deletion.";
+               L"1. Check whether the executable exists and whether neosniffer is already registered. Use this client's project or workspace configuration when supported. For Codex, use .codex/config.toml in the trusted project with [mcp_servers.neosniffer] and the command above. Ask which project to use if unclear.\r\n"
+               L"2. Ask before adding or changing a global registration. If one already exists, explain that unrelated chats may start their own NeoSniffer processes, and offer to migrate it to the intended project. Preserve other server entries. If you cannot edit the configuration, show me the file and entry to use.\r\n"
+               L"3. Tell me where it was configured and whether the client needs a restart or reload. Verify with tool discovery only, then wait for me to choose a drive or folder before scanning.\r\n"
+               L"4. Use standard user permissions for directory enumeration. Mention elevation only if I need raw NTFS $MFT access. Present cleanup candidates for manual review.";
     }
     return L"请帮我配置本地的 NeoSniffer 只读磁盘分析 MCP 服务（stdio JSON-RPC 2.0，无外部依赖，所有工具均为只读，不会修改或删除任何文件）：\r\n\r\n"
            L"- 服务名称：neosniffer\r\n"
            L"- 启动命令：" + mcpPath + L"\r\n"
            L"- 启动参数：[]\r\n\r\n"
            L"请按以下方式处理：\r\n"
-           L"1. 如果你支持直接写入 MCP 配置，请将其添加到你的 MCP 设置中；否则请告诉我当前客户端的配置文件位置与添加方式。\r\n"
-           L"2. 配置完成或连接就绪后，不要自动开始扫描，先简要告诉我接下来可以怎样向你提问（例如分析指定盘符/目录的大文件、类型分布、重复候选或待清理项），并等待我指定目标路径。\r\n"
-           L"3. 权限提示：默认普通用户权限即可通过并行目录枚举正常工作；如需对整盘启用更快的 NTFS $MFT 直读，需要以管理员身份运行承载该 MCP 的客户端或终端（通过系统 UAC 授权）。后续如涉及清理建议，请先列出清单等我确认，严禁自动删除。";
+           L"1. 先检查可执行文件是否存在，以及 neosniffer 是否已注册。客户端支持时，优先使用项目或工作区配置。Codex 使用受信任项目中的 .codex/config.toml，在 [mcp_servers.neosniffer] 下填写上面的启动命令。目标项目不明确时先问我。\r\n"
+           L"2. 新增或修改全局注册前先征求我的同意。如果已有全局注册，请说明无关聊天也可能各自启动 NeoSniffer，并建议迁移到目标项目。保留其他 MCP 条目。无法直接编辑时，请给出配置文件位置和应填内容。\r\n"
+           L"3. 告诉我配置写到了哪里，以及客户端是否需要重启或重新加载。仅通过工具列表验证接入，等我指定盘符或目录后再扫描。\r\n"
+           L"4. 普通用户权限即可枚举目录。仅在我需要 NTFS $MFT 直读时说明提权要求。清理候选只列出供人工复核。";
 }
 
 std::wstring BuildMcpConfigJson(const std::wstring& mcpPath)
@@ -699,8 +701,8 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
             // Card 1: One-click copyable AI Agent prompt
             drawCopyCard(
                 en ? L"One-Click Setup Prompt for AI Agents" : L"发给 AI Agent 的一键配置提示词",
-                en ? L"Paste into Claude Code, Cursor, Codex, Windsurf, Cline, or any MCP-capable agent to configure the server and explain how to use it."
-                   : L"直接粘贴到 Claude Code、Cursor、Codex、Windsurf、Cline 等 AI Agent 对话框，即可引导 Agent 自动接入并说明用法。",
+                en ? L"Paste into your MCP client to set up NeoSniffer for the projects that need it."
+                   : L"粘贴到支持 MCP 的客户端，优先为需要磁盘分析的项目接入 NeoSniffer。",
                 en ? L"Copy Agent Prompt" : L"复制 Agent 提示词",
                 st.mcpPrompt,
                 true,

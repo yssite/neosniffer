@@ -18,7 +18,7 @@ GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_featu
 | File | Responsibility |
 |---|---|
 | `src/core.h` | Core data model (`Kind`, `Node`, `Tree`, `VolumeInfo`, `ScanOptions`, `ScanProgress`, `FileClasses`, `AppConfig`, `ExportConfig`, `FilterExpr`, snapshot & export APIs) |
-| `src/core_scan.cpp` | Volume queries (`QueryVolume`), `\\?\` extended-length/UNC path normalization (`ToLongPath`), iterative tree aggregation (`Tree::Aggregate`), parallel `FindFirstFileExW` directory scanner (`ScanFast`), direct NTFS `$MFT` reader (`ScanMftEx`), and `SS_TEST_HOOKS` unit-test exports |
+| `src/core_scan.cpp` | Volume queries (`QueryVolume`), `\\?\` extended-length/UNC path normalization (`ToLongPath`), iterative tree aggregation (`Tree::Aggregate`), parallel directory scanner (`ScanFast`), direct NTFS `$MFT` reader (`ScanMftEx`), and `SS_TEST_HOOKS` unit-test exports |
 | `src/core_features.cpp` | XML configuration load/atomic save (`AppConfig`), Filter DSL parser/evaluator and filtered tree projection (`FilterExpr`, `ProjectFilter`), Export Template DSL parser/renderer (`ExportPreview`, `ExportRun`), and snapshot serialization/deserialization (`.ssx`, `.sns`, `.du`) |
 | `src/ui_treemap.h`, `src/ui_treemap.cpp` | Squarified nested container layout (`LayoutTreemap`), geometry-matched hit testing (`HitTestTreemap`), Direct2D + DirectWrite hardware renderer with V-Sync (`TreemapRenderer`), GDI double-buffered fallback (`DrawTreemapFrame`), per-view zoom animation (`TreemapAnim*`), and custom treemap tooltips |
 | `src/ui_config.h`, `src/ui_config.cpp` | Custom-drawn modal Settings dialog (`NeoSnifferConfigDialogCompact`, pure GDI + `AlphaBlend` SSAA checkmarks, zero GDI+ dependency), File Classes inline table editor, live theme/language preview, and `WM_DPICHANGED` handling; also declares the Explorer shell integration interface |
@@ -38,7 +38,8 @@ GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_featu
 - `Kind` distinguishes real nodes (`Drive`, `Folder`, `File`) from virtual space nodes (`FreeSpace`, `Unknown`, `Missing`).
 - Each node tracks logical bytes (`size`), allocated bytes (`disk`), `FILETIME` timestamps (`created`, `modified`, `accessed`), Win32 `attrs`, user color `tag` (`0..4`), and cached file class index `group`.
 - `Tree::Aggregate()` computes folder totals bottom-up using an explicit stack (depth cap 1024) with saturating addition, intentionally skipping `IsVirtual()` children so virtual space never inflates scanned totals.
-- `Tree::Prune()` unlinks confirmed removals and recomputes affected ancestors. Node IDs remain stable for navigation and filter projections. Detached nodes stay in the arena until the next scan and are excluded from tree traversal and exports.
+- Live trees store a hard-link group only for records with multiple in-scope paths. Aggregation charges the first remaining path in lexical order. Filter projections copy the group information.
+- `Tree::Prune()` unlinks confirmed removals and recomputes affected ancestors, including shared allocations when needed. Node IDs remain stable for navigation and filter projections. Detached nodes stay in the arena until the next scan and are excluded from tree traversal and exports.
 
 ## Dual Scanning Engine (`src/core_scan.cpp`)
 
@@ -47,12 +48,13 @@ GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_featu
 1. **Direct NTFS `$MFT` Reader (`ScanMftEx`):**
    - Requires read access to `\\.\X:` (typically administrator privileges); enables `SeBackupPrivilege` / `SeRestorePrivilege` when available.
    - Queries `FSCTL_GET_NTFS_VOLUME_DATA`, reads Record 0 (`$MFT`), follows `$ATTRIBUTE_LIST` extension records if `$MFT` itself is fragmented, and sequentially reads `$MFT` runs in chunks (up to 8 MiB, carrying partial records across chunk/run boundaries).
-   - Applies 512-byte-stride NTFS update-sequence fixups (`ApplyFixup`), skips torn/free/metadata records, merges `$ATTRIBUTE_LIST` and extension records (`$STANDARD_INFORMATION`, `$FILE_NAME`, `$DATA`, `WofCompressedData`), resolves reachability from Record 5 (keeping `$RECYCLE.BIN`, excluding orphans and `$Extend` internals), builds the tree in O(N), and re-roots cleanly when scanning a subdirectory.
-   - **Whole-volume safety net:** In `Auto` mode on a volume root, if accounted bytes exceed `volumeTotal` or fall below 70% of `volumeTotal - volumeFree`, the MFT result is discarded and `ScanPath` falls back to `ScanFast`.
+   - Applies NTFS update-sequence fixups, skips free and metadata records, and merges file names and data extents from extension records. Directory ancestry determines the requested scope before display nodes are allocated. The raw MFT pass still reads volume-wide metadata.
+   - Validates mapped coverage against the MFT valid-data length, checks reads and fixups, validates the root directory and required extension records, and rejects whole-volume totals beyond capacity. Incomplete direct scans fall back to directory enumeration in `Auto` mode.
 2. **Parallel Directory Enumeration (`ScanFast`):**
-   - Uses a native Win32 worker pool (`CreateThread` + `SRWLOCK`, avoiding `libwinpthread` overhead) sized to `clamp(processor_count, 2, 12)` (unless overridden) running `FindFirstFileExW` with `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH` over `ToLongPath()` (`\\?\` / `\\?\UNC\`).
+   - Uses a native Win32 worker pool sized to `clamp(processor_count, 2, 12)` unless overridden. Workers sleep on a condition variable while the queue is empty.
+   - Batches NTFS file IDs and allocation metadata with `FileIdBothDirectoryInfo`. Uses `FindFirstFileExW` when that query is unavailable or the filesystem is not NTFS.
    - Skips reparse-point recursion to avoid cycles.
-   - Estimates allocated bytes via `AlignToCluster()` for regular files, and queries `GetCompressedFileSizeW` for non-reparse sparse or compressed files (falling back to cluster alignment on failure).
+   - Uses reported NTFS allocation when available, queries `GetCompressedFileSizeW` for non-reparse sparse or compressed files, and estimates allocation by cluster alignment when metadata is unavailable. The optional named-stream pass queries `FileStreamInfo` for accessible NTFS files.
    - Marks unreadable directories with `0x80000000u` in `attrs` while continuing the scan; fails only if the scan root itself is inaccessible or cancelled.
 
 ## Treemap Layout, Hit Testing, and Dual Rendering (`src/ui_treemap.cpp`)
@@ -88,7 +90,8 @@ flowchart LR
 - Closing a busy tab or exiting the application calls `RetireScanJob()`, which sets `cancelRequested` and moves the `ScanJob` into `g_closedJobs` so destroying a view never blocks the UI thread. `MainProc` timer ID `9` (400 ms) reaps completed retired jobs; process shutdown drains any remaining jobs after windows close.
 - A live scan tab watches the scanned directory recursively via overlapped `ReadDirectoryChangesW`. A worker batches removal notices and verifies missing paths and volume space off the UI thread. The main timer applies verified removals to the source and projected trees. Closing a tab or rescanning signals the old worker without waiting for filesystem I/O. Snapshot tabs and MCP do not attach watches.
 - Canvas zoom animations pace via Direct2D V-Sync (`InvalidateRect` after `EndDraw`) or a 16 ms canvas timer under GDI/occlusion.
-- File exports (`ExportRun`) and snapshot saves (`SaveSnapshot`) run synchronously on the UI thread.
+- Filter projection and report export read shared trees on background workers. UI mutations copy a tree if a worker still holds it. Filter replacement, refresh, and tab close cancel obsolete projections. The UI publishes completed results, and command-line export waits for the requested projection and report before auto-close.
+- Snapshot saves (`SaveSnapshot`) run synchronously on the UI thread.
 
 ### Explorer Integration and Localization
 
@@ -97,4 +100,4 @@ flowchart LR
 
 ## Standalone MCP Server (`src/mcp_main.cpp`)
 
-`NeoSniffer.Mcp.exe` runs as an independent console process speaking newline-delimited JSON-RPC 2.0 over `stdin`/`stdout`. It reads `NeoSnifferConfig.xml` (falling back to `SpaceSnifferConfig.xml`) next to the executable for file classes and export templates, maintains a 2-entry LRU scan cache, and exposes 11 strictly read-only analysis tools. Full protocol details live in [MCP.md](MCP.md).
+`NeoSniffer.Mcp.exe` runs as an independent console process speaking newline-delimited JSON-RPC 2.0 over `stdin`/`stdout`. It reads `NeoSnifferConfig.xml` (falling back to `SpaceSnifferConfig.xml`) next to the executable for file classes and export templates, maintains a two-entry LRU scan cache within an estimated 128 MiB budget, and exposes 11 strictly read-only analysis tools. Full protocol details live in [MCP.md](MCP.md).

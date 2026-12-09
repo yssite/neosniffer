@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <atomic>
+#include <map>
 
 namespace ss {
 
@@ -45,8 +47,10 @@ struct Node
 
 struct Tree
 {
+    struct HardLink { uint32_t group; int64_t bytes; };
     std::vector<Node> nodes;
     std::vector<wchar_t> names;    // arena
+    std::map<uint32_t, HardLink> hardLinks;  // only files with multiple paths in this tree
     uint32_t root = Node::kNone;
     int bytesPerCluster = 4096;
     std::wstring rootPath;
@@ -96,7 +100,7 @@ struct Tree
     bool Attached(uint32_t node) const;
     uint32_t FindChild(uint32_t parent, const std::wstring& name) const;
     void ApplyGroups(const struct FileClasses& fc);
-    void Clear() { nodes.clear(); names.clear(); root = Node::kNone; }
+    void Clear() { nodes.clear(); names.clear(); hardLinks.clear(); root = Node::kNone; }
 };
 
 // ---------------------------------------------------------------- volume info
@@ -267,7 +271,8 @@ struct FilterExpr
 
 // Returns a projected tree and optionally the source index of each projected node.
 bool ProjectFilter(const Tree& src, uint32_t node, const FilterExpr& fx, const FileClasses& fc,
-                   Tree& out, std::vector<uint32_t>* sourceNodes = nullptr);
+                   Tree& out, std::vector<uint32_t>* sourceNodes = nullptr,
+                   const std::atomic<bool>* cancelled = nullptr);
 
 // ---------------------------------------------------------------- export
 struct ExportResult { bool ok = false; std::wstring message; int64_t bytes = 0; };

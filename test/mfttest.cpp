@@ -16,7 +16,8 @@ namespace ss::test {
 bool MftParseRecordForTest(void* record, unsigned recSize, int cluster,
                            wchar_t* nameOut, int nameCap, int* isDir,
                            long long* realSize, long long* allocSize,
-                           unsigned long long* parentRef, unsigned* attrs);
+                           unsigned long long* parentRef, unsigned* attrs,
+                           bool scanAds = false, size_t* pathCount = nullptr);
 int MftParseRunsForTest(const void* buffer, unsigned len, long long* out, int maxTriples);
 long long MftAlignForTest(long long v, int cluster);
 }
@@ -162,6 +163,72 @@ static void CheckSparseAllocation(const std::wstring& directory)
     DeleteFileW(path.c_str());
 }
 
+static void CheckNtfsAccounting(const std::wstring& directory)
+{
+    const auto volume = ss::QueryVolume(directory);
+    if (!volume.isNtfs)
+    {
+        std::printf("  [skip] NTFS hard links, resident data and streams require an NTFS fixture\n");
+        return;
+    }
+    const auto sub = directory + L"\\secondary";
+    const auto resident = directory + L"\\tiny.txt";
+    const auto original = directory + L"\\payload.bin";
+    const auto alias = sub + L"\\alias.bin";
+    const int64_t bytes = 2 * volume.bytesPerCluster;
+    const std::string payload((size_t)bytes, 'x');
+    const bool ready = CreateDirectoryW(sub.c_str(), nullptr) && WriteFixture(resident, "abc") &&
+        WriteFixture(original, payload) && CreateHardLinkW(alias.c_str(), original.c_str(), nullptr) &&
+        WriteFixture(original + L":one", payload) && WriteFixture(original + L":two", payload) &&
+        WriteFixture(original + L":tiny", "abc");
+    Check(ready, "NTFS fixture creates a resident file, hard link and three named streams");
+    if (ready)
+    {
+        const bool raw = ss::CanReadVolume(directory);
+        for (auto mode : {ss::ScanOptions::Fast, ss::ScanOptions::Mft})
+        {
+            if (mode == ss::ScanOptions::Mft && !raw)
+            {
+                std::printf("  [skip] raw NTFS scan requires volume access\n");
+                continue;
+            }
+            ss::ScanOptions opt;
+            opt.mode = mode;
+            ss::Tree tree;
+            bool usedMft = false;
+            Check(ss::ScanPath(directory, opt, tree, nullptr, &usedMft) &&
+                  usedMft == (mode == ss::ScanOptions::Mft) && tree.nodes[tree.root].disk == bytes &&
+                  tree.nodes[tree.root].size == 2 * bytes + 3,
+                  "two paths retain logical size but share one allocation; resident data adds no clusters");
+            opt.scanAds = true;
+            bool scanned = ss::ScanPath(directory, opt, tree, nullptr, &usedMft);
+            auto first = tree.FindChild(tree.root, L"payload.bin");
+            auto second = tree.FindChild(tree.FindChild(tree.root, L"secondary"), L"alias.bin");
+            Check(scanned && tree.Valid(first) && tree.Valid(second) &&
+                  tree.nodes[first].disk + tree.nodes[second].disk == 3 * bytes &&
+                  tree.nodes[tree.root].disk == 3 * bytes,
+                  "both non-resident named streams are counted once and the resident stream adds no clusters");
+            ss::Tree projection;
+            Check(ss::ProjectFilter(tree, tree.root, ss::FilterExpr::Parse(L"alias.bin"),
+                      ss::FileClasses::Default(), projection) && projection.nodes[projection.root].disk == 3 * bytes,
+                  "filtering to one hard link retains its allocation");
+            if (tree.Valid(first) && tree.Valid(second))
+            {
+                const bool firstOwnsAllocation = tree.nodes[first].disk > 0;
+                tree.Prune({firstOwnsAllocation ? L"payload.bin" : L"secondary\\alias.bin"});
+                Check(tree.nodes[firstOwnsAllocation ? second : first].disk == 3 * bytes,
+                      "pruning the charged hard link transfers its allocation to a surviving path");
+            }
+            Check(ss::ScanPath(sub, opt, tree, nullptr, nullptr) && tree.nodes[tree.root].disk == 3 * bytes,
+                  "scanning the alias directory alone accounts for its file");
+        }
+    }
+    DeleteFileW(alias.c_str());
+    DeleteFileW(original.c_str());
+    DeleteFileW(resident.c_str());
+    RemoveDirectoryW(sub.c_str());
+}
+
 static void W32(uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); }
 static void W16(uint8_t* p, uint16_t v) { std::memcpy(p, &v, 2); }
 static void W64(uint8_t* p, uint64_t v) { std::memcpy(p, &v, 8); }
@@ -196,24 +263,32 @@ struct Builder
 
     // non-resident $DATA: allocated / real / compressed sizes + run list
     size_t AddNonResidentData(int64_t allocated, int64_t real, int64_t compressed,
-                              uint16_t attrFlags, const std::vector<uint8_t>& runs, uint16_t id)
+                              uint16_t attrFlags, const std::vector<uint8_t>& runs, uint16_t id,
+                              std::wstring_view stream = {})
     {
         size_t p = FindFree();
         uint32_t hdr = 0x48;          // 0x40 fields + CompressedSize at 0x40
-        uint32_t total = hdr + (uint32_t)runs.size();
+        uint32_t runOffset = (hdr + (uint32_t)stream.size() * 2 + 7) & ~7u;
+        uint32_t total = runOffset + (uint32_t)runs.size();
         total = (total + 7) & ~7u;
         W32(&buf[p], 0x80);
         W32(&buf[p + 4], total);
         buf[p + 8] = 1;                 // non-resident
+        if (!stream.empty())
+        {
+            buf[p + 9] = (uint8_t)stream.size();
+            W16(&buf[p + 10], hdr);
+            std::memcpy(&buf[p + hdr], stream.data(), stream.size() * 2);
+        }
         W16(&buf[p + 12], attrFlags);
         W16(&buf[p + 14], id);
         W64(&buf[p + 16], 0);           // start VCN
         W64(&buf[p + 24], 0);           // last VCN
-        W16(&buf[p + 32], hdr);         // run list offset
+        W16(&buf[p + 32], runOffset);   // run list offset
         W64(&buf[p + 40], (uint64_t)allocated);
         W64(&buf[p + 48], (uint64_t)real);
         W64(&buf[p + 64], (uint64_t)compressed);   // CompressedSize (header >= 0x48)
-        std::memcpy(&buf[p + hdr], runs.data(), runs.size());
+        std::memcpy(&buf[p + runOffset], runs.data(), runs.size());
         m_end = p + total;
         return p;
     }
@@ -307,6 +382,37 @@ int wmain()
         Check(allocOut == 16384, "allocated size = 16384 (from $DATA)");
         Check(parentOut == parentRef, "parent reference = record 5");
         Check(attrsOut == 0x20, "attributes = ARCHIVE");
+    }
+
+    // Resident default data and additional names/streams on the same record.
+    {
+        Builder b(kRecSize);
+        auto addName = [&](std::wstring_view name, uint64_t parent, uint8_t ns, uint16_t id)
+        {
+            std::vector<uint8_t> value(0x42 + name.size() * 2);
+            W64(value.data(), parent);
+            value[0x40] = (uint8_t)name.size();
+            value[0x41] = ns;
+            std::memcpy(value.data() + 0x42, name.data(), name.size() * 2);
+            b.AddResident(0x30, value.data(), (uint32_t)value.size(), id);
+        };
+        addName(L"PRIMARY", 5, 2, 0);
+        addName(L"primary.txt", 5, 1, 1);
+        addName(L"alternate.txt", 40, 1, 2);
+        b.AddResident(0x80, "abc", 3, 3);
+        b.AddNonResidentData(kCluster, kCluster, 0, 0, {0x11, 1, 0x20, 0}, 4, L"one");
+        b.AddNonResidentData(2 * kCluster, 2 * kCluster, 0, 0, {0x11, 2, 0x30, 0}, 5, L"two");
+        W32(&b.buf[b.m_end], 0xFFFFFFFF);
+        Finalize(b, 0x0001, 0x30, 0x03);
+        auto noAds = b.buf;
+        long long size = 0, disk = 0;
+        size_t names = 0;
+        Check(ss::test::MftParseRecordForTest(noAds.data(), kRecSize, kCluster, nullptr, 0, nullptr,
+                  &size, &disk, nullptr, nullptr, false, &names) && size == 3 && disk == 0 && names == 2,
+              "MFT preserves both real names, omits the DOS alias and charges zero clusters for resident data");
+        Check(ss::test::MftParseRecordForTest(b.buf.data(), kRecSize, kCluster, nullptr, 0, nullptr,
+                  &size, &disk, nullptr, nullptr, true) && size == 3 && disk == 3 * kCluster,
+              "MFT sums the separate allocated sizes of named streams when enabled");
     }
 
     // ---------------------------------------------------------------- case 2: directory
@@ -556,6 +662,7 @@ int wmain()
             CheckSnapshotFixtures(prefix);
             CheckConfigSave(prefix);
             CheckSparseAllocation(testDir);
+            CheckNtfsAccounting(testDir);
             RemoveDirectoryW(testDir.c_str());
         }
         else Check(false, "isolated test directory is available");

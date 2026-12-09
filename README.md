@@ -19,7 +19,7 @@ and a standalone read-only MCP server.
 | Portable & lightweight | Single standalone GUI executable (**under 1 MB**), statically linked with no installer, no runtime, and no third-party DLLs — uses Windows system DLLs only |
 | High DPI | Per-Monitor V2 DPI scaling across the main window, views, Settings, Log, and Help windows |
 | System / Dark / Light theme | Follows Windows theme by default; native Windows 11 window corners with a unified sharp `0 px` interior across toolbar, tabs, popups, tooltips, Settings, and Help |
-| Dual scan engine | Direct NTFS `$MFT` reading when elevated, with automatic fallback to parallel `FindFirstFileExW` directory enumeration |
+| Dual scan engine | Direct NTFS `$MFT` reading when elevated, with automatic fallback to parallel directory enumeration |
 | Nested treemap | Hardware-accelerated Direct2D + DirectWrite with V-Sync by default on supported devices, plus automatic or manual GDI fallback |
 | Filter DSL | Semicolon-separated AND filters with `\|` negation, e.g. `*.iso;>1gb;>2weeks;:red` |
 | Export templates | Built-in templates (`Summary`, `Simple file list`, `File report`, `First level`, `CSV`) using `{script}`, `if`, and `leftpad`/`rightpad` |
@@ -94,7 +94,7 @@ See [docs/MCP.md](docs/MCP.md) for full tool schemas, limits, and caching behavi
 ## Known Limitations
 
 - Declining UAC when launching elevated continues in standard-user mode using directory enumeration.
-- Automated NTFS `$MFT` parser tests use synthetic records; native 4Kn drives, unusual UNC paths, and multi-monitor mixed-DPI transitions rely on real-hardware testing.
+- Tests use synthetic MFT records and an isolated NTFS directory for hard links, resident data, sparse files, and named streams. Raw-volume tests need elevated access. Native 4Kn, unusual UNC paths, and mixed-DPI transitions still require real-hardware checks.
 - Legacy `.sns` snapshots do not store explicit parent IDs; folder nesting is inferred by aggregate size and can be ambiguous when adjacent folders share the same size.
 
 ## Documentation
