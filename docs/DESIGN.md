@@ -7,7 +7,7 @@ This document defines NeoSniffer's product positioning, UI/interaction conventio
 NeoSniffer is a lightweight, portable, native Windows disk-space analyzer built for speed, clarity, high information density, and low resource overhead. It reimplements SpaceSniffer's core treemap analysis workflow and format interoperability as an independent modern C++20 Win32 application, plus a companion read-only MCP server for AI-assisted disk inspection.
 
 Core UX priorities:
-- **Zero-friction portability:** Single GUI executable under 2 MB with no installer or external runtime dependencies; standard-user mode works out of the box.
+- **Zero-friction portability:** Single GUI executable under 1 MB with no installer or external runtime dependencies; standard-user mode works out of the box.
 - **Immediate, predictable feedback:** Non-blocking scan cancellation, tab closing, and snapshot loading; consistent control states (normal, hover, pressed, active toggle, disabled) that activate on button release.
 - **Spatial clarity over decoration:** Animations communicate zoom/focus transitions (`220 ms` cubic ease-out by default, auto-skipped above `3,000` boxes). High-frequency actions stay on the toolbar and configuration lives in Settings.
 - **Honest accounting:** Never conflate logical bytes, allocated bytes, scanned totals, free space, unknown space, or volume capacity.
