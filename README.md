@@ -1,12 +1,12 @@
 # NeoSniffer
 
-**English** | [中文](README_CN.md)
+**English** | [简体中文](README_CN.md)
 
-A lightweight native Win32 disk-space analyzer with a V-Sync Direct2D treemap,
-Per-Monitor V2 DPI, Windows system/dark/light themes, direct NTFS `$MFT` scanning,
+An extremely lightweight native Win32 disk-space analyzer with a neat treemap,
+Per-Monitor V2 DPI, dark/light themes, direct NTFS `$MFT` scanning,
 and a standalone read-only MCP server.
 
-[Download NeoSniffer for Windows](https://github.com/yssite/neosniffer/releases/latest)
+[Download NeoSniffer](https://github.com/yssite/neosniffer/releases/latest)
 
 ![NeoSniffer treemap in light and dark themes](docs/screenshot.webp)
 
@@ -18,22 +18,22 @@ and a standalone read-only MCP server.
 |---|---|
 | Portable & lightweight | Single standalone GUI executable (**under 1 MB**), statically linked with no installer, no runtime, and no third-party DLLs — uses Windows system DLLs only |
 | High DPI | Per-Monitor V2 DPI scaling across the main window, views, Settings, Log, and Help windows |
-| System / Dark / Light theme | Follows Windows theme by default; native Windows 11 window corners with a unified sharp `0 px` interior across toolbar, tabs, popups, tooltips, Settings, and Help |
+| System / Dark / Light theme | Follows Windows theme by default; Windows Phone-Inspired rugged UI Design |
 | Dual scan engine | Direct NTFS `$MFT` reading when elevated, with automatic fallback to parallel directory enumeration |
-| Nested treemap | Hardware-accelerated Direct2D + DirectWrite with V-Sync by default on supported devices, plus automatic or manual GDI fallback |
+| Nested treemap | Smooth nonlinear animation via hardware-accelerated Direct2D with V-Sync by default on supported devices, plus automatic or manual GDI fallback |
 | Filter DSL | Semicolon-separated AND filters with `\|` negation, e.g. `*.iso;>1gb;>2weeks;:red` |
 | Export templates | Built-in templates (`Summary`, `Simple file list`, `File report`, `First level`, `CSV`) using `{script}`, `if`, and `leftpad`/`rightpad` |
 | Snapshots | `.ssx` (native read/write), `.du` (text read/write), `.sns` (SpaceSniffer-compatible read) |
 | Check for updates | Settings → About checks the latest stable GitHub release and opens it when a newer portable ZIP is available for the running build's architecture |
 | Windows context menu | Right-click a directory segment in the live scan path bar to open the system menu for that folder |
-| Diagnostic log | The Log button flags new warnings and errors, with details on scan fallback and incomplete directories |
-| Bilingual UI | Simplified Chinese and English, following the Windows UI language by default |
+| Bilingual UI | English and Simplified Chinese, following the Windows UI language by default |
 | Explorer integration | Optional per-user (`HKCU`) “Analyze with NeoSniffer” context menu for folders, directory backgrounds, and drives |
+| Diagnostic log | The Log button flags new warnings and errors, with details on scan fallback and incomplete directories |
 | MCP server | Standalone `NeoSniffer.Mcp.exe` speaking JSON-RPC 2.0 over stdio with 11 read-only analysis tools |
 
 ## Requirements
 
-- Windows 10 / 11 (x64 or ARM64)
+- Windows 7 / 8.x / 10 / 11 (x64 or ARM64)
 - To build from source: [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) 20.x (`clang++` + `windres`/`llvm-rc`)
 
 ## Build

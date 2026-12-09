@@ -1,11 +1,11 @@
 # NeoSniffer
 
-[English](README.md) | **中文**
+[English](README.md) | **简体中文**
 
-轻量原生 Win32 磁盘空间分析工具，支持 Direct2D 垂直同步矩形图、Per-Monitor V2 高 DPI、
-跟随系统 / 深色 / 浅色主题、NTFS `$MFT` 直读，以及独立的只读 MCP 服务。
+极致轻量原生 Win32 磁盘空间分析工具，拥有清爽、丝滑的矩形树图、Per-Monitor V2 高 DPI、
+深浅色主题、NTFS `$MFT` 直读，以及独立的只读 MCP 服务。
 
-[下载 Windows 版 NeoSniffer](https://github.com/yssite/neosniffer/releases/latest)
+[下载 NeoSniffer](https://github.com/yssite/neosniffer/releases/latest)
 
 ![NeoSniffer 的浅色和深色矩形图](docs/screenshot.webp)
 
@@ -15,24 +15,24 @@
 
 | 特性 | 说明 |
 |---|---|
-| 便携轻量 | 桌面端为**小于 1 MB 的单个独立 exe**，静态链接、免安装、无运行库、无第三方 DLL，仅调用 Windows 系统 DLL |
+| 便携轻量 | **小于 1 MB 的单个独立 exe**，静态链接、免安装、无运行库、无第三方 DLL，仅调用 Windows 系统 DLL |
 | 高 DPI | Per-Monitor V2 高 DPI 缩放，覆盖主窗口、视图及设置 / 日志 / 帮助窗口 |
-| 系统 / 深色 / 浅色主题 | 默认跟随 Windows 系统主题；保留 Win11 原生窗口圆角，应用内工具栏、标签页、弹出菜单、提示卡片、设置与帮助窗口统一为硬朗直角风格 |
-| 双扫描引擎 | 管理员权限下支持 NTFS `$MFT` 直读，无权限或非 NTFS 时自动回退到并行目录枚举 |
-| 嵌套矩形图 | 支持硬件加速的设备默认使用 Direct2D + DirectWrite 与垂直同步，支持自动或手动回退到 GDI |
+| 系统 / 深色 / 浅色主题 | 默认跟随 Windows 系统主题；WP 风格硬朗直角风格 UI 设计 |
+| 双扫描引擎 | 管理员权限下支持 NTFS `$MFT` 高效直读，无权限或非 NTFS 时自动回退到并行目录枚举 |
+| 嵌套矩形树图 | 丝滑的非线性动画，支持硬件加速的设备默认使用 Direct2D + DirectWrite 与垂直同步，支持自动或手动回退到 GDI |
 | 过滤器 DSL | 分号分隔的“与”条件与 `\|` 取反，例如 `*.iso;>1gb;>2weeks;:red` |
 | 导出模板 | 内置模板（`Summary`、`Simple file list`、`File report`、`First level`、`CSV`），支持 `{script}`、`if` 与 `leftpad`/`rightpad` |
 | 快照 | `.ssx`（自有读写）、`.du`（文本读写）、`.sns`（兼容 SpaceSniffer，只读） |
 | 检查更新 | 在「设置 → 关于」手动检查 GitHub 最新稳定版，有适合当前程序架构的新版便携包时打开发布页 |
 | 系统右键菜单 | 在实时扫描视图的路径栏右键点击任意目录段，打开该目录的 Windows 系统菜单 |
-| 诊断日志 | 有新的警告或错误时标记「日志」按钮，并记录扫描回退原因和未能完整枚举的目录 |
 | 中英双语 | 简体中文 / 英文，默认跟随 Windows 系统界面语言 |
 | 资源管理器集成 | 可选的用户级（`HKCU`）右键菜单「使用 NeoSniffer 分析占用」，覆盖文件夹、目录空白处与驱动器 |
+| 诊断日志 | 有新的警告或错误时标记「日志」按钮，并记录扫描回退原因和未能完整枚举的目录 |
 | MCP 服务 | 独立进程 `NeoSniffer.Mcp.exe`，通过 stdio JSON-RPC 2.0 提供 11 个只读分析工具 |
 
 ## 环境要求
 
-- Windows 10 / 11（x64 或 ARM64）
+- Windows 7 / 8.x / 10 / 11（x64 或 ARM64）
 - 从源码编译需要 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) 20.x（`clang++` + `windres`/`llvm-rc`）
 
 ## 编译
