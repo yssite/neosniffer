@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-10
+
+### Changed
+
+- Place the left-aligned free and total capacity to the right of the usage bar and percentage on Start.
+
 ## [1.3.0] - 2026-12-10
 
 ### Added

@@ -28,7 +28,7 @@ Each hard-link path contributes its logical size. The shared allocated bytes are
 
 ### Where Each Metric Appears
 
-- **Start page:** Lists logical drives with their label, filesystem, and left-aligned `Free / Total`. The usage bar and percentage follow to the right when the table is at least 560 px wide at 96 DPI. The bar uses the accent color below 80%, amber from 80%, and red from 92%.
+- **Start page:** Lists logical drives with their label, filesystem, usage bar and percentage, and left-aligned `Free / Total` on the right. On tables narrower than 560 px at 96 DPI, the capacity column follows the filesystem. The bar uses the accent color below 80%, amber from 80%, and red from 92%.
 - **Breadcrumb bar:**
   - Left: clickable ancestor chain from scan root to current focus (collapsing middle segments to `…` in narrow windows while preserving the current focus segment).
   - Right: the current folder's `Folder allocated X · Logical Y`. When filtered, both sizes reflect matching files in that folder, with a filter pill and a one-click `×` clear when space permits.

@@ -2591,14 +2591,14 @@ static void DrawStart(HDC target, const RECT& rc)
     int c2L = S(108), c2R = std::min(S(244), rightEdge);
     int c3L = S(252), c3R = std::min(S(356), rightEdge);
     int dataRight = rightEdge - S(10);
-    int spaceL = S(366), spaceR = showUsageCol ? std::min(spaceL + S(164), dataRight - S(108)) : dataRight;
-    int usageL = spaceR + S(16), usageR = std::min(usageL + S(314), dataRight);
+    int usageL = S(366), usageR = std::min(usageL + S(314), dataRight - S(132));
+    int spaceL = showUsageCol ? usageR + S(16) : usageL;
 
     if (c1L < c1R) TextAt(dc, T(L"start.col.drive"), RECT{ c1L, hdr.top, c1R, hdr.bottom }, g_pal.textDim, g_fontSmall);
     if (c2L < c2R) TextAt(dc, T(L"start.col.label"), RECT{ c2L, hdr.top, c2R, hdr.bottom }, g_pal.textDim, g_fontSmall);
     if (c3L < c3R) TextAt(dc, T(L"start.col.fs"),    RECT{ c3L, hdr.top, c3R, hdr.bottom }, g_pal.textDim, g_fontSmall);
-    if (spaceL < spaceR) TextAt(dc, T(L"start.col.space"), RECT{ spaceL, hdr.top, spaceR, hdr.bottom }, g_pal.textDim, g_fontSmall);
     if (showUsageCol && usageL < usageR) TextAt(dc, T(L"start.col.usage"), RECT{ usageL, hdr.top, usageR, hdr.bottom }, g_pal.textDim, g_fontSmall);
+    if (spaceL < dataRight) TextAt(dc, T(L"start.col.space"), RECT{ spaceL, hdr.top, dataRight, hdr.bottom }, g_pal.textDim, g_fontSmall);
 
     int y = hdr.bottom;
     for (size_t i = 0; i < g_driveRows.size(); ++i)
@@ -2634,12 +2634,6 @@ static void DrawStart(HDC target, const RECT& rc)
                 TextAt(dc, fs, RECT{ c3L, r.top, c3R, r.bottom }, g_pal.textDim, g_fontSmall);
             }
 
-            if (spaceL < spaceR)
-            {
-                std::wstring sp = dr.ready ? dr.freeTotal : std::wstring(T(L"start.drive_unready"));
-                TextAt(dc, sp, RECT{ spaceL, r.top, spaceR, r.bottom }, g_pal.textDim, g_fontUI);
-            }
-
             if (showUsageCol && usageL < usageR && dr.ready && dr.totalBytes > 0)
             {
                 double pct = std::clamp((double)dr.usedBytes / (double)dr.totalBytes, 0.0, 1.0);
@@ -2660,6 +2654,11 @@ static void DrawStart(HDC target, const RECT& rc)
                 wchar_t pBuf[16]{};
                 _snwprintf_s(pBuf, _countof(pBuf), _TRUNCATE, L"%d%%", (int)std::round(pct * 100.0));
                 TextAt(dc, pBuf, RECT{ barR + S(6), r.top, usageR, r.bottom }, g_pal.textDim, g_fontSmall);
+            }
+            if (spaceL < dataRight)
+            {
+                std::wstring sp = dr.ready ? dr.freeTotal : std::wstring(T(L"start.drive_unready"));
+                TextAt(dc, sp, RECT{ spaceL, r.top, dataRight, r.bottom }, g_pal.textDim, g_fontUI);
             }
             Frame(dc, RECT{ r.left, r.bottom, r.right, r.bottom + 1 }, g_pal.border);
         }
