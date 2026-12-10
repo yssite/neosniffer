@@ -321,7 +321,7 @@ try {
     [NeoUiSmoke]::PostMessage($dlg, 0x111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
     Start-Sleep -Milliseconds 150
 
-    # F1 opens Quick Start, with dedicated tabs for filters, MCP and CLI.
+    # F1 opens Quick Start, with dedicated tabs for filters, MCP, CLI, and output.
     [NeoUiSmoke]::PostMessage($main, 0x0100, [IntPtr]0x70, [IntPtr]::Zero) | Out-Null
     $help = WaitHwnd {
         $h = [NeoUiSmoke]::FindWindow('NeoSnifferHelpDialog', [NullString]::Value)
@@ -337,6 +337,8 @@ try {
     Capture $help '20_help_mcp_dark.png' -UsePrintWindow
     Click96 $help 80 110; Start-Sleep -Milliseconds 150
     Capture $help '22_help_cli_dark.png' -UsePrintWindow
+    Click96 $help 80 145; Start-Sleep -Milliseconds 150
+    Capture $help '27_help_output_dark.png' -UsePrintWindow
     [NeoUiSmoke]::PostMessage($help, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     Start-Sleep -Milliseconds 120
 } finally { StopApp $p }

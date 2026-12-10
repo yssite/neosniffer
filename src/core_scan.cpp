@@ -258,9 +258,9 @@ void Tree::ApplyGroups(const FileClasses& fc)
     for (auto& n : nodes)
     {
         if (!n.IsFile()) continue;
-        std::wstring nm = Name(&n - nodes.data());
+        std::wstring_view nm = NameView(static_cast<uint32_t>(&n - nodes.data()));
         size_t dot = nm.find_last_of(L'.');
-        if (dot == std::wstring::npos || dot == 0 || dot + 1 >= nm.size()) { n.group = -1; continue; }
+        if (dot == std::wstring_view::npos || dot == 0 || dot + 1 >= nm.size()) { n.group = -1; continue; }
         n.group = (int16_t)fc.IndexOf(nm.substr(dot + 1));
     }
 }
@@ -719,6 +719,9 @@ bool ScanDirectory(const std::wstring& dirPath, std::vector<Entry>& out, ScanPro
     return true;
 }
 
+constexpr wchar_t kFreeSpaceName[] = L"Free Space";
+constexpr wchar_t kUnknownSpaceName[] = L"Unknown (not yet scanned) Space";
+
 void AddPseudoNodes(Tree& t)
 {
     if (!t.Valid(t.root)) return;
@@ -727,13 +730,13 @@ void AddPseudoNodes(Tree& t)
     VolumeInfo vi = QueryVolume(t.rootPath);
     t.volumeTotal = vi.total;
     t.volumeFree = vi.free;
-    uint32_t freeNode = t.AddNode(t.root, L"Free Space", Kind::FreeSpace);
+    uint32_t freeNode = t.AddNode(t.root, kFreeSpaceName, Kind::FreeSpace);
     t.nodes[freeNode].size = vi.free;
     t.nodes[freeNode].disk = vi.free;
     int64_t unknown = std::max<int64_t>(0, vi.total - vi.free) - t.nodes[t.root].disk;
     if (unknown > 1024 * 1024)
     {
-        uint32_t un = t.AddNode(t.root, L"Unknown (not yet scanned) Space", Kind::Unknown);
+        uint32_t un = t.AddNode(t.root, kUnknownSpaceName, Kind::Unknown);
         t.nodes[un].size = unknown;
         t.nodes[un].disk = unknown;
     }
@@ -958,6 +961,7 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, const VolumeInfo
         }
         first = end;
     }
+    decltype(fileLocations){}.swap(fileLocations);
     t.Aggregate();
     if (opt.includePseudo) AddPseudoNodes(t);
     return true;
@@ -1933,6 +1937,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
     }
 
     if (incomplete || left != 0 || entries.empty()) { CloseHandle(h); return fail(ScanIssue::MftCoverage); }
+    chunk.reset();
     if (prog) prog->SetStage(ScanProgress::Stage::BuildingTree);
 
     // The linear pass keeps refs in record number order.
@@ -2079,6 +2084,10 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
         }
     }
 
+    decltype(extRecords){}.swap(extRecords);
+    decltype(baseMultiExtents){}.swap(baseMultiExtents);
+    decltype(alPayload){}.swap(alPayload);
+
     const uint32_t volumeRoot = lookupBase(5);
     if (volumeRoot == kNone || !entries[volumeRoot].isDir) return fail(ScanIssue::MftRoot);
 
@@ -2140,9 +2149,25 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
     reach[focus] = 2;
     std::vector<uint32_t> chain;
     size_t scopeDirs = 1;
+    const bool wholeVolume = focus == volumeRoot;
+    // Include aliases and virtual nodes in the whole-volume reservation. A
+    // shortfall at the end would otherwise double the node or name storage.
+    size_t volumeNodes = entries.size() + (opt.includePseudo ? 2 : 0);
+    size_t volumeNameUnits = rootName.size();
+    if (opt.includePseudo) volumeNameUnits += std::size(kFreeSpaceName) + std::size(kUnknownSpaceName) - 2;
     for (uint32_t i = 0; i < entries.size(); ++i)
     {
-        if (reach[i] || !entries[i].isDir) continue;
+        const auto& entry = entries[i];
+        if (wholeVolume)
+        {
+            volumeNameUnits += entry.primary.name.size();
+            if (entry.aliases)
+            {
+                volumeNodes += entry.aliases->size();
+                for (const auto& alias : *entry.aliases) volumeNameUnits += alias.name.size();
+            }
+        }
+        if (reach[i] || !entry.isDir) continue;
         chain.clear();
         uint32_t cur = i;
         uint8_t result = 3;
@@ -2165,10 +2190,10 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
     t.volumeFs = vi.fs;
     t.volumeTotal = vi.total;
     t.volumeFree = vi.free;
-    if (focus == volumeRoot)
+    if (wholeVolume)
     {
-        t.nodes.reserve(entries.size());
-        t.names.reserve(entries.size() * 12);
+        t.nodes.reserve(volumeNodes);
+        t.names.reserve(volumeNameUnits);
     }
     else
         t.nodes.reserve(scopeDirs);

@@ -90,9 +90,9 @@ Note: CI currently runs x64 build + `mfttest.exe`. ARM64 cross-compilation, `tes
 
 ## Executable Size & Performance Checks
 
-- **Executable budget:** Keep `out\NeoSniffer.exe` portable and under **2 MB** (`build.ps1` prints exact byte counts for every built binary).
+- **Executable budget:** Keep `out\NeoSniffer.exe` portable and under **1 MB** (`build.ps1` prints exact byte counts for every built binary).
 - **Resource stability:** Inspect `resources.csv` from `test/ui_smoke.ps1 -Lifecycle` across the 15/30/45/60 cycle checkpoints to catch GDI/USER handle leaks or unbounded memory growth in either Direct2D or GDI mode.
-- **UI responsiveness:** Verify non-blocking scan stop, tab close, and large-snapshot loading keep message dispatch responsive (< 500 ms probe in `-Lifecycle`).
+- **UI responsiveness:** Verify non-blocking scan stop, tab close, and large-snapshot loading keep message dispatch responsive (< 500 ms probe in `-Lifecycle`). When testing snapshot saves, switch tabs during a large write, then reopen the completed file and confirm it contains the unfiltered tree.
 - **Safe test data:** Always test scans, exports, and snapshots on isolated temporary fixtures — never run destructive operations against real user directories.
 
 ## Manual Verification Matrix (Not Covered by Automated Tests)
@@ -102,4 +102,18 @@ Explicitly report when changes affect these areas and real-hardware checks could
 - **Unusual paths:** Network UNC shares (`\\server\share\sub`), mounted volume folders, and paths exceeding `MAX_PATH`.
 - **Multi-monitor mixed DPI:** Dragging the main window, Settings, Log, and Help windows between 100% / 150% / 200% displays.
 - **OS integration & elevation:** UAC accept/decline on `Always run as administrator` and `Restart as Admin`, live Windows theme change (`WM_SETTINGCHANGE`), and Explorer right-click shell integration across folders, folder backgrounds, and drives.
-- **Drive list:** Connect and remove a USB drive with Start open. Check the list updates and preserves the selection of any other drive. Compare mapped drive visibility between standard and elevated sessions.
+- **Drive list:** Connect and remove a USB drive with Start open. Check the type label and that selection on another drive survives the refresh. Verify the Network label on a mapped drive and compare visibility between standard and elevated sessions.
+- **Portable configuration and shortcuts:** Import a copy in General, then check both Cancel and OK. Export a draft, reopen it, and confirm File Types and theme survive. Check `Alt+←`, `Alt+→`, `Alt+↑`, tab switching, and the filter's `Ctrl+F` and Clear with the treemap and text field focused.
+- **Local demo:** Keep generated sample files, launchers, and capture assets under the ignored `.demo/` directory. Scan a disposable live directory for native Explorer actions and use a fixed snapshot when you need a repeatable static layout.
+
+### Legacy Windows VM Checklist
+
+Windows 10 and 11 are the supported targets. Compatibility on older Windows is best effort. A Windows 7 SP1 x64 VM with KB2999226 confirmed that v1.2.4 launches and displays its main window. Scanning, renderer coverage, Explorer integration, MCP and online updates remain unverified on Windows 7. Windows 8.x is unverified.
+
+1. Install [KB2999226](https://support.microsoft.com/en-us/servicing/os/windows/2020/04/update-for-universal-c-runtime-in-windows) or a later update that supplies UCRT on Windows 7 SP1 x64. Copy the standard x64 build to a writable directory and start with a fresh portable configuration.
+2. With `AppsUseLightTheme` absent, verify System uses Light in both the main window and Settings. Select Dark explicitly and confirm it persists after restart. Switch back to System and check the preview and main window both return to Light.
+3. In English and Simplified Chinese at 100% and 150% DPI, verify Settings is legible and does not overlap More on a narrow window. Open it by clicking the label and by pressing `F6` then `Enter`. Check the remaining toolbar buttons when the Segoe icon fonts are absent.
+4. Scan a temporary NTFS folder as a standard user, exercise treemap navigation in Direct2D and forced GDI, and try one elevated MFT scan. Record the actual renderer and scan method. Record Explorer integration and MCP separately if exercised.
+5. Run About → Check for updates while offline, then with network access. If HTTPS is unavailable, verify the failure message suggests checking GitHub Releases in a browser. Record any successful check and the VM’s update level.
+
+If HTTPS fails on a legacy system, check [GitHub Releases](https://github.com/yssite/neosniffer/releases/latest) manually in a browser.

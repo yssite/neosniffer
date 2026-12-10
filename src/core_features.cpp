@@ -7,6 +7,7 @@
 #include <ctime>
 #include <cwchar>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ss {
@@ -14,14 +15,14 @@ namespace ss {
 static constexpr uint32_t kNone = Node::kNone;
 
 // ============================================================ tiny XML helpers
-static std::wstring ReadWholeFile(const std::wstring& path)
+static std::wstring ReadWholeFile(const std::wstring& path, size_t maxBytes)
 {
     // P0-5: support >MAX_PATH files via \\?\ prefix.
     std::wstring lp = ToLongPath(path);
     HANDLE h = CreateFileW(lp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return L"";
     LARGE_INTEGER size{};
-    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0 || size.QuadPart > 256LL * 1024 * 1024)
+    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0 || static_cast<uint64_t>(size.QuadPart) > maxBytes)
     {
         CloseHandle(h);
         return L"";
@@ -193,7 +194,7 @@ static FileClasses BuiltInFileClasses(bool expanded)
         extend(0, { L"m4v", L"m2v", L"m2ts", L"webm", L"flv", L"asf", L"rmvb", L"ogv", L"3g2" });
         extend(1, { L"com", L"scr", L"ocx", L"cpl", L"msp", L"msix", L"msixbundle", L"appx", L"appxbundle" });
         extend(2, { L"tgz", L"tbz", L"tbz2", L"txz", L"zst", L"lz", L"lz4", L"lzma", L"br",
-                    L"cab", L"img", L"cue", L"dmg", L"wim", L"esd", L"swm", L"vhd", L"vhdx", L"vmdk",
+                    L"cab", L"img", L"cue", L"dmg", L"wim", L"esd", L"swm", L"vhd", L"vhdx", L"avhdx", L"vmrs", L"vmdk",
                     L"vdi", L"qcow", L"qcow2", L"ova", L"ovf" });
         extend(3, { L"avif", L"heic", L"heif", L"jxl", L"jp2", L"j2k", L"ico", L"dng", L"arw",
                     L"cr3", L"raf", L"orf", L"psb", L"xcf" });
@@ -209,13 +210,31 @@ static FileClasses BuiltInFileClasses(bool expanded)
     return fc;
 }
 
-FileClasses FileClasses::Default() { return BuiltInFileClasses(true); }
+static FileClasses UpgradeFileClassColors(FileClasses classes)
+{
+    // Recognize the old built-in swatches independently of extension changes.
+    static const auto previous = BuiltInFileClasses(true);
+    for (auto& item : classes.items)
+    {
+        if (item.name == previous.items[0].name && item.color == previous.items[0].color)
+        {
+            item.color = RGB(0xAF, 0x59, 0x76);
+            if (item.extensions == previous.items[0].extensions) item.extensions.push_back(L"mxf");
+        }
+        else if (item.name == previous.items[2].name && item.color == previous.items[2].color)
+            item.color = RGB(0xBF, 0x91, 0x58);
+    }
+    return classes;
+}
 
-int FileClasses::IndexOf(const std::wstring& ext) const
+FileClasses FileClasses::Default() { return UpgradeFileClassColors(BuiltInFileClasses(true)); }
+
+int FileClasses::IndexOf(std::wstring_view ext) const
 {
     for (size_t i = 0; i < items.size(); ++i)
         for (const auto& e : items[i].extensions)
-            if (_wcsicmp(e.c_str(), ext.c_str()) == 0) return (int)i;
+            if (e.size() == ext.size() && (ext.empty() || _wcsnicmp(e.c_str(), ext.data(), ext.size()) == 0))
+                return (int)i;
     return -1;
 }
 
@@ -264,13 +283,31 @@ AppConfig AppConfig::Default()
     return c;
 }
 
-bool AppConfig::Load(const std::wstring& file)
+bool AppConfig::Load(const std::wstring& file, size_t maxBytes)
 {
     path = file;
-    std::wstring xml = ReadWholeFile(file);
-    const size_t root = xml.find(L"<SpaceSnifferConfig");
-    if (root == std::wstring::npos || xml.find(L"</SpaceSnifferConfig>", root) == std::wstring::npos)
+    std::wstring xml = ReadWholeFile(file, maxBytes);
+    constexpr std::wstring_view rootTag = L"<SpaceSnifferConfig";
+    size_t root = 0;
+    while ((root = xml.find_first_not_of(L"\uFEFF \t\r\n", root)) != std::wstring::npos)
+    {
+        std::wstring_view endMarker;
+        if (xml.compare(root, 2, L"<?") == 0) endMarker = L"?>";
+        else if (xml.compare(root, 4, L"<!--") == 0) endMarker = L"-->";
+        else break;
+        root = xml.find(endMarker, root + 2);
+        if (root == std::wstring::npos) return false;
+        root += endMarker.size();
+    }
+    if (root == std::wstring::npos || xml.compare(root, rootTag.size(), rootTag) != 0 ||
+        root + rootTag.size() >= xml.size() ||
+        std::wstring_view(L"> \t\r\n").find(xml[root + rootTag.size()]) == std::wstring_view::npos ||
+        (root = xml.find(L'>', root + rootTag.size())) == std::wstring::npos)
         return false;
+    const size_t rootEnd = xml.rfind(L"</SpaceSnifferConfig>");
+    if (rootEnd == std::wstring::npos || rootEnd <= root) return false;
+    xml.erase(rootEnd);
+    xml.erase(0, root + 1);
 
     refreshDelayMs = ToInt(XmlValue(xml, L"refreshDelayMs"), refreshDelayMs);
     zoomTimeMs = ToInt(XmlValue(xml, L"zoomTimeMs"), zoomTimeMs);
@@ -310,21 +347,24 @@ bool AppConfig::Load(const std::wstring& file)
     driveColor = ParseColor(XmlValue(xml, L"driveColor"), driveColor);
     folderColor = ParseColor(XmlValue(xml, L"folderColor"), folderColor);
     fileColor = ParseColor(XmlValue(xml, L"fileColor"), fileColor);
+    if (fileColor == RGB(0x6D, 0x8F, 0xB0)) fileColor = kDefaultFileColor;
     freeColor = ParseColor(XmlValue(xml, L"freeColor"), freeColor);
     unknownColor = ParseColor(XmlValue(xml, L"unknownColor"), unknownColor);
 
     // file classes
-    size_t gp = xml.find(L"<fileGroups>");
-    if (gp != std::wstring::npos)
+    constexpr std::wstring_view groupsTag = L"<fileGroups>";
+    const size_t gp = xml.find(groupsTag);
+    const size_t groupsEnd = gp == std::wstring::npos ? gp : xml.find(L"</fileGroups>", gp + groupsTag.size());
+    if (groupsEnd != std::wstring::npos)
     {
         FileClasses fc;
         size_t p = gp;
         for (;;)
         {
             size_t s = xml.find(L"<fileGroup>", p);
-            if (s == std::wstring::npos) break;
+            if (s >= groupsEnd) break;
             size_t e = xml.find(L"</fileGroup>", s);
-            if (e == std::wstring::npos) break;
+            if (e >= groupsEnd) break;
             std::wstring block = xml.substr(s, e - s);
             FileClass c;
             c.name = XmlValue(block, L"name");
@@ -342,8 +382,9 @@ bool AppConfig::Load(const std::wstring& file)
             if (!c.name.empty()) fc.items.push_back(std::move(c));
             p = e + 12;
         }
-        if (!fc.items.empty())
-            classes = fc.items == BuiltInFileClasses(false).items ? FileClasses::Default() : std::move(fc);
+        const auto groups = std::wstring_view(xml).substr(gp + groupsTag.size(), groupsEnd - gp - groupsTag.size());
+        if (!fc.items.empty() || groups.find_first_not_of(L" \t\r\n") == std::wstring_view::npos)
+            classes = fc.items == BuiltInFileClasses(false).items ? FileClasses::Default() : UpgradeFileClassColors(std::move(fc));
     }
     return true;
 }

@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-10
+
+### Added
+
+- Add import, export, and restore defaults to General settings. Add a category-only reset in File Types.
+- Identify elevated sessions in the window title and show detected USB and network drive labels on Start.
+- Add separate Export & Snapshots and Command Line help pages with selectable command and setup examples.
+
+### Changed
+
+- Save snapshots in the background and localize the report presets. The CLI keeps the existing preset names.
+- Use `Alt+←`, `Alt+→`, and `Alt+↑` for navigation. Open the filter with `Ctrl+F` and toggle Free Space with `Ctrl+Shift+F`.
+- Label the filter's Clear action and align the filter row. Make the Settings tabs and detail step controls easier to read.
+- Strengthen light-theme treemap depth and distinguish ordinary files, video, and archives in the stock palette.
+- Release scanner scratch buffers earlier and reserve whole-volume NTFS tree storage using actual name and alias counts.
+- Put the free and total capacity beside the filesystem on Start, with the usage bar and percentage to its right.
+
+### Fixed
+
+- Follow System uses Light when the Windows app theme preference cannot be read as a DWORD. An explicit Dark selection still works.
+- Use the localized Settings label and a wider toolbar button when the Segoe settings glyph is missing.
+- Explain network and older Windows HTTPS limitations when the online update check fails.
+- Remove Explorer menu entries after confirming Force Unregister even when the configuration file cannot be saved. A stale setting no longer recreates the removed menu on startup.
+
+### Documentation
+
+- Document best-effort compatibility for older Windows and the Windows 7 SP1 x64 requirement for KB2999226 or a later UCRT update. The v1.2.4 VM check covered launch and main window display.
+
 ## [1.2.4] - 2026-12-10
 
 ### Changed

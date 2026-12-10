@@ -12,6 +12,7 @@
 #include <bit>
 #include <cstdint>
 #include <cwchar>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -56,8 +57,9 @@ std::wstring ResolveMcpExePath(bool& outExists)
 
 namespace {
 
-constexpr int kTabCount = 4;
+constexpr int kTabCount = static_cast<int>(HelpTab::Count);
 constexpr UINT_PTR kCopyResetTimerId = 101;
+constexpr const wchar_t* kCodeViewportClass = L"NeoSnifferHelpCodeViewport";
 
 struct HelpPalette
 {
@@ -287,6 +289,16 @@ struct InteractiveHit
     std::wstring payload;
 };
 
+struct CodeEdit
+{
+    HWND viewport = nullptr;
+    HWND window = nullptr;
+    RECT rect{};
+    HFONT font = nullptr;
+    std::wstring text;
+    bool textChanged = false;
+};
+
 struct HelpState
 {
     HWND hwnd = nullptr;
@@ -328,6 +340,8 @@ struct HelpState
     bool closed = false;
 
     std::vector<InteractiveHit> hits;
+    CodeEdit codeEdits[2]{};
+    int codeEditCount = 0;
 
     int S(int px) const { return MulDiv(px, dpi, 96); }
     int NavW() const { return S(160); }
@@ -393,16 +407,16 @@ struct HelpState
 
 const wchar_t* TabLabel(int idx, bool en)
 {
-    static const wchar_t* kZh[kTabCount] = { L"快速上手", L"过滤与标签", L"MCP 接入 AI", L"命令行与快照" };
-    static const wchar_t* kEn[kTabCount] = { L"Quick Start", L"Filter & Tags", L"MCP for AI", L"CLI & Snapshots" };
+    static const wchar_t* kZh[kTabCount] = { L"快速上手", L"过滤与标签", L"MCP 接入 AI", L"命令行", L"导出与快照" };
+    static const wchar_t* kEn[kTabCount] = { L"Quick Start", L"Filter & Tags", L"MCP for AI", L"Command Line", L"Export & Snapshots" };
     if (idx < 0 || idx >= kTabCount) return L"";
     return en ? kEn[idx] : kZh[idx];
 }
 
 const wchar_t* TabHeading(int idx, bool en)
 {
-    static const wchar_t* kZh[kTabCount] = { L"快速上手与快捷键", L"过滤器语法与颜色标签", L"MCP 接入 AI Agent", L"命令行自动化与快照格式" };
-    static const wchar_t* kEn[kTabCount] = { L"Quick Start & Shortcuts", L"Filter DSL & Color Tags", L"MCP Server for AI Agents", L"Command Line & Snapshots" };
+    static const wchar_t* kZh[kTabCount] = { L"快速上手与快捷键", L"过滤器语法与颜色标签", L"MCP 接入 AI Agent", L"命令行自动化", L"导出与快照" };
+    static const wchar_t* kEn[kTabCount] = { L"Quick Start & Shortcuts", L"Filter DSL & Color Tags", L"MCP Server for AI Agents", L"Command Line", L"Export & Snapshots" };
     if (idx < 0 || idx >= kTabCount) return L"";
     return en ? kEn[idx] : kZh[idx];
 }
@@ -435,6 +449,66 @@ void DrawButton(HDC dc, const HelpState& st, const RECT& r, const std::wstring& 
     DrawTextBox(dc, st.fonts.small, fg, label, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
+LRESULT CALLBACK CodeViewportProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT)
+        return SendMessageW(GetParent(hwnd), msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void PositionChild(HWND window, HWND parent, const RECT& rect)
+{
+    RECT actual{};
+    GetWindowRect(window, &actual);
+    MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&actual), 2);
+    if (!EqualRect(&actual, &rect))
+        SetWindowPos(window, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                     SWP_NOACTIVATE | SWP_NOZORDER);
+}
+
+void UpdateCodeEdits(HelpState& st)
+{
+    for (int i = 0; i < static_cast<int>(_countof(st.codeEdits)); ++i)
+    {
+        auto& edit = st.codeEdits[i];
+        RECT visible{};
+        if (i >= st.codeEditCount || !IntersectRect(&visible, &edit.rect, &st.bodyRc))
+        {
+            if (edit.viewport && IsWindowVisible(edit.viewport)) ShowWindow(edit.viewport, SW_HIDE);
+            continue;
+        }
+
+        if (!edit.viewport)
+            edit.viewport = CreateWindowExW(WS_EX_CONTROLPARENT, kCodeViewportClass, nullptr,
+                WS_CHILD | WS_CLIPCHILDREN,
+                0, 0, 0, 0, st.hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!edit.viewport) continue;
+        if (!edit.window)
+        {
+            edit.window = CreateWindowExW(0, L"EDIT", nullptr,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_NOHIDESEL,
+                0, 0, 0, 0, edit.viewport, nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (!edit.window) continue;
+        }
+        if (edit.textChanged)
+        {
+            SetWindowTextW(edit.window, edit.text.c_str());
+            edit.textChanged = false;
+        }
+        if (reinterpret_cast<HFONT>(SendMessageW(edit.window, WM_GETFONT, 0, 0)) != edit.font)
+        {
+            SendMessageW(edit.window, WM_SETFONT, reinterpret_cast<WPARAM>(edit.font), TRUE);
+            SendMessageW(edit.window, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+        }
+        // Clip through the edit's parent so a scrolled preview never draws over the footer or title.
+        RECT relative = edit.rect;
+        OffsetRect(&relative, -visible.left, -visible.top);
+        PositionChild(edit.window, edit.viewport, relative);
+        PositionChild(edit.viewport, st.hwnd, visible);
+        if (!IsWindowVisible(edit.viewport)) ShowWindow(edit.viewport, SW_SHOWNOACTIVATE);
+    }
+}
+
 // Unified layout + render pass for the scrollable body pane (when doDraw == false, only computes contentH).
 int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
 {
@@ -449,7 +523,11 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
     const int yStart = y;
     int nextHitId = 1;
 
-    if (doDraw) st.hits.clear();
+    if (doDraw)
+    {
+        st.hits.clear();
+        st.codeEditCount = 0;
+    }
 
     auto drawHeading = [&](const std::wstring& text)
     {
@@ -470,6 +548,40 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
         if (doDraw)
             DrawTextBox(dc, st.fonts.ui, col, text, RECT{ innerL, y, innerR, y + h }, DT_LEFT | DT_TOP | DT_WORDBREAK);
         y += h + st.S(8);
+    };
+
+    struct Shortcut { const wchar_t* keys; const wchar_t* zh; const wchar_t* en; };
+    auto drawShortcuts = [&](int left, int right, const std::wstring& title,
+                             std::initializer_list<Shortcut> shortcuts)
+    {
+        int rowY = y;
+        const int headingH = st.S(25);
+        if (doDraw)
+            DrawTextBox(dc, st.fonts.heading, p.text, title, { left, rowY, right, rowY + headingH },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        rowY += headingH;
+        for (const auto& item : shortcuts)
+        {
+            const std::wstring action = en ? item.en : item.zh;
+            const int chipW = MeasureTextW(dc, st.fonts.small, item.keys) + st.S(12);
+            const int actionR = right - chipW - st.S(8);
+            const int actionH = MeasureWrappedHeight(dc, st.fonts.ui, action, actionR - left);
+            const int rowH = std::max(st.S(27), actionH + st.S(8));
+            if (doDraw)
+            {
+                int actionY = rowY + (rowH - actionH) / 2;
+                DrawTextBox(dc, st.fonts.ui, p.text, action,
+                            { left, actionY, actionR, actionY + actionH }, DT_LEFT | DT_TOP | DT_WORDBREAK);
+                const int chipY = rowY + (rowH - st.S(20)) / 2;
+                const RECT chip{ right - chipW, chipY, right, chipY + st.S(20) };
+                FillRectFast(dc, chip, p.panelAlt);
+                FrameRectFast(dc, chip, p.border);
+                DrawTextBox(dc, st.fonts.small, p.text, item.keys, chip, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                FillRectFast(dc, { left, rowY + rowH - 1, right, rowY + rowH }, p.border);
+            }
+            rowY += rowH;
+        }
+        return rowY;
     };
 
     auto drawKvRow = [&](const std::wstring& key, const std::wstring& desc, bool monoKey = true, bool pathDesc = false)
@@ -573,9 +685,19 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
             RECT codeRc{ cardRc.left + cardPad, curY, cardRc.right - cardPad, curY + codeBoxH };
             FillRectFast(dc, codeRc, p.codeBg);
             FrameRectFast(dc, codeRc, p.border);
-            DrawTextBox(dc, bf, p.text, bodyText,
-                        RECT{ codeRc.left + boxPad, codeRc.top + boxPad, codeRc.right - boxPad, codeRc.bottom - boxPad },
-                        DT_LEFT | DT_TOP | DT_WORDBREAK);
+            const RECT textRc{ codeRc.left + boxPad, codeRc.top + boxPad, codeRc.right - boxPad, codeRc.bottom - boxPad };
+            if (st.codeEditCount < static_cast<int>(_countof(st.codeEdits)))
+            {
+                auto& edit = st.codeEdits[st.codeEditCount++];
+                edit.rect = textRc;
+                edit.font = bf;
+                if (edit.text != bodyText)
+                {
+                    edit.text = bodyText;
+                    edit.textChanged = true;
+                }
+            }
+            DrawTextBox(dc, bf, p.text, bodyText, textRc, DT_LEFT | DT_TOP | DT_WORDBREAK);
         }
         y += cardH + st.S(12);
     };
@@ -584,51 +706,73 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
     {
         case HelpTab::QuickStart:
         {
-            drawHeading(en ? L"Navigation & Interaction" : L"视图导航与鼠标交互");
-            drawKvRow(en ? L"Double-click / Enter" : L"双击 / Enter",
-                      en ? L"Drill into the selected folder tile" : L"进入选中的文件夹视图", false);
-            drawKvRow(en ? L"Double-click a file" : L"双击文件",
-                      en ? L"Open a file from a live scan. Programs and scripts ask first." : L"打开实时扫描中的文件。程序和脚本需先确认。", false);
-            drawKvRow(en ? L"Backspace / Side buttons" : L"Backspace / 鼠标侧键",
-                      en ? L"Navigate Back / Forward (Shift+Backspace or Alt+Left/Right)" : L"后退 / 前进（Shift+Backspace 或 Alt+左右方向键）", false);
-            drawKvRow(en ? L"Alt+Up / Ctrl+Home" : L"Alt+Up / Ctrl+Home",
-                      en ? L"Go up one level or jump back to the scan root" : L"返回上一级目录或直接回到扫描根目录", false);
-            drawKvRow(en ? L"Right-click tile" : L"右键区块",
-                      en ? L"Open native Windows Explorer context menu" : L"弹出系统原生资源管理器右键菜单", false);
-            drawKvRow(en ? L"Drag & Drop" : L"直接拖放",
-                      en ? L"Drop any folder or .ssx / .sns / .du snapshot onto the window" : L"将文件夹或 .ssx / .sns / .du 快照拖入窗口直接打开", false);
-            drawKvRow(en ? L"Middle-click / Ctrl+W" : L"中键标签 / Ctrl+W",
-                      en ? L"Close tab without switching the active view" : L"快速关闭标签页（中键后台标签不打断当前视图）", false);
-
-            drawHeading(en ? L"Keyboard Shortcuts" : L"常用快捷键");
-            drawKvRow(L"Ctrl+N / Ctrl+O", en ? L"New Start tab / Browse folder to scan" : L"新建开始页 / 浏览文件夹并扫描");
-            drawKvRow(L"Ctrl+L",          en ? L"Toggle filter bar (Enter applies, Esc returns focus)" : L"显示或隐藏过滤栏（Enter 应用，Esc 返回画布）");
-            drawKvRow(L"Ctrl++ / Ctrl+-", en ? L"Increase or decrease treemap detail level (1..15)" : L"增减树图细节层级（1..15 级）");
-            drawKvRow(L"Ctrl+T / F / U",  en ? L"Toggle File Classes / Free Space / Unknown Space" : L"切换 文件类着色 / 剩余空间 / 未知空间");
-            drawKvRow(L"Ctrl+1..4 / 0",   en ? L"Tag selected item Red/Yellow/Green/Blue; Ctrl+0 clears all" : L"给选中项打红/黄/绿/蓝标签；Ctrl+0 清除全部标签");
-            drawKvRow(L"Ctrl+C / Ctrl+,", en ? L"Copy selected path / Open Settings" : L"复制选中项完整路径 / 打开设置窗口");
-            drawKvRow(L"F5 / Esc / F1",   en ? L"Rescan active view / Stop scan / Open Help" : L"刷新重新扫描 / 停止当前扫描 / 打开帮助");
-
+            const int mid = innerL + innerW / 2;
+            const int gutter = st.S(12);
+            int navEnd = drawShortcuts(innerL, mid - gutter, en ? L"Navigation" : L"导航", {
+                { L"Alt + ←", L"后退（也可按 Backspace）", L"Back (also Backspace)" },
+                { L"Alt + →", L"前进", L"Forward" },
+                { L"Alt + ↑", L"返回上一级", L"Go up one folder" },
+                { L"Ctrl + Home", L"回到扫描根目录", L"Go to scan root" },
+                { L"Enter", L"打开选中的驱动器或文件夹", L"Open selected drive or folder" },
+            });
+            int scanEnd = drawShortcuts(mid + gutter, innerR, en ? L"Scans & Tabs" : L"扫描与标签页", {
+                { L"Ctrl + N", L"新建扫描", L"New scan" },
+                { L"Ctrl + O", L"选取文件夹并扫描", L"Browse for a folder" },
+                { L"F5", L"重新扫描", L"Rescan" },
+                { L"Esc", L"停止当前扫描", L"Stop active scan" },
+                { L"Ctrl + W", L"关闭当前标签页", L"Close active tab" },
+                { L"Ctrl + Tab", L"下一个标签页", L"Next tab" },
+                { L"Ctrl + Shift + Tab", L"上一个标签页", L"Previous tab" },
+            });
+            y = std::max(navEnd, scanEnd) + st.S(16);
+            int mapEnd = drawShortcuts(innerL, mid - gutter, en ? L"Treemap" : L"树图", {
+                { L"Ctrl + F", L"打开并聚焦过滤器", L"Focus filter" },
+                { L"Ctrl + +", L"增加细节层级", L"Increase detail" },
+                { L"Ctrl + −", L"减少细节层级", L"Decrease detail" },
+                { L"Ctrl + T", L"切换类型着色", L"Toggle type colors" },
+                { L"Ctrl + Shift + F", L"切换可用空间", L"Toggle free space" },
+                { L"Ctrl + U", L"切换未知空间", L"Toggle unknown space" },
+                { L"Ctrl + 1–4", L"为选中项切换颜色标签", L"Toggle a color tag" },
+                { L"Ctrl + 0", L"清除所有颜色标签", L"Clear all tags" },
+            });
+            int toolsEnd = drawShortcuts(mid + gutter, innerR, en ? L"Tools" : L"工具", {
+                { L"Ctrl + C", L"复制所选路径", L"Copy selected path" },
+                { L"Ctrl + ,", L"打开设置", L"Open Settings" },
+                { L"F1", L"打开帮助", L"Open Help" },
+                { L"F6", L"聚焦设置按钮", L"Focus the Settings button" },
+                { L"Alt + ↓", L"显示工具栏更多命令", L"Open toolbar overflow" },
+            });
+            y = std::max(mapEnd, toolsEnd);
+            drawHeading(en ? L"Mouse & Drag-and-Drop" : L"鼠标与拖放");
+            drawParagraph(en
+                ? L"Double-click to open. Right-click a tile or breadcrumb in a live scan for the Explorer menu. Middle-click a tab to close it. Mouse side buttons go back or forward."
+                : L"双击打开。实时扫描中右键点击区块或路径栏即可打开资源管理器菜单。中键点击可关闭标签页，鼠标侧键用于前进或后退。", p.textMuted);
+            drawParagraph(en
+                ? L"Drop a folder onto the window to scan it, or drop a snapshot to open it."
+                : L"将文件夹拖入窗口即可扫描，拖入快照文件即可打开。", p.textMuted);
             drawHeading(en ? L"Space Accounting Semantics" : L"空间口径说明");
             drawKvRow(en ? L"Allocated (Disk)" : L"磁盘占用",
                       en ? L"Actual cluster/compressed bytes on disk — used for treemap area and sorting" : L"文件实际占用的簇/压缩字节数，决定树图面积与排序", false);
             drawKvRow(en ? L"Logical Size" : L"逻辑大小",
                       en ? L"Uncompressed file content length (shown alongside Disk size)" : L"文件未压缩内容长度（在面包屑与悬浮提示中并列展示）", false);
             drawKvRow(en ? L"Free Space" : L"剩余空间",
-                      en ? L"Available volume capacity (Ctrl+F); excluded from scanned file totals" : L"驱动器可用容量（Ctrl+F 显隐），不计入已扫描文件总计", false);
+                      en ? L"Available volume capacity, excluded from scanned file totals" : L"驱动器可用容量，不计入已扫描文件总计", false);
             drawKvRow(en ? L"Unknown Space" : L"未知空间",
-                      en ? L"System-reserved or protected space not readable without admin rights (Ctrl+U)" : L"系统保留或非管理员无权访问的空间差额（Ctrl+U 显隐）", false);
+                      en ? L"Used volume space the scan could not account for, including reserved or inaccessible space" : L"卷上已使用但扫描未能计入的空间，包括系统保留或无法访问的部分", false);
             break;
         }
         case HelpTab::Filter:
         {
+            drawParagraph(en
+                ? L"Ctrl + F opens the filter, Ctrl + L toggles the bar. Press Enter to apply, or click Clear to reset the filter. Esc returns focus to the treemap."
+                : L"按 Ctrl + F 打开过滤器，按 Ctrl + L 显示或隐藏过滤栏。按 Enter 应用过滤，点「清除」还原结果。按 Esc 返回树图。", p.text);
             drawParagraph(en
                 ? L"Combine multiple conditions with semicolons (AND). Prefix any condition with | to negate (NOT). Wildcards * and ? are supported."
                 : L"多个条件用分号 ; 分隔（逻辑“与”），条件前加 | 表示取反（逻辑“非”），支持通配符 * 和 ?。",
                 p.text);
 
             drawHeading(en ? L"Syntax Reference" : L"过滤语法速查");
-            drawKvRow(L"*.mkv;*.mp4",      en ? L"Match filenames with wildcards (* and ?)" : L"按文件名通配符匹配");
+            drawKvRow(L"*.mkv",            en ? L"Match filenames with wildcards (* and ?)" : L"按文件名通配符匹配");
             drawKvRow(L">100mb  d<16k",    en ? L"By allocated disk size (s>1gb = logical size)" : L"按磁盘占用大小筛选（前缀 s> 表示逻辑大小）");
             drawKvRow(L">30days  c>1month",en ? L"By file age (m = modified, c = created, a = accessed)" : L"按时间年龄筛选（m 修改 / c 创建 / a 访问）");
             drawKvRow(L":red  :tag:all",   en ? L"By color tag (:tag:red+yellow matches either)" : L"按颜色标签筛选（:tag:red+yellow 匹配任一）");
@@ -638,7 +782,7 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
 
             drawHeading(en ? L"Quick Examples (Click to Copy)" : L"实用示例（点击复制）");
             drawCopyExampleRow(L">100mb;>30days",          en ? L"Large files older than 30 days" : L"超过 100 MB 且超过 30 天未修改的大文件");
-            drawCopyExampleRow(L"*.mp4;*.mkv;*.avi",       en ? L"Video files" : L"常见视频文件");
+            drawCopyExampleRow(L"*.mp4",                   en ? L"MP4 video files" : L"MP4 视频文件");
             drawCopyExampleRow(L"|*.exe;|*.dll;\\*temp*",  en ? L"Temp folders excluding executables" : L"排查临时目录（排除 exe 与 dll）");
             drawCopyExampleRow(L":red",                    en ? L"Only items tagged Red (including descendants)" : L"仅查看标红元素（含子项）");
 
@@ -739,20 +883,55 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
             drawKvRow(L"scan \"<path>\"",             en ? L"Open a scan view for the given drive or folder" : L"打开指定驱动器或文件夹的扫描视图");
             drawKvRow(L"load \"<file>\"",             en ? L"Open a saved snapshot (.ssx / .sns / .du)" : L"打开已保存的快照文件（.ssx / .sns / .du）");
             drawKvRow(L"filter \"<expr>\"",           en ? L"Apply a filter to the preceding scan or load" : L"对前一个 scan / load 视图应用过滤条件");
-            drawKvRow(L"export \"<name>\" \"<out>\"", en ? L"Export using a template name (case-sensitive)" : L"按导出模板名导出结果（模板名区分大小写）");
-            drawKvRow(L"autoclose",                   en ? L"Exit automatically once export finishes" : L"导出完成后自动退出程序");
+            drawKvRow(L"export \"<name>\" \"<out>\"", en ? L"Export from the preceding scan or load using its template name and an output path" : L"按模板名称将前一个 scan / load 的结果导出到指定路径");
+            drawKvRow(L"autoclose",                   en ? L"Close automatically after queued scans and exports finish" : L"排队的扫描和导出完成后自动关闭");
             drawKvRow(L"help",                        en ? L"Open this Help dialog" : L"打开本帮助窗口");
+            y += st.S(8);
+            drawParagraph(en
+                ? L"Use the English names Summary, Simple file list, File report, First level, and CSV in every UI language."
+                : L"内置模板始终使用英文名称 Summary、Simple file list、File report、First level 和 CSV。",
+                p.textMuted);
 
-            drawHeading(en ? L"Automation Example" : L"自动化导出示例");
-            drawCopyExampleRow(L"NeoSniffer.exe scan \"C:\\\" filter \">100mb\" export \"Summary\" \"report.txt\" autoclose",
-                               en ? L"Batch export >100 MB summary" : L"静默导出大于 100 MB 的汇总报告");
-
-            drawHeading(en ? L"Snapshot Formats" : L"支持的快照格式");
-            drawKvRow(L".ssx (SSX1)", en ? L"Compact NeoSniffer binary snapshot with full metadata & timestamps" : L"NeoSniffer 紧凑二进制快照，完整保留元数据与时间戳");
-            drawKvRow(L".sns",        en ? L"Legacy SpaceSniffer binary snapshot (read-compatible)" : L"兼容读取原版 SpaceSniffer 二进制快照");
-            drawKvRow(L".du",         en ? L"Portable UTF-8 text snapshot (read & write)" : L"便携 UTF-8 文本格式快照（支持读写）");
+            drawCopyCard(en ? L"Automate a Filtered Report" : L"自动导出筛选报告",
+                         en ? L"Scan C:\\Users and save a summary for items over 100 MB."
+                            : L"扫描 C:\\Users 并保存占用超过 100 MB 的项目汇总。",
+                         en ? L"Copy Command" : L"复制命令",
+                         L"NeoSniffer.exe scan \"C:\\Users\" filter \">100mb\" export \"Summary\" \"report.txt\" autoclose",
+                         false, true);
             break;
         }
+        case HelpTab::Output:
+        {
+            using ss::i18n::T;
+            drawHeading(en ? L"Export a Report" : L"导出报告");
+            drawParagraph(en
+                ? L"Choose Export and pick a template. Reports use the whole scan or snapshot and honor the active filter, even when you are browsing a subfolder."
+                : L"点击「导出…」并选取模板。报告应用当前过滤条件，范围始终从扫描或快照的根目录开始。",
+                p.textMuted);
+            drawKvRow(T(L"export.template.summary"),
+                en ? L"Allocated size, file and folder counts, and the scanned path (.txt)" : L"磁盘占用、文件与目录数量、扫描路径（.txt）", false);
+            drawKvRow(T(L"export.template.files"),
+                en ? L"Allocated size and full path for every file (.txt)" : L"逐个列出文件的磁盘占用和完整路径（.txt）", false);
+            drawKvRow(T(L"export.template.report"),
+                en ? L"File sizes organized by containing folder (.txt)" : L"按目录分组列出文件及其占用（.txt）", false);
+            drawKvRow(T(L"export.template.first"),
+                en ? L"Names and allocated sizes of the root’s immediate children (.txt)" : L"列出根目录下一级项目的名称与磁盘占用（.txt）", false);
+            drawKvRow(T(L"export.template.csv"),
+                en ? L"Path, allocated bytes, logical bytes, and depth for each row (.csv)" : L"每行包含路径、占用字节数、逻辑字节数和深度（.csv）", false);
+
+            drawHeading(en ? L"Save or Open a Snapshot" : L"保存或打开快照");
+            drawParagraph(en
+                ? L"Choose Snapshot to save the entire scan before filtering. Open a snapshot from Start or by dropping it onto the window to browse the saved result."
+                : L"点击「快照」保存过滤前的完整扫描结果。在开始页打开快照，或将快照文件拖入窗口，即可浏览保存的结果。",
+                p.textMuted);
+            drawHeading(en ? L"Snapshot Formats" : L"支持的快照格式");
+            drawKvRow(L".ssx", en ? L"NeoSniffer format. Saves the folder hierarchy, both sizes, and timestamps." : L"NeoSniffer 格式。支持读写，保留目录结构、占用、逻辑大小和时间戳。");
+            drawKvRow(L".du",  en ? L"Readable UTF-8 text. Reads and writes one size per item (allocated bytes)." : L"可阅读的 UTF-8 文本。支持读写，每项仅保存磁盘占用。");
+            drawKvRow(L".sns", en ? L"Legacy SpaceSniffer format. Open for browsing." : L"旧版 SpaceSniffer 格式。支持打开浏览。");
+            break;
+        }
+        case HelpTab::Count:
+            break;
 
     }
 
@@ -784,9 +963,15 @@ void PaintHelpDialog(HWND hwnd, HelpState& st)
     }
     HGDIOBJ oldBmp = SelectObject(mem, bmp);
 
-    // Measure content height first so scrollbar state is always exact
+    // Remeasure wrapped text if the first pass changes the available width.
+    const bool hadScrollbar = st.hasScrollbar;
     st.contentH = RenderTabContent(mem, st, false);
     st.UpdateScrollbarRects();
+    if (st.hasScrollbar != hadScrollbar)
+    {
+        st.contentH = RenderTabContent(mem, st, false);
+        st.UpdateScrollbarRects();
+    }
 
     const auto& p = st.pal;
     FillRectFast(mem, st.clientRc, p.bg);
@@ -848,6 +1033,7 @@ void PaintHelpDialog(HWND hwnd, HelpState& st)
     DeleteObject(bmp);
     DeleteDC(mem);
     EndPaint(hwnd, &ps);
+    UpdateCodeEdits(st);
 }
 
 LRESULT CALLBACK HelpDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -874,6 +1060,15 @@ LRESULT CALLBACK HelpDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_PAINT:
             PaintHelpDialog(hwnd, *st);
             return 0;
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLOREDIT:
+        {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            SetTextColor(dc, st->pal.text);
+            SetBkColor(dc, st->pal.codeBg);
+            SetDCBrushColor(dc, st->pal.codeBg);
+            return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+        }
         case WM_TIMER:
             if (wp == kCopyResetTimerId)
             {
@@ -1113,6 +1308,15 @@ void ShowHelpDialog(HWND owner, HelpTab initialTab, int dpi, bool darkMode)
         wc.lpszClassName = kClassName;
         if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
     }
+    if (!GetClassInfoExW(hInst, kCodeViewportClass, &existing))
+    {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = CodeViewportProc;
+        wc.hInstance = hInst;
+        wc.lpszClassName = kCodeViewportClass;
+        RegisterClassExW(&wc);
+    }
 
     HelpState st{};
     st.dpi = (dpi > 0) ? dpi : 96;
@@ -1173,10 +1377,21 @@ void ShowHelpDialog(HWND owner, HelpTab initialTab, int dpi, bool darkMode)
         BOOL r = GetMessageW(&msg, nullptr, 0, 0);
         if (r == 0) { gotQuit = true; quitCode = msg.wParam; break; }
         if (r < 0) break;
-        if (msg.hwnd == dlg && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE)
+        const bool inEdit = IsChild(dlg, msg.hwnd) != FALSE;
+        if (inEdit && msg.message == WM_MOUSEWHEEL) msg.hwnd = dlg;
+        if ((msg.hwnd == dlg || inEdit) && msg.message == WM_KEYDOWN)
         {
-            st.closed = true;
-            continue;
+            if (msg.wParam == VK_ESCAPE)
+            {
+                st.closed = true;
+                continue;
+            }
+            if (inEdit && msg.wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000))
+            {
+                SendMessageW(msg.hwnd, EM_SETSEL, 0, -1);
+                continue;
+            }
+            if (msg.wParam == VK_TAB && IsDialogMessageW(dlg, &msg)) continue;
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);

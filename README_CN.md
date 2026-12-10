@@ -1,114 +1,76 @@
 # NeoSniffer
 
-[English](README.md) | **简体中文**
+[English](README.md) · **简体中文**
+<!-- 正式网址确认后在此加入官网链接。 -->
 
-极致轻量原生 Win32 磁盘空间分析工具，拥有清爽、丝滑的矩形树图、Per-Monitor V2 高 DPI、
-深浅色主题、NTFS `$MFT` 直读，以及独立的只读 MCP 服务。
+一款受 SpaceSniffer 启发的 Windows 原生磁盘空间分析工具。用可缩放的矩形树图看清磁盘空间都用在哪儿。主程序不到 1 MB，解压即可运行，采用 [MIT 许可证](LICENSE)开源。
 
-[下载 NeoSniffer](https://github.com/yssite/neosniffer/releases/latest)
+**[下载最新 Windows 版（x64 / ARM64）](https://github.com/yssite/neosniffer/releases/latest)**
 
-![NeoSniffer 的浅色和深色矩形图](docs/screenshot-zh.webp)
+![NeoSniffer 在深浅色主题下的矩形树图](docs/screenshot-zh.webp)
 
-*浅色和深色主题，使用演示数据。*
+*深浅色主题，使用演示快照。*
 
-## 特性
+## 功能
 
-| 特性 | 说明 |
-|---|---|
-| 便携轻量 | **小于 1 MB 的单个独立 exe**，静态链接、免安装、无运行库、无第三方 DLL，仅调用 Windows 系统 DLL |
-| 高 DPI | Per-Monitor V2 高 DPI 缩放，覆盖主窗口、视图及设置 / 日志 / 帮助窗口 |
-| 系统 / 深色 / 浅色主题 | 默认跟随 Windows 系统主题；WP 风格硬朗直角风格 UI 设计 |
-| 双扫描引擎 | 管理员权限下支持 NTFS `$MFT` 高效直读，无权限或非 NTFS 时自动回退到并行目录枚举 |
-| 嵌套矩形树图 | 丝滑的非线性动画，支持硬件加速的设备默认使用 Direct2D + DirectWrite 与垂直同步，支持自动或手动回退到 GDI |
-| 过滤器 DSL | 分号分隔的“与”条件与 `\|` 取反，例如 `*.iso;>1gb;>2weeks;:red` |
-| 导出模板 | 内置模板（`Summary`、`Simple file list`、`File report`、`First level`、`CSV`），支持 `{script}`、`if` 与 `leftpad`/`rightpad` |
-| 快照 | `.ssx`（自有读写）、`.du`（文本读写）、`.sns`（兼容 SpaceSniffer，只读） |
-| 检查更新 | 在「设置 → 关于」手动检查 GitHub 最新稳定版，有适合当前程序架构的新版便携包时打开发布页 |
-| 系统右键菜单 | 在实时扫描视图的路径栏右键点击任意目录段，打开该目录的 Windows 系统菜单 |
-| 中英双语 | 简体中文 / 英文，默认跟随 Windows 系统界面语言 |
-| 资源管理器集成 | 可选的用户级（`HKCU`）右键菜单「使用 NeoSniffer 分析占用」，覆盖文件夹、目录空白处与驱动器。在常规设置中选择「强制取消注册」，可一并移除旧版留下的菜单项。 |
-| 诊断日志 | 有新的警告或错误时标记「日志」按钮，并记录扫描回退原因和未能完整枚举的目录 |
-| MCP 服务 | 独立进程 `NeoSniffer.Mcp.exe`，通过 stdio JSON-RPC 2.0 提供 11 个只读分析工具 |
+- 在 Direct2D 矩形树图中逐层查看目录，也可回退到 GDI。界面按显示器 DPI 缩放，支持多标签页。右键点击树图或路径栏即可打开 Windows 系统菜单。
+- 管理员权限下可直读 NTFS `$MFT`。普通权限和其他文件系统使用并行目录枚举。
+- 按名称、大小、时间或标签筛选。后台保存 `.ssx` 和 `.du` 快照，或导出报告和 CSV。支持打开旧版 `.sns` 文件。
 
-## 环境要求
+## 快速上手
 
-- Windows 7 / 8.x / 10 / 11（x64 或 ARM64）
-- 从源码编译需要 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) 20.x（`clang++` + `windres`/`llvm-rc`）
+1. 解压后运行 `NeoSniffer.exe`。大多数 Intel 或 AMD 电脑选 **x64**，搭载 Arm 处理器的 Windows 电脑选 **ARM64**。
+2. 选择驱动器，按 `Ctrl+O` 浏览文件夹，也可以把文件夹或快照拖进窗口。
+3. 双击文件夹放大查看，按 `Alt+←` 或 `Backspace` 返回、`Ctrl+F` 筛选、`F5` 重新扫描以纳入新增文件。已确认的删除会即时反映在树图中。
 
-## 编译
+试试 `*.iso;>1gb`，找出磁盘占用超过 1 GiB 的 ISO 文件。也可以在解压目录中打开终端，从命令行直接扫描。
 
 ```powershell
-# x64
-powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64
-
-# Windows on ARM（在 x64 主机上交叉编译）
-powershell -ExecutionPolicy Bypass -File build.ps1 -Target arm64
-
-# 编译、运行单元测试并打包便携发布 zip
-powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Test -Package
+.\NeoSniffer.exe scan D:\
 ```
 
-输出产物：`out\NeoSniffer.exe`、`out\NeoSniffer.Mcp.exe`。完整构建与测试说明见 [docs/TESTING.md](docs/TESTING.md)。
+按 `F1` 查看快捷键、导出和快照格式以及命令行示例。可在 **设置 → 常规** 导入、导出便携配置文件，或恢复默认配置。
 
-## 使用
+支持 Windows 10 和 11。Windows 7 SP1 x64 需要 UCRT（[KB2999226](https://support.microsoft.com/en-us/servicing/os/windows/2020/04/update-for-universal-c-runtime-in-windows) 或包含 UCRT 的后续更新），目前只验证了基本启动。详见 [Windows 兼容性测试](docs/TESTING.md#legacy-windows-vm-checklist)。
 
-- 双击 `NeoSniffer.exe` 后选择驱动器、点击**浏览文件夹…**（`Ctrl+O`），或将文件夹、`.ssx` / `.sns` / `.du` 快照拖入窗口。要扫描映射的网络驱动器，请以普通权限运行。
-- 双击目录方块或选中目录后按 `Enter` 下钻。按 `Backspace`、`Alt+Left` 或鼠标后退键返回上一层。按 `Ctrl+L` 打开过滤栏。
-- 双击实时扫描结果中的文件方块，使用 Windows 关联的应用打开。打开可执行文件、脚本或快捷方式前需要确认。
-- 实时扫描会同步已确认的删除和过滤结果。要纳入新文件或刷新漏掉的变更，按 `F5`。
-- **设置 → 关于 → 打开文件**会用 Windows 为 XML 设置的默认应用打开配置。编辑保存后，重启 NeoSniffer 即可载入。
-- 打开 **设置 → 树图 → 高级 → 矩形图渲染（重启生效）**（`Ctrl+,`），可在 Direct2D 和 GDI 之间切换，下次启动生效。
+普通扫描无需管理员权限，直读 NTFS 时需要提权。发布的 EXE 未签名，可能触发 SmartScreen 提示。ZIP 校验值见 [GitHub Releases](https://github.com/yssite/neosniffer/releases/latest)。
 
-命令行：
+## MCP
 
-```powershell
-NeoSniffer.exe scan D:\
-NeoSniffer.exe scan D:\ scan E:\
-NeoSniffer.exe load snapshot.ssx filter "*.iso;>1gb"
-NeoSniffer.exe scan D:\ export "Summary" "report.txt" autoclose
-```
+每个 ZIP 附带可选的本地 MCP 服务 `NeoSniffer.Mcp.exe`。它通过本地标准输入和输出提供磁盘占用查询、大文件查找和报告生成等只读工具，无法写入或删除文件。
 
-## MCP 服务
-
-`NeoSniffer.Mcp.exe` 通过本地 stdio 提供 JSON-RPC 2.0 服务，所有工具均为只读，不会修改或删除文件。
-提供 11 个工具：`scan`、`list_children`、`largest_files`、`largest_folders`、
-`search`、`tree`、`file_types`、`duplicates`、`cleanup_candidates`、`volume_info`、`export_report`。
-
-- `export_report` 通过 stdio 返回带长度上限的报告文本及 `truncated` 截断标记（文件导出请使用桌面应用或命令行）。
-- `duplicates` 和 `cleanup_candidates` 为启发式候选结果，仅供人工核对。
-- 扫描统计仅计入已发现的文件；卷的总容量、已用空间与可用空间另行报告。
+在主程序中打开 **帮助 → MCP 接入 AI**，可复制已经填好本机路径的配置。使用 JSON 配置的客户端也可参考下例。
 
 ```json
 {
   "mcpServers": {
     "neosniffer": {
-      "command": "<path-to-neosniffer>\\NeoSniffer.Mcp.exe",
+      "command": "C:\\Tools\\NeoSniffer\\NeoSniffer.Mcp.exe",
       "args": []
     }
   }
 }
 ```
 
-- 提示：在 NeoSniffer 中点击工具栏右侧 **帮助 → MCP 接入 AI**，即可一键复制自动填入本机 `NeoSniffer.Mcp.exe` 路径的 AI Agent 提示词或标准 JSON 配置。
+[MCP 接入、工具与限制](docs/MCP.md)
 
-完整工具参数、限制与缓存行为见 [docs/MCP.md](docs/MCP.md)。
+## 从源码构建
 
-## 已知限制
+安装 [llvm-mingw 20.x](https://github.com/mstorsjo/llvm-mingw/releases)，将其 `bin` 目录加入 `PATH`，然后在仓库根目录运行。
 
-- 启动时取消 UAC 提权，程序会以普通权限继续运行并使用目录枚举。
-- 测试使用合成 MFT 记录和隔离的 NTFS 临时目录，覆盖硬链接、驻留数据、稀疏文件和命名流。原始卷测试需要管理员权限。原生 4Kn、特殊 UNC 路径与混合 DPI 切换仍依赖实机验证。
-- 旧版 `.sns` 快照不包含显式父节点 ID，目录层级按聚合大小推断，相邻目录聚合大小相同时可能存在歧义。
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64
+powershell -ExecutionPolicy Bypass -File build.ps1 -Target arm64
+```
+
+主程序和 MCP 服务的 x64 文件位于 `out\`，ARM64 文件位于 `out\arm64\`。测试与打包命令见[构建与测试](docs/TESTING.md)。
 
 ## 文档
 
-- [架构说明](docs/ARCHITECTURE.md) · [产品与交互设计](docs/DESIGN.md) · [格式与命令行规范](docs/FORMATS.md) · [MCP 协议说明](docs/MCP.md) · [构建与测试](docs/TESTING.md)
-- [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [变更日志](CHANGELOG.md)
+[格式与命令行](docs/FORMATS.md) · [架构](docs/ARCHITECTURE.md) · [产品与交互设计](docs/DESIGN.md) · [变更日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 
-## 免责声明
+主程序没有遥测，只在用户通过「设置 → 关于」手动检查更新时访问 GitHub。
 
-NeoSniffer 是**非官方、独立重新实现**，不含 Umberto Uderzo 原作 SpaceSniffer 的任何代码，
-与原作者无隶属或背书关系；仅为实现互操作性而读取其快照与配置格式。
+NeoSniffer 受 Umberto Uderzo 的 SpaceSniffer 启发，独立实现，并兼容读取其快照与配置文件。
 
-## 许可证
-
-MIT，见 [LICENSE](LICENSE)。
+开发中使用了 AI 编程工具，改动由维护者审查和测试。

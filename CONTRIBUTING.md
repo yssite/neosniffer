@@ -12,7 +12,9 @@ NeoSniffer/
 │   ├── core_scan.cpp           # Parallel FindFirstFileExW + direct NTFS $MFT reader
 │   ├── core_features.cpp       # Config XML, filter DSL, export templates, snapshots (.ssx/.sns/.du)
 │   ├── ui_treemap.h/.cpp       # Treemap layout, Direct2D/DirectWrite + GDI fallback, zoom animation, tooltips
-│   ├── ui_config.h/.cpp        # Custom Settings dialog (GDI + GDI+) and shell integration interface
+│   ├── ui_live.h/.cpp          # Live directory notification and verification worker for GUI scans
+│   ├── ui_config.h/.cpp        # Custom Settings dialog (pure GDI + msimg32, zero GDI+) and shell integration interface
+│   ├── ui_help.h/.cpp          # Tabbed Help & MCP setup guide dialog (pure GDI)
 │   ├── i18n.h/.cpp             # Simplified Chinese / English localization table
 │   └── mcp_main.cpp            # NeoSniffer.Mcp.exe standalone read-only stdio JSON-RPC 2.0 server
 ├── test/                       # Automated verification
@@ -48,7 +50,7 @@ See [AGENTS.md](AGENTS.md) for full product and engineering principles. Key code
 
 - **Language & Compiler:** C++20 with `clang++` (`-std=c++20 -O2 -municode -static -Wall -Wextra`).
 - **Zero External Runtime Dependencies:** Use Windows system DLLs only (including Direct2D and DirectWrite for hardware treemap rendering, while preserving the GDI fallback).
-- **Executable Budget:** Keep `NeoSniffer.exe` portable and under 2 MB.
+- **Executable Budget:** Keep `NeoSniffer.exe` portable and under 1 MB.
 - **Unicode & Encoding:** Keep source files UTF-8 and use `wchar_t` / `L"..."` Win32 Unicode APIs (`*W`).
 - **Resource Safety:** Pair all Win32/GDI/COM handles (`HDC`, `HBITMAP`, `HFONT`, `HPEN`, `HBRUSH`, `HANDLE`, `HKEY`, Direct2D/DirectWrite interfaces) with RAII wrappers or guaranteed cleanup paths.
 - **Safety & Simplicity:** Avoid `goto` and `std::regex`; bound all recursion depths and untrusted buffer sizes.

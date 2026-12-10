@@ -8,7 +8,7 @@ NeoSniffer compiles into two independent, statically linked native Windows execu
 
 | Binary | Subsystem | Sources | System Libraries | Role |
 |---|---|---|---|---|
-| `out/NeoSniffer.exe` | `windows` | `main.cpp`, `core_scan.cpp`, `core_features.cpp`, `ui_treemap.cpp`, `ui_live.cpp`, `ui_config.cpp`, `ui_help.cpp`, `i18n.cpp`, `app.rc` | Win32, ComCtl32, DWM, Shell32, OLE, UxTheme, Advapi32, Msimg32, ComDlg32, UUID, Direct2D (`d2d1`), DirectWrite (`dwrite`) | Portable single-file desktop disk-space analyzer |
+| `out/NeoSniffer.exe` | `windows` | `main.cpp`, `core_scan.cpp`, `core_features.cpp`, `ui_treemap.cpp`, `ui_live.cpp`, `ui_config.cpp`, `ui_help.cpp`, `ui_commands.cpp`, `ui_shell.cpp`, `i18n.cpp`, `app.rc` | Win32, ComCtl32, DWM, Shell32, OLE, UxTheme, Advapi32, Msimg32, ComDlg32, UUID, Direct2D (`d2d1`), DirectWrite (`dwrite`), WinHTTP (`winhttp`) | Portable single-file desktop disk-space analyzer |
 | `out/NeoSniffer.Mcp.exe` | `console` | `core_scan.cpp`, `core_features.cpp`, `mcp_main.cpp` | `advapi32` (plus standard Win32 kernel) | Standalone read-only stdio JSON-RPC 2.0 MCP server |
 
 GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_features.cpp`). Neither links against the other's presentation or transport code.
@@ -21,11 +21,13 @@ GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_featu
 | `src/core_scan.cpp` | Volume queries (`QueryVolume`), `\\?\` extended-length/UNC path normalization (`ToLongPath`), iterative tree aggregation (`Tree::Aggregate`), parallel directory scanner (`ScanFast`), direct NTFS `$MFT` reader (`ScanMftEx`), and `SS_TEST_HOOKS` unit-test exports |
 | `src/core_features.cpp` | XML configuration load/atomic save (`AppConfig`), Filter DSL parser/evaluator and filtered tree projection (`FilterExpr`, `ProjectFilter`), Export Template DSL parser/renderer (`ExportPreview`, `ExportRun`), and snapshot serialization/deserialization (`.ssx`, `.sns`, `.du`) |
 | `src/ui_treemap.h`, `src/ui_treemap.cpp` | Squarified nested container layout (`LayoutTreemap`), geometry-matched hit testing (`HitTestTreemap`), Direct2D + DirectWrite hardware renderer with V-Sync (`TreemapRenderer`), GDI double-buffered fallback (`DrawTreemapFrame`), per-view zoom animation (`TreemapAnim*`), and custom treemap tooltips |
-| `src/ui_config.h`, `src/ui_config.cpp` | Custom-drawn modal Settings dialog (`NeoSnifferConfigDialogCompact`, pure GDI + `AlphaBlend` SSAA checkmarks, zero GDI+ dependency), File Classes inline table editor, live theme/language preview, and `WM_DPICHANGED` handling; also declares the Explorer shell integration interface |
-| `src/ui_help.h`, `src/ui_help.cpp` | Custom-drawn four-tab Help dialog (`NeoSnifferHelpDialog`, pure GDI), local MCP detection, copyable setup prompt and JSON configuration, and filter/CLI examples |
+| `src/ui_config.h`, `src/ui_config.cpp` | Custom-drawn modal Settings dialog (`NeoSnifferConfigDialogCompact`, GDI and `AlphaBlend`), File Classes inline table editor, portable configuration transfer, live theme and language preview, and DPI handling |
+| `src/ui_help.h`, `src/ui_help.cpp` | Five-tab Help dialog with keyboard shortcuts, filter and export references, and selectable CLI and MCP examples |
+| `src/ui_commands.h`, `src/ui_commands.cpp` | Shared workspace command IDs and keyboard mapping for the main window, scan views, and filter edit |
+| `src/ui_shell.h`, `src/ui_shell.cpp` | Per-user Explorer context menu registration and status |
 | `src/ui_live.h`, `src/ui_live.cpp` | Live directory notification and verification worker for GUI scans |
 | `src/i18n.h`, `src/i18n.cpp` | Static bilingual localization table (`zh` / `en`) with system UI language detection (`auto`) and non-empty English fallback |
-| `src/main.cpp` | Win32 shell with toolbar and Settings gear, tabs, status, popup menus, Start page, scan and snapshot views, background job orchestration, keyboard/mouse/drag-drop handling, Explorer shell integration, Log, and CLI |
+| `src/main.cpp` | Win32 shell with toolbar, tabs, status, popup menus, Start page, scan and snapshot views, background job orchestration, native context menus, Log, and CLI |
 | `src/mcp_main.cpp` | Self-contained JSON parser/serializer, bounded stdio line reader, 2-entry LRU scan cache, and 11 read-only MCP tool handlers |
 | `app.rc`, `src/app.ico` | Embedded application icon and `VS_VERSION_INFO` metadata |
 | `build.ps1` | Builds x64 and ARM64 targets (`NeoSniffer.exe`, `NeoSniffer.Mcp.exe`) and optional unit test binary (`mfttest.exe`) |
@@ -91,13 +93,13 @@ flowchart LR
 - Closing a busy tab or exiting the application calls `RetireScanJob()`, which sets `cancelRequested` and moves the `ScanJob` into `g_closedJobs` so destroying a view never blocks the UI thread. `MainProc` timer ID `9` (400 ms) reaps completed retired jobs; process shutdown drains any remaining jobs after windows close.
 - A live scan tab watches the scanned directory recursively via overlapped `ReadDirectoryChangesW`. A worker batches removal notices and verifies missing paths and volume space off the UI thread. The main timer applies verified removals to the source and projected trees. Closing a tab or rescanning signals the old worker without waiting for filesystem I/O. Snapshot tabs and MCP do not attach watches.
 - Canvas zoom animations pace via Direct2D V-Sync (`InvalidateRect` after `EndDraw`) or a 16 ms canvas timer under GDI/occlusion.
-- Filter projection and report export read shared trees on background workers. UI mutations copy a tree if a worker still holds it. Filter replacement, refresh, and tab close cancel obsolete projections. The UI publishes completed results, and command-line export waits for the requested projection and report before auto-close.
-- Snapshot saves (`SaveSnapshot`) run synchronously on the UI thread.
+- Filter projection, report export, and snapshot saves read shared trees on background workers. UI mutations copy a tree if a worker still holds it. Filter replacement, refresh, and tab close cancel obsolete projections. The UI publishes completed results. Report export and snapshot save share a single output slot to prevent concurrent writes from separate output dialogs. Command-line export waits for the requested projection and report before auto-close.
+- Settings imports and exports read or write XML on a worker. Imported settings are published as a draft before OK applies them to the active configuration.
 - The About page's manual update check uses WinHTTP on a worker. It reads the latest release redirect and checks the architecture-specific ZIP with HTTP HEAD. The dialog can close while the request finishes.
 
 ### Explorer Integration and Localization
 
-- Explorer right-click integration is declared in `src/ui_config.h` and implemented in `src/main.cpp` under per-user `HKCU\Software\Classes\{Directory,Directory\Background,Drive}\shell\NeoSniffer`. Writes are idempotent (skipping `SHChangeNotify` when already exact or when no keys were deleted) and roll back partially created keys on failure.
+- Explorer right-click registration and removal live in `src/ui_shell.cpp` under per-user `HKCU\Software\Classes\{Directory,Directory\Background,Drive}\shell\NeoSniffer`. Writes are idempotent (skipping `SHChangeNotify` when already exact or when no keys were deleted) and roll back partially created keys on failure.
 - `ss::i18n` (`src/i18n.cpp`) resolves every user-facing UI string from a static UTF-16 table supporting `auto`, `zh`, and `en`.
 
 ## Standalone MCP Server (`src/mcp_main.cpp`)

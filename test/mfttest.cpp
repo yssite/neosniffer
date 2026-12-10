@@ -106,10 +106,19 @@ static void CheckConfigSave(const std::wstring& prefix)
     auto restored = ss::AppConfig::Default();
     Check(restored.Load(path) && restored.fontSize == 13, "failed replacement preserves the previous configuration");
     Check(restored.levelContrast == 10, "existing configurations keep their saved level contrast");
+    Check(!restored.Load(path, 16) && restored.fontSize == 13,
+          "oversized configuration import is rejected before applying any settings");
+    config.classes.items.clear();
+    Check(config.Save() && restored.Load(path) && restored.classes.items.empty(),
+          "intentionally empty File Types survive a configuration round trip");
     DeleteFileW(path.c_str());
     Check(WriteFixture(path, "<SpaceSnifferConfig><fontSize>16</fontSize>") &&
-          !restored.Load(path) && restored.fontSize == 13,
+          !restored.Load(path) && restored.fontSize == 9,
           "incomplete XML is rejected before applying any settings");
+    DeleteFileW(path.c_str());
+    Check(WriteFixture(path, "<unrelated><!-- <SpaceSnifferConfig><fontSize>16</fontSize></SpaceSnifferConfig> --></unrelated>") &&
+          !restored.Load(path) && restored.fontSize == 9,
+          "a configuration element inside an unrelated document is rejected");
     DeleteFileW(path.c_str());
 }
 
@@ -550,6 +559,7 @@ int wmain()
     {
         const auto classes = ss::FileClasses::Default();
         Check(classes.IndexOf(L"WEBM") == classes.IndexOfName(L"Video/Movies") &&
+              classes.IndexOf(std::wstring_view(L"MXF-extra", 3)) == classes.IndexOfName(L"Video/Movies") &&
               classes.IndexOf(L"HEIC") == classes.IndexOfName(L"Pictures/Images") &&
               classes.IndexOf(L"VHDX") == classes.IndexOfName(L"Archives/Disk images") &&
               classes.IndexOf(L"FLAC") == classes.IndexOfName(L"Audio/Music") &&

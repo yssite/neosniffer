@@ -11,7 +11,7 @@ Prefer meaningful product improvements over feature accumulation.
 - C++20, native Win32, Direct2D and DirectWrite.
 - Preserve the GDI fallback.
 - Support Windows 10/11, x64 and ARM64.
-- Preserve portable, single-file GUI distribution and the sub-2 MB executable target.
+- Preserve portable, single-file GUI distribution and the sub-1 MB executable target.
 - No unnecessary third-party runtime dependencies.
 - Keep GUI and MCP responsibilities separate.
 - Preserve compatibility unless a breaking change is explicitly approved.

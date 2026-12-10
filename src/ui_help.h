@@ -10,6 +10,8 @@ enum class HelpTab
     Filter     = 1,
     Mcp        = 2,
     Cli        = 3,
+    Output     = 4,
+    Count,
 };
 
 bool CopyTextToClipboard(HWND owner, const std::wstring& text);

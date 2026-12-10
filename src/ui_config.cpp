@@ -15,6 +15,7 @@
 // ============================================================================
 
 #include "ui_config.h"
+#include "ui_shell.h"
 #include "ui_help.h"
 #include "i18n.h"
 #include "app_version.h"
@@ -40,6 +41,15 @@
 #include <vector>
 
 namespace ss::ui {
+
+bool QuerySystemDarkMode() {
+    DWORD light = 0, bytes = sizeof(light);
+    return RegGetValueW(HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                        L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &bytes) == ERROR_SUCCESS &&
+           bytes == sizeof(light) && light == 0;
+}
+
 namespace {
 
 // ============================================================================
@@ -53,6 +63,7 @@ constexpr int kClampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? 
 constexpr wchar_t kReleaseRoot[] = L"/yssite/neosniffer/releases";
 constexpr wchar_t kGitHub[] = L"https://github.com";
 constexpr UINT_PTR kUpdateTimer = 1;
+constexpr UINT_PTR kConfigTransferTimer = 2;
 constexpr int kUpdateAction = 3;
 
 enum class UpdateStatus { Failed, Current, NoPackage, Available };
@@ -197,20 +208,6 @@ struct ScopedDC {
     ScopedDC& operator=(const ScopedDC&) = delete;
     operator HDC() const { return handle; }
 };
-
-bool QuerySystemDarkModeLocal() {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                      0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
-        DWORD val = 0, cb = sizeof(val), type = 0;
-        LSTATUS st = RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type,
-                                      reinterpret_cast<BYTE*>(&val), &cb);
-        RegCloseKey(key);
-        if (st == ERROR_SUCCESS && type == REG_DWORD) return val == 0;
-    }
-    return true;
-}
 
 void ApplyTitleBarDarkMode(HWND hwnd, bool dark) {
     if (!hwnd) return;
@@ -520,7 +517,7 @@ struct LayoutMetrics {
     int SegLangItemW() const { return S(84); }
     int SegItemH() const { return S(24); }
 
-    int NavItemH() const { return S(28); }
+    int NavItemH() const { return S(32); }
 
     int FooterBtnW() const { return S(80); }
     int FooterBtnH() const { return S(26); }
@@ -529,6 +526,7 @@ struct LayoutMetrics {
     int ToolbarH() const { return S(32); }
     int ToolBtnW() const { return S(62); }
     int ToolBtnH() const { return S(24); }
+    int RestoreBtnW() const { return S(116); }
     int TableRowH() const { return S(22); }
     int TableHeaderH() const { return S(22); }
     int TableNameColW() const { return S(170); }
@@ -543,6 +541,7 @@ struct TableLayout {
     RECT toolbarRect{};
     RECT btnAddRect{};
     RECT btnDelRect{};
+    RECT btnRestoreRect{};
     RECT hintRect{};
 
     RECT frameRect{};
@@ -630,7 +629,62 @@ enum class RowKind {
     ColorSwatch,
     Segmented,
     ShellCleanup,
+    ConfigActions,
 };
+
+enum class ConfigAction { Import, Export, RestoreDefaults };
+
+constexpr const wchar_t* kConfigActionKeys[] = {
+    L"cfg.file.import", L"cfg.file.export", L"cfg.btn.restore_defaults",
+};
+
+enum class ConfigTransferResult { Failed, Completed, IsActiveConfig };
+
+struct ConfigTransfer {
+    std::atomic<bool> done{false};
+    ConfigAction action = ConfigAction::Import;
+    ConfigTransferResult result = ConfigTransferResult::Failed;
+    ss::AppConfig draft{};
+    std::wstring file;
+    std::wstring activeFile;
+};
+
+bool ReadConfigFileId(const std::wstring& path, BY_HANDLE_FILE_INFORMATION& info) {
+    const auto filePath = ss::ToLongPath(path);
+    HANDLE file = CreateFileW(filePath.c_str(), FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const bool ok = GetFileInformationByHandle(file, &info) != FALSE;
+    CloseHandle(file);
+    return ok;
+}
+
+bool SameConfigFile(const std::wstring& first, const std::wstring& second) {
+    if (CompareStringOrdinal(first.c_str(), -1, second.c_str(), -1, TRUE) == CSTR_EQUAL) return true;
+    BY_HANDLE_FILE_INFORMATION a{}, b{};
+    return ReadConfigFileId(first, a) && ReadConfigFileId(second, b) &&
+           a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
+           a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow;
+}
+
+DWORD WINAPI RunConfigTransfer(void* argument) {
+    std::unique_ptr<std::shared_ptr<ConfigTransfer>> transferHolder(
+        static_cast<std::shared_ptr<ConfigTransfer>*>(argument));
+    auto& transfer = **transferHolder;
+    if (transfer.action == ConfigAction::Import) {
+        constexpr size_t maxImportBytes = 16u * 1024 * 1024;
+        if (transfer.draft.Load(transfer.file, maxImportBytes))
+            transfer.result = ConfigTransferResult::Completed;
+    } else if (SameConfigFile(transfer.activeFile, transfer.file)) {
+        transfer.result = ConfigTransferResult::IsActiveConfig;
+    } else {
+        transfer.draft.path = std::move(transfer.file);
+        if (transfer.draft.Save()) transfer.result = ConfigTransferResult::Completed;
+    }
+    transfer.done.store(true, std::memory_order_release);
+    return 0;
+}
 
 enum class FieldId {
     None,
@@ -681,7 +735,7 @@ struct RowGeometry {
     RECT labelRect{};
     RECT controlRect{};
     RECT valueRect{};
-    // For segmented buttons (2 or 3 segments)
+    // Segments and grouped action buttons share the same rectangle slots.
     RECT segRects[3]{};
     int segCount = 0;
 };
@@ -695,6 +749,7 @@ enum class HitKind {
     FooterCancel,
     TableAdd,
     TableDelete,
+    TableRestoreDefaults,
     TableRow,
     TableSwatch,
     TableScrollThumb,
@@ -703,6 +758,7 @@ enum class HitKind {
     BodyScrollTrack,
     AboutAction,
     ShellCleanup,
+    ConfigAction,
 };
 
 struct HitTarget {
@@ -728,6 +784,8 @@ std::vector<SettingRow> BuildRowsForTab(TabId tab) {
                 {RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.integration")},
                 {RowKind::Checkbox, FieldId::ShellIntegration, T(L"cfg.shell_integration")},
                 {RowKind::ShellCleanup, FieldId::None, T(L"cfg.shell_cleanup")},
+                {RowKind::GroupHeader, FieldId::None, T(L"about.config_path")},
+                {RowKind::ConfigActions},
             };
             break;
         case TabId::Scanning:
@@ -896,6 +954,7 @@ struct DialogState {
     bool mcpPresent = false;
     int copiedAboutAction = -1;
     std::shared_ptr<UpdateCheck> updateCheck;
+    std::shared_ptr<ConfigTransfer> configTransfer;
 
     TabId activeTab = TabId::General;
     std::vector<SettingRow> rows;
@@ -1072,6 +1131,36 @@ struct DialogState {
         RebuildLayout();
     }
 
+    void RestoreFileClasses() {
+        if (MessageBoxW(hwnd, ss::i18n::T(L"cfg.classes.restore_confirm"),
+                        ss::i18n::T(L"cfg.tab.classes"),
+                        MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) != IDOK) return;
+        draft.classes = ss::FileClasses::Default();
+        selectedClass = 0;
+        tableScroll = 0;
+        RebuildLayout();
+    }
+
+    void ReplaceDraft(ss::AppConfig replacement) {
+        CancelCellEdit();
+        replacement.path = draft.path;
+        draft = std::move(replacement);
+        if (draft.shellIntegration) forceShellUnregister = false;
+        darkMode = draft.followSystemTheme ? QuerySystemDarkMode() : draft.darkMode;
+        pal = MakePalette(darkMode);
+        ApplyTitleBarDarkMode(hwnd, darkMode);
+        ss::i18n::Init(draft.language);
+        SetWindowTextW(hwnd, ss::i18n::T(L"cfg.window_title"));
+        selectedClass = activeTab == TabId::FileClasses && ClassCount() > 0 ? 0 : -1;
+        tableScroll = 0;
+        rows = BuildRowsForTab(activeTab);
+        RebuildLayout();
+    }
+
+    bool ImportInProgress() const {
+        return configTransfer && configTransfer->action == ConfigAction::Import;
+    }
+
     void RebuildLayout() {
         if (!hwnd) return;
         RECT rc{};
@@ -1205,6 +1294,20 @@ struct DialogState {
                         case RowKind::ShellCleanup:
                             g.controlRect = RECT{innerL, y + m.S(3), kMinInt(innerR, innerL + m.S(144)), y + rowH - m.S(3)};
                             break;
+                        case RowKind::ConfigActions: {
+                            g.segCount = static_cast<int>(_countof(kConfigActionKeys));
+                            const int buttonH = m.ToolBtnH();
+                            const int top = y + (rowH - buttonH) / 2;
+                            int left = innerL;
+                            for (int button = 0; button < g.segCount; ++button) {
+                                const int width = button == static_cast<int>(ConfigAction::RestoreDefaults)
+                                    ? m.RestoreBtnW() : m.FooterBtnW();
+                                const int right = kMinInt(innerR, left + width);
+                                g.segRects[button] = RECT{left, top, right, top + buttonH};
+                                left = kMinInt(innerR, right + m.FooterBtnGap());
+                            }
+                            break;
+                        }
                         case RowKind::Checkbox: {
                             int sz = m.CheckboxSize();
                             int cy = y + (rowH - sz) / 2;
@@ -1267,7 +1370,9 @@ struct DialogState {
             tl.btnAddRect = RECT{innerL, tBtnY, innerL + tBtnW, tBtnY + tBtnH};
             tl.btnDelRect = RECT{tl.btnAddRect.right + m.FooterBtnGap(), tBtnY,
                                  tl.btnAddRect.right + m.FooterBtnGap() + tBtnW, tBtnY + tBtnH};
-            tl.hintRect = RECT{tl.btnDelRect.right + m.InlineGap(), tl.toolbarRect.top,
+            const int restoreX = tl.btnDelRect.right + m.FooterBtnGap();
+            tl.btnRestoreRect = RECT{restoreX, tBtnY, restoreX + m.RestoreBtnW(), tBtnY + tBtnH};
+            tl.hintRect = RECT{tl.btnRestoreRect.right + m.InlineGap(), tl.toolbarRect.top,
                                innerR, tl.toolbarRect.bottom};
 
             const int frameTop = tl.toolbarRect.bottom + m.S(4);
@@ -1343,7 +1448,7 @@ struct DialogState {
         POINT pt{x, y};
 
         // Footer buttons
-        if (PtInRect(&layout.okBtnRect, pt)) return {HitKind::FooterOk, 0, 0};
+        if (!ImportInProgress() && PtInRect(&layout.okBtnRect, pt)) return {HitKind::FooterOk, 0, 0};
         if (PtInRect(&layout.cancelBtnRect, pt)) return {HitKind::FooterCancel, 0, 0};
 
         // Left navigation items
@@ -1386,9 +1491,11 @@ struct DialogState {
 
                 if (row.kind == RowKind::ShellCleanup) {
                     if (!forceShellUnregister && PtInRect(&g.controlRect, pt)) return {HitKind::ShellCleanup, i, 0};
-                } else if (row.kind == RowKind::Segmented) {
+                } else if (row.kind == RowKind::Segmented || row.kind == RowKind::ConfigActions) {
+                    if (row.kind == RowKind::ConfigActions && configTransfer) continue;
+                    const HitKind hitKind = row.kind == RowKind::ConfigActions ? HitKind::ConfigAction : HitKind::RowSegButton;
                     for (int s = 0; s < g.segCount && s < 3; ++s) {
-                        if (PtInRect(&g.segRects[s], pt)) return {HitKind::RowSegButton, i, s};
+                        if (PtInRect(&g.segRects[s], pt)) return {hitKind, i, s};
                     }
                 } else if (row.kind == RowKind::Checkbox) {
                     RECT hitBox{g.rowRect.left, g.rowRect.top, g.rowRect.right, g.rowRect.bottom};
@@ -1405,6 +1512,7 @@ struct DialogState {
             const auto& tl = layout.table;
             if (PtInRect(&tl.btnAddRect, pt)) return {HitKind::TableAdd, 0, 0};
             if (PtInRect(&tl.btnDelRect, pt)) return {HitKind::TableDelete, 0, 0};
+            if (PtInRect(&tl.btnRestoreRect, pt)) return {HitKind::TableRestoreDefaults, 0, 0};
             if (tl.hasScrollbar) {
                 if (PtInRect(&tl.scrollThumbRect, pt)) return {HitKind::TableScrollThumb, 0, 0};
                 if (PtInRect(&tl.scrollTrackRect, pt)) return {HitKind::TableScrollTrack, 0, 0};
@@ -1465,6 +1573,73 @@ struct DialogState {
         return false;
     }
 };
+
+void HandleConfigAction(DialogState& st, ConfigAction action) {
+    using ss::i18n::T;
+    if (action == ConfigAction::RestoreDefaults) {
+        if (MessageBoxW(st.hwnd, T(L"cfg.file.restore_confirm"), T(L"about.config_path"),
+                        MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) == IDOK)
+            st.ReplaceDraft(ss::AppConfig::Default());
+        return;
+    }
+
+    const bool importing = action == ConfigAction::Import;
+    std::wstring filter = T(L"cfg.file.filter");
+    filter.append(L"\0*.xml\0", 7);
+    std::array<wchar_t, 4096> file{};
+    if (!importing) wcscpy_s(file.data(), file.size(), L"NeoSniffer-settings.xml");
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = st.hwnd;
+    dialog.lpstrFilter = filter.c_str();
+    dialog.lpstrFile = file.data();
+    dialog.nMaxFile = static_cast<DWORD>(file.size());
+    dialog.lpstrDefExt = L"xml";
+    dialog.lpstrTitle = T(importing ? L"cfg.file.import_title" : L"cfg.file.export_title");
+    dialog.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST |
+                   (importing ? OFN_FILEMUSTEXIST : OFN_OVERWRITEPROMPT);
+    if (!(importing ? GetOpenFileNameW(&dialog) : GetSaveFileNameW(&dialog))) {
+        if (CommDlgExtendedError())
+            MessageBoxW(st.hwnd, T(L"cfg.file.picker_failed"), T(L"about.config_path"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    auto transfer = std::make_shared<ConfigTransfer>();
+    transfer->action = action;
+    transfer->file = file.data();
+    transfer->activeFile = st.configPath;
+    transfer->draft = importing ? ss::AppConfig::Default() : st.draft;
+    auto* argument = new std::shared_ptr<ConfigTransfer>(transfer);
+    HANDLE worker = nullptr;
+    if (SetTimer(st.hwnd, kConfigTransferTimer, 100, nullptr))
+        worker = CreateThread(nullptr, 0, RunConfigTransfer, argument, 0, nullptr);
+    if (worker) {
+        CloseHandle(worker);
+        st.configTransfer = std::move(transfer);
+        return;
+    }
+    delete argument;
+    KillTimer(st.hwnd, kConfigTransferTimer);
+    MessageBoxW(st.hwnd, T(L"cfg.file.start_failed"), T(L"about.config_path"), MB_OK | MB_ICONWARNING);
+}
+
+void FinishConfigTransfer(DialogState& st) {
+    using ss::i18n::T;
+    KillTimer(st.hwnd, kConfigTransferTimer);
+    auto transfer = std::move(st.configTransfer);
+    InvalidateRect(st.hwnd, nullptr, FALSE);
+    const bool importing = transfer->action == ConfigAction::Import;
+    if (transfer->result == ConfigTransferResult::Completed) {
+        if (importing && MessageBoxW(st.hwnd, T(L"cfg.file.import_confirm"), T(L"about.config_path"),
+                                     MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) == IDOK)
+            st.ReplaceDraft(std::move(transfer->draft));
+        InvalidateRect(st.hwnd, nullptr, FALSE);
+        return;
+    }
+    const wchar_t* key = importing ? L"cfg.file.import_failed" :
+        transfer->result == ConfigTransferResult::IsActiveConfig ? L"cfg.file.export_active" : L"cfg.file.export_failed";
+    MessageBoxW(st.hwnd, T(key), T(L"about.config_path"), MB_OK | MB_ICONWARNING);
+}
 
 // ============================================================================
 // LAYER 3: Rendering (Double-Buffered GDI + Lightweight SSAA Checkmark)
@@ -1737,6 +1912,19 @@ void DrawSettingsBody(HDC hdc, const DialogState& st) {
             continue;
         }
 
+        if (row.kind == RowKind::ConfigActions) {
+            using ss::i18n::T;
+            for (int button = 0; button < rg.segCount; ++button) {
+                const HitTarget action{HitKind::ConfigAction, i, button};
+                const wchar_t* key = kConfigActionKeys[button];
+                if (st.configTransfer && button == static_cast<int>(st.configTransfer->action))
+                    key = st.ImportInProgress() ? L"cfg.file.importing" : L"cfg.file.exporting";
+                DrawButtonFlat(hdc, st, rg.segRects[button], T(key), false,
+                               st.hover == action, !st.configTransfer, st.pressed == action);
+            }
+            continue;
+        }
+
         const bool ctrlHover = (st.hover.kind == HitKind::RowControl && st.hover.index == i);
         const bool isDragging = (st.dragSliderRow == i);
 
@@ -1869,6 +2057,7 @@ void DrawSettingsBody(HDC hdc, const DialogState& st) {
             case RowKind::GroupHeader:
             case RowKind::Note:
             case RowKind::ShellCleanup:
+            case RowKind::ConfigActions:
                 break;
         }
 
@@ -1910,6 +2099,9 @@ void DrawFileClassesBody(HDC hdc, const DialogState& st) {
     DrawButtonFlat(hdc, st, tl.btnDelRect, T(L"cfg.btn.delete"), false,
                    st.hover.kind == HitKind::TableDelete, st.selectedClass >= 0,
                    st.pressed.kind == HitKind::TableDelete && st.hover.kind == HitKind::TableDelete);
+    DrawButtonFlat(hdc, st, tl.btnRestoreRect, T(L"cfg.btn.restore_defaults"), false,
+                   st.hover.kind == HitKind::TableRestoreDefaults, true,
+                   st.pressed.kind == HitKind::TableRestoreDefaults && st.hover.kind == HitKind::TableRestoreDefaults);
     DrawTextClipped(hdc, st.fonts.small, pal.textMuted, T(L"cfg.classes.hint"), -1,
                     tl.hintRect, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
@@ -2077,7 +2269,7 @@ void DrawFooter(HDC hdc, const DialogState& st) {
     DrawLine1px(hdc, f.left, f.top - 1, f.right, f.top - 1, pal.border);
 
     DrawButtonFlat(hdc, st, st.layout.okBtnRect, ss::i18n::T(L"cfg.btn.ok"), true,
-                   st.hover.kind == HitKind::FooterOk, true,
+                   st.hover.kind == HitKind::FooterOk, !st.ImportInProgress(),
                    st.pressed.kind == HitKind::FooterOk && st.hover.kind == HitKind::FooterOk);
     DrawButtonFlat(hdc, st, st.layout.cancelBtnRect, ss::i18n::T(L"cfg.btn.cancel"), false,
                    st.hover.kind == HitKind::FooterCancel, true,
@@ -2215,6 +2407,8 @@ void HandleLButtonDown(DialogState& st, int x, int y) {
         case HitKind::ShellCleanup:
         case HitKind::TableAdd:
         case HitKind::TableDelete:
+        case HitKind::TableRestoreDefaults:
+        case HitKind::ConfigAction:
             if (hit.kind == HitKind::TableDelete && st.selectedClass < 0) break;
             st.pressed = hit;
             SetCapture(st.hwnd);
@@ -2251,7 +2445,7 @@ void HandleLButtonDown(DialogState& st, int x, int y) {
             if (row.field == FieldId::ThemeMode) {
                 if (hit.subIndex == 0) {
                     st.draft.followSystemTheme = true;
-                    st.darkMode = QuerySystemDarkModeLocal();
+                    st.darkMode = QuerySystemDarkMode();
                 } else {
                     st.draft.followSystemTheme = false;
                     st.draft.darkMode = (hit.subIndex == 1);
@@ -2479,6 +2673,10 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         st->AddFileClass();
                     } else if (pressed.kind == HitKind::TableDelete) {
                         st->DeleteSelectedFileClass();
+                    } else if (pressed.kind == HitKind::TableRestoreDefaults) {
+                        st->RestoreFileClasses();
+                    } else if (pressed.kind == HitKind::ConfigAction) {
+                        HandleConfigAction(*st, static_cast<ConfigAction>(pressed.subIndex));
                     } else if (pressed.kind == HitKind::ShellCleanup) {
                         st->forceShellUnregister = true;
                         st->draft.shellIntegration = false;
@@ -2496,7 +2694,7 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                             } else {
                                 delete arg;
                                 KillTimer(hwnd, kUpdateTimer);
-                                MessageBoxW(hwnd, ss::i18n::T(L"about.update_failed"),
+                                MessageBoxW(hwnd, ss::i18n::T(L"about.update_start_failed"),
                                             ss::i18n::T(L"cfg.tab.about"), MB_OK | MB_ICONWARNING);
                             }
                         } else if (pressed.index == 0)
@@ -2571,6 +2769,7 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
         case WM_COMMAND:
             if (LOWORD(wParam) == IDOK) {
+                if (st->ImportInProgress()) return 0;
                 if (st->IsEditingCell()) st->CommitCellEdit();
                 st->accepted = true;
                 st->closed = true;
@@ -2589,6 +2788,11 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             break;
 
         case WM_TIMER:
+            if (wParam == kConfigTransferTimer && st->configTransfer &&
+                st->configTransfer->done.load(std::memory_order_acquire) && IsWindowEnabled(hwnd)) {
+                FinishConfigTransfer(*st);
+                return 0;
+            }
             if (wParam == kUpdateTimer && st->updateCheck &&
                 st->updateCheck->done.load(std::memory_order_acquire)) {
                 KillTimer(hwnd, kUpdateTimer);
@@ -2744,6 +2948,11 @@ bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode, bo
 
         if (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd)) {
             if (msg.message == WM_KEYDOWN) {
+                if (state.cellEdit && msg.hwnd == state.cellEdit && msg.wParam == 'A' &&
+                    (GetKeyState(VK_CONTROL) & 0x8000)) {
+                    SendMessageW(state.cellEdit, EM_SETSEL, 0, -1);
+                    continue;
+                }
                 if (msg.wParam == VK_ESCAPE) {
                     if (state.IsEditingCell()) {
                         state.CancelCellEdit();
@@ -2758,7 +2967,7 @@ bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode, bo
                     if (state.IsEditingCell()) {
                         state.CommitCellEdit();
                         InvalidateRect(hwnd, nullptr, FALSE);
-                    } else {
+                    } else if (!state.ImportInProgress()) {
                         state.accepted = true;
                         state.closed = true;
                     }

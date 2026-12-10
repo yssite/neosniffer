@@ -112,6 +112,8 @@ $guiSources = @(
     (Join-Path $srcDir "ui_live.cpp"),
     (Join-Path $srcDir "ui_config.cpp"),
     (Join-Path $srcDir "ui_help.cpp"),
+    (Join-Path $srcDir "ui_commands.cpp"),
+    (Join-Path $srcDir "ui_shell.cpp"),
     (Join-Path $srcDir "i18n.cpp")
 )
 

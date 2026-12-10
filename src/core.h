@@ -12,6 +12,7 @@
 #include <strsafe.h>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <functional>
 #include <atomic>
@@ -21,6 +22,7 @@ namespace ss {
 
 inline constexpr int kDefaultZoomTimeMs = 220;
 inline constexpr int kDefaultLevelContrast = 25;
+inline constexpr COLORREF kDefaultFileColor = RGB(0x43, 0x7C, 0xB6);
 
 // ---------------------------------------------------------------- node model
 enum class Kind : uint8_t { Detached = 0, Drive = 1, Folder = 2, File = 3, FreeSpace = 4, Unknown = 5, Missing = 6 };
@@ -59,13 +61,14 @@ struct Tree
     int64_t volumeTotal = 0;
     int64_t volumeFree = 0;
 
-    std::wstring Name(uint32_t i) const
+    std::wstring_view NameView(uint32_t i) const
     {
-        if (i >= nodes.size()) return L"";
+        if (i >= nodes.size()) return {};
         const Node& n = nodes[i];
-        if ((size_t)n.nameOff + (size_t)n.nameLen > names.size()) return L"";
-        return std::wstring(names.data() + n.nameOff, n.nameLen);
+        if (n.nameLen == 0 || (size_t)n.nameOff + n.nameLen > names.size()) return {};
+        return {names.data() + n.nameOff, n.nameLen};
     }
+    std::wstring Name(uint32_t i) const { return std::wstring(NameView(i)); }
     void SetName(Node& n, const std::wstring& s)
     {
         size_t len = s.size();
@@ -199,7 +202,7 @@ struct FileClasses
 {
     std::vector<FileClass> items;
     static FileClasses Default();
-    int IndexOf(const std::wstring& ext) const;
+    int IndexOf(std::wstring_view ext) const;
     int IndexOfName(const std::wstring& name) const;
 };
 
@@ -249,7 +252,7 @@ struct AppConfig
     std::wstring initialStyle = L"File Classes";
     COLORREF driveColor = RGB(0x2D, 0x6C, 0xA2);
     COLORREF folderColor = RGB(0x4A, 0x7E, 0xBB);
-    COLORREF fileColor = RGB(0x6D, 0x8F, 0xB0);
+    COLORREF fileColor = kDefaultFileColor;
     COLORREF freeColor = RGB(0x2F, 0x5D, 0x3A);
     COLORREF unknownColor = RGB(0x5A, 0x4A, 0x2F);
     std::vector<ExportConfig> exports;
@@ -257,7 +260,7 @@ struct AppConfig
     std::wstring path;
 
     static AppConfig Default();
-    bool Load(const std::wstring& path);
+    bool Load(const std::wstring& path, size_t maxBytes = 256u * 1024 * 1024);
     bool Save() const;
 };
 

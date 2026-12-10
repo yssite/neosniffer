@@ -22,7 +22,7 @@ struct TreemapStyle
     COLORREF bg            = RGB(0x16,0x16,0x1A);
     COLORREF driveColor    = RGB(0x2D,0x6C,0xA2);
     COLORREF folderColor   = RGB(0x4A,0x7E,0xBB);
-    COLORREF fileColor     = RGB(0x6D,0x8F,0xB0);
+    COLORREF fileColor     = ss::kDefaultFileColor;
     COLORREF freeColor     = RGB(0x2F,0x5D,0x3A);
     COLORREF unknownColor  = RGB(0x5A,0x4A,0x2F);
     COLORREF accent        = RGB(0x4C,0x9A,0xFF);

@@ -1,11 +1,14 @@
 // NeoSniffer — native Win32 UI (main window, tabs, toolbar, treemap view, dialogs).
 #include "core.h"
 #include "ui_treemap.h"
+#include "ui_commands.h"
 #include "ui_config.h"
+#include "ui_shell.h"
 #include "ui_help.h"
 #include "ui_live.h"
 #include "i18n.h"
 #include <windowsx.h>
+#include <winioctl.h>
 #include <commctrl.h>
 #include <dbt.h>
 #include <dwmapi.h>
@@ -37,8 +40,15 @@ static const wchar_t* kStartClass = L"NeoSnifferStartWindow";
 static const wchar_t* kPopupMenuClass = L"NeoSnifferPopupMenu";
 static const wchar_t* kToolbarTipClass = L"NeoSnifferToolbarTip";
 static const wchar_t* kLogClass = L"NeoSnifferLogWindow";
-static const wchar_t* AppTitle() { return ss::i18n::T(L"app.title"); }
 static bool g_isElevated = false;
+
+static std::wstring AppTitle()
+{
+    using ss::i18n::T;
+    std::wstring title = T(L"app.title");
+    if (g_isElevated) title += std::wstring(L" - ") + T(L"app.administrator");
+    return title;
+}
 
 static bool IsProcessElevated()
 {
@@ -73,6 +83,7 @@ static HFONT  g_fontIcon = nullptr;
 static bool   g_hasIconFont = false;
 static bool   g_toolGlyphCacheValid = false;
 static wchar_t g_iconFace[64] = {};
+static wchar_t g_settingsGlyph = 0;
 
 static int CALLBACK EnumFontProcW(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp)
 {
@@ -210,27 +221,12 @@ static COLORREF g_editBrushColor = CLR_INVALID;
 static HBRUSH g_viewerBrush = nullptr;
 static COLORREF g_viewerBrushColor = CLR_INVALID;
 static int g_dpi = 96;
-
-static bool QuerySystemDarkMode()
-{
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                      0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS)
-    {
-        DWORD val = 0, cb = sizeof(val), type = 0;
-        LSTATUS st = RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type,
-                                      reinterpret_cast<BYTE*>(&val), &cb);
-        RegCloseKey(key);
-        if (st == ERROR_SUCCESS && type == REG_DWORD)
-            return val == 0;
-    }
-    return true;
-}
+static int g_settingsExtraWidth = 0;
+static const wchar_t* g_settingsLabel = L"";
 
 static bool EffectiveDarkMode()
 {
-    return g_cfg.followSystemTheme ? QuerySystemDarkMode() : g_cfg.darkMode;
+    return g_cfg.followSystemTheme ? ss::ui::QuerySystemDarkMode() : g_cfg.darkMode;
 }
 
 static HBRUSH GetEditBrush(COLORREF color)
@@ -332,6 +328,8 @@ static void InitTheme(bool dark)
     }
 }
 
+static int MeasureStrW(HDC dc, HFONT font, const std::wstring& s);
+
 static void RebuildFonts()
 {
     auto mkHalfPt = [](int halfPt, int weight, const wchar_t* face)
@@ -368,6 +366,18 @@ static void RebuildFonts()
         g_fontIcon = CreateFontIndirectW(&lf);
     }
     g_toolGlyphCacheValid = false;
+    g_settingsGlyph = HasGlyph(0xE713, g_fontIcon) ? 0xE713 : 0;
+    g_settingsLabel = ss::i18n::T(L"tb.config");
+    g_settingsExtraWidth = 0;
+    if (!g_settingsGlyph)
+    {
+        HDC dc = GetDC(nullptr);
+        if (dc)
+        {
+            g_settingsExtraWidth = std::max(0, MeasureStrW(dc, g_fontUI, g_settingsLabel) + S(16) - S(36));
+            ReleaseDC(nullptr, dc);
+        }
+    }
 }
 
 static void Fill(HDC dc, const RECT& r, COLORREF c)
@@ -558,6 +568,7 @@ struct ViewState
     bool filterVisible = false;
     bool filterFocused = false;
     std::wstring filterText;
+    RECT rcFilterLabel{};
     RECT rcFilterEditBox{};
     RECT rcFilterApply{};
     RECT rcFilterClear{};
@@ -575,7 +586,8 @@ struct ViewState
 static std::vector<std::unique_ptr<ViewState>> g_views;
 static std::vector<std::unique_ptr<ScanJob>> g_closedJobs;
 static std::vector<std::unique_ptr<TreeJob>> g_treeJobs;
-static TreeJob* g_exportJob = nullptr;
+static TreeJob* g_outputJob = nullptr;
+static bool g_savingSnapshot = false;
 static unsigned g_classesRevision = 0;
 static unsigned g_layoutRevision = 0;
 static int g_activeView = -1;
@@ -602,7 +614,7 @@ static IContextMenu2* g_shellCm2 = nullptr;
 static IContextMenu3* g_shellCm3 = nullptr;
 
 // layout rects (client coords of main window)
-static RECT g_rcToolbar, g_rcTabs, g_rcContent, g_rcStatus;
+static RECT g_rcToolbar, g_rcSettings, g_rcTabs, g_rcContent, g_rcStatus;
 static int g_lastClientW = -1, g_lastClientH = -1;
 
 struct TabHit { int index; bool close; RECT rect; };
@@ -611,15 +623,6 @@ static std::vector<TabHit> g_tabHits;
 struct ToolHit { int id; RECT rect; const wchar_t* tipKey; bool enabled; };
 static std::vector<ToolHit> g_toolHits;
 static std::vector<int> g_overflowTools;
-
-enum
-{
-    CMD_NEW = 1000, CMD_EXPORT, CMD_SNAPSHOT, CMD_EXIT, CMD_CONFIG,
-    CMD_BACK, CMD_FWD, CMD_UP, CMD_HOME, CMD_REFRESH, CMD_DETAIL_MINUS, CMD_DETAIL_PLUS,
-    CMD_STYLE, CMD_FREE, CMD_UNKNOWN, CMD_MORE, CMD_LOG, CMD_HELP_FILTER, CMD_HELP_TAG,
-    CMD_HELP_CLI, CMD_HELP_MCP, CMD_TAG1 = 1022, CMD_TAG2, CMD_TAG3, CMD_TAG4, CMD_TAG0, CMD_STOP,
-    CMD_FILTERBAR, CMD_OPEN_FOLDER, CMD_OPEN_SNAPSHOT, CMD_CLOSE_TAB, CMD_COPY_PATH, CMD_HELP
-};
 
 enum class LogLevel { Info, Warning, Error };
 static void LogLine(const std::wstring& s, LogLevel level = LogLevel::Info);
@@ -630,7 +633,10 @@ static void ClearFilter(ViewState* v);
 static void RelayoutView(ViewState* v);
 static void UpdateViewStatus(ViewState* v);
 static void RefreshMain();
+static void LayoutMain(HWND hwnd);
 static void DoCommand(int cmd);
+static void ShowSnapshotDlg(HWND owner);
+static bool HandleWorkspaceKey(UINT msg, WPARAM key, LPARAM state, bool editing = false);
 static void ShowShellContextMenu(HWND owner, const std::wstring& path, POINT screenPt);
 static void OpenScannedFile(HWND owner, const std::wstring& path);
 static ViewState* OpenScanView(const std::wstring& path, const std::wstring& filter, bool snapshot = false);
@@ -662,7 +668,11 @@ static TreeJob* StartTreeJob(std::unique_ptr<TreeJob> job)
     pending->notify = g_main;
     g_treeJobs.push_back(std::move(job));
     pending->thread = CreateThread(nullptr, 0, TreeJob::Run, pending, 0, nullptr);
-    if (!pending->thread) TreeJob::Run(pending);
+    if (!pending->thread)
+    {
+        g_treeJobs.pop_back();
+        return nullptr;
+    }
     return pending;
 }
 
@@ -683,6 +693,7 @@ static void ApplyEffectiveTheme()
 {
     InitTheme(EffectiveDarkMode());
     RebuildFonts();
+    if (g_main) LayoutMain(g_main);
     ApplyDwmChrome(g_main, true);
     if (g_start) InvalidateRect(g_start, nullptr, TRUE);
     for (auto& vp : g_views)
@@ -699,14 +710,18 @@ static void ShowConfigDlg(HWND owner)
     if (ss::ui::ShowConfigDialog(owner, g_cfg, g_dpi, g_pal.dark, forceShellUnregister))
     {
         ++g_classesRevision;
+        // A stale copy of the configuration must not recreate removed Explorer verbs.
+        if (prevShell && g_cfg.shellIntegration && !ss::ui::HasShellIntegrationEntries())
+            g_cfg.shellIntegration = false;
         const auto saveResult = SaveGuiConfig();
         ss::i18n::Init(g_cfg.language);
         if (g_settingsButton) SetWindowTextW(g_settingsButton, ss::i18n::T(L"tb.config"));
         g_isElevated = IsProcessElevated();
         InitTheme(EffectiveDarkMode());
         RebuildFonts();
+        if (g_main) LayoutMain(g_main);
         ApplyDwmChrome(g_main, true);
-        if (g_main) SetWindowTextW(g_main, AppTitle());
+        if (g_main) SetWindowTextW(g_main, AppTitle().c_str());
         // push the new settings into every open view
         for (auto& vp : g_views)
         {
@@ -731,17 +746,13 @@ static void ShowConfigDlg(HWND owner)
         }
         RefreshAuxWindows(true);
         std::wstring message = std::wstring(ss::i18n::T(ConfigSaveKey(saveResult))) + g_cfg.path;
-        LogLine(message);
-        ShowStatusNotice(message);
-        if (forceShellUnregister && saveResult != ConfigSave::Saved)
-        {
-            g_cfg.shellIntegration = prevShell;
-            const wchar_t* error = ss::i18n::T(L"cfg.shell_cleanup_save_failed");
-            LogLine(error, LogLevel::Warning);
-            MessageBoxW(owner, error, ss::i18n::T(L"cfg.tab.general"), MB_OK | MB_ICONWARNING);
-        }
-        else if (forceShellUnregister || g_cfg.shellIntegration != prevShell || g_cfg.shellIntegration)
+        LogLine(message, saveResult == ConfigSave::Saved ? LogLevel::Info : LogLevel::Warning);
+        if (saveResult == ConfigSave::Saved)
+            ShowStatusNotice(message);
+        if (forceShellUnregister || g_cfg.shellIntegration != prevShell || g_cfg.shellIntegration)
             SyncShellIntegration(g_cfg.shellIntegration, true);
+        if (saveResult != ConfigSave::Saved)
+            ShowStatusNotice(message);
         if (g_main)
             RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
         RefreshMain();
@@ -823,13 +834,32 @@ static RECT ComputeViewLayoutArea(ViewState* v, const RECT& clientRc)
 
 static void PositionFilterEdit(ViewState* v, int clientW)
 {
-    if (!v || !v->editFilter) return;
-    int boxL = S(58);
-    int boxR = std::max(boxL + S(80), clientW - S(124));
-    int editH = S(18);
-    int editY = S(5) + (S(26) - editH) / 2;
-    SetWindowPos(v->editFilter, nullptr, boxL + S(6), editY,
-                 std::max(S(40), boxR - boxL - S(12)), editH, SWP_NOZORDER);
+    if (!v || !v->editFilter || !v->filterVisible) return;
+    using ss::i18n::T;
+    const int pad = S(8), gap = S(6), top = S(5), bottom = S(31);
+    int labelW = S(30), applyW = S(62), clearW = S(52);
+    if (HDC dc = GetDC(v->hwnd))
+    {
+        labelW = MeasureStrW(dc, g_fontUI, T(L"view.filter_label"));
+        applyW = std::max(applyW, MeasureStrW(dc, g_fontUI, T(L"view.filter_btn")) + S(16));
+        clearW = std::max(clearW, MeasureStrW(dc, g_fontUI, T(L"view.filter_clear")) + S(16));
+        ReleaseDC(v->hwnd, dc);
+    }
+    const int clearR = clientW - pad;
+    const int clearL = clearR - clearW;
+    const int applyR = clearL - gap;
+    const int applyL = applyR - applyW;
+    const int boxR = applyL - gap;
+    // Leave the field usable when the window is narrower than the full label layout.
+    if (boxR - (pad + labelW + gap) < S(60)) labelW = 0;
+    const int boxL = pad + (labelW ? labelW + gap : 0);
+    v->rcFilterLabel = { pad, top, pad + labelW, bottom };
+    v->rcFilterEditBox = { boxL, top, boxR, bottom };
+    v->rcFilterApply = { applyL, top, applyR, bottom };
+    v->rcFilterClear = { clearL, top, clearR, bottom };
+    const int editH = S(18);
+    SetWindowPos(v->editFilter, nullptr, boxL + gap, top + (bottom - top - editH) / 2,
+                 std::max(0, boxR - boxL - 2 * gap), editH, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 static void RelayoutView(ViewState* v)
@@ -1058,37 +1088,26 @@ static void DrawView(ViewState* v, HDC target, RECT rc, const RECT& paintRc)
     SetViewportOrgEx(mem, -dirty.left, -dirty.top, nullptr);
 
     Fill(mem, dirty, g_pal.bg);
-    v->rcFilterEditBox = {};
-    v->rcFilterApply = {};
-    v->rcFilterClear = {};
     v->rcFilterPillClear = {};
     v->crumbHits.clear();
     v->rcStateAction = {};
     v->rcProgressBar = {};
     v->rcScanStats = {};
 
-    // ---- filter row (hidden by default; toggled from toolbar / Ctrl+L)
+    // ---- filter row
     if (v->filterVisible)
     {
         RECT barBg{ 0, 0, W, S(36) };
         Fill(mem, barBg, g_pal.panel);
         Fill(mem, RECT{ 0, S(35), W, S(36) }, g_pal.border);
 
-        TextAt(mem, T(L"view.filter_label"), RECT{ S(10), S(5), S(52), S(31) }, g_pal.textDim, g_fontUI,
-               DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-
-        int boxL = S(58);
-        int boxR = std::max(boxL + S(80), W - S(124));
-        v->rcFilterEditBox = RECT{ boxL, S(5), boxR, S(31) };
+        if (v->rcFilterLabel.left < v->rcFilterLabel.right)
+            TextAt(mem, T(L"view.filter_label"), v->rcFilterLabel, g_pal.textDim, g_fontUI);
         FillFrame(mem, v->rcFilterEditBox, g_pal.inputBg,
                   v->filterFocused ? g_pal.accent : g_pal.border, true);
-
-        v->rcFilterApply = RECT{ boxR + S(6), S(5), boxR + S(74), S(31) };
         DrawViewButton(mem, v->rcFilterApply, T(L"view.filter_btn"), true,
                        v->filterHoverBtn == 1, v->filterPressBtn == 1);
-
-        v->rcFilterClear = RECT{ boxR + S(80), S(5), std::min(W - S(8), boxR + S(112)), S(31) };
-        DrawViewButton(mem, v->rcFilterClear, L"×", false,
+        DrawViewButton(mem, v->rcFilterClear, T(L"view.filter_clear"), false,
                        v->filterHoverBtn == 2, v->filterPressBtn == 2);
     }
 
@@ -1748,8 +1767,6 @@ static LRESULT CALLBACK FilterEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, L
     switch (msg)
     {
         case WM_KEYDOWN:
-            if (wp == VK_F1) { DoCommand(CMD_HELP_FILTER); return 0; }
-            if (wp == VK_F6 && g_settingsButton) { SetFocus(g_settingsButton); return 0; }
             if (wp == VK_RETURN && v)
             {
                 ApplyFilter(v);
@@ -1767,14 +1784,24 @@ static LRESULT CALLBACK FilterEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, L
                 if (v->hwnd) SetFocus(v->hwnd);
                 return 0;
             }
-            if (wp == 'L' && (GetKeyState(VK_CONTROL) & 0x8000))
+            if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000))
             {
-                DoCommand(CMD_FILTERBAR);
+                SendMessageW(hwnd, EM_SETSEL, 0, -1);
                 return 0;
             }
+            if (HandleWorkspaceKey(msg, wp, lp, true)) return 0;
+            break;
+        case WM_SYSKEYDOWN:
+            if (HandleWorkspaceKey(msg, wp, lp, true)) return 0;
             break;
         case WM_CHAR:
-            if (wp == VK_RETURN || wp == VK_ESCAPE) return 0; // suppress beep
+            // The plain EDIT may receive a control character after the key is handled.
+            switch (wp)
+            {
+                case VK_RETURN: case VK_ESCAPE:
+                case 1: case 6: case 12: case 14: case 15: case 23:
+                    return 0;
+            }
             break;
         case WM_SETFOCUS:
             if (v)
@@ -2242,6 +2269,8 @@ struct DriveRow
     int64_t freeBytes = 0;
     int64_t usedBytes = 0;
     bool ready = false;
+    bool usb = false;
+    bool remote = false;
     RECT rect{};
 };
 
@@ -2250,6 +2279,27 @@ static int g_startHover = -1;
 static int g_startSelected = 0;
 static int g_startScrollY = 0;
 static int g_startContentH = 0;
+
+static bool IsUsbDrive(const wchar_t* root)
+{
+    // Query the storage bus even for removable media to distinguish USB from SD.
+    wchar_t path[] = L"\\\\.\\X:";
+    path[4] = root[0];
+    HANDLE device = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                OPEN_EXISTING, 0, nullptr);
+    if (device == INVALID_HANDLE_VALUE) return false;
+    STORAGE_PROPERTY_QUERY query{ StorageDeviceProperty, PropertyStandardQuery, {} };
+    alignas(STORAGE_DEVICE_DESCRIPTOR) BYTE descriptor[1024]{};
+    DWORD returned = 0;
+    const bool ok = DeviceIoControl(device, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
+                                    descriptor, sizeof(descriptor), &returned, nullptr) != FALSE;
+    CloseHandle(device);
+    STORAGE_BUS_TYPE bus{};
+    const auto offset = offsetof(STORAGE_DEVICE_DESCRIPTOR, BusType);
+    if (!ok || returned < offset + sizeof(bus)) return false;
+    memcpy(&bus, descriptor + offset, sizeof(bus));
+    return bus == BusTypeUsb;
+}
 
 static std::vector<DriveRow> ReadDriveRows(const std::vector<DriveRow>& previous, DWORD refreshMask)
 {
@@ -2280,6 +2330,8 @@ static std::vector<DriveRow> ReadDriveRows(const std::vector<DriveRow>& previous
         r.root = root;
         r.label = label;
         r.fs = fs;
+        r.remote = type == DRIVE_REMOTE;
+        r.usb = (type == DRIVE_FIXED || type == DRIVE_REMOVABLE) && IsUsbDrive(root);
         if (gotSpace && total.QuadPart > 0)
         {
             r.ready = true;
@@ -2536,18 +2588,17 @@ static void DrawStart(HDC target, const RECT& rc)
     int tableW = rightEdge - S(20);
     bool showUsageCol = tableW >= S(560);
     int c1L = S(28),  c1R = std::min(S(102), rightEdge);
-    int c2L = S(108), c2R = std::min(S(268), rightEdge);
-    int c3L = S(276), c3R = std::min(S(356), rightEdge);
-    int c4L = S(366), c4R = showUsageCol ? std::min(S(680), rightEdge - S(196)) : c3R;
-    int c5L = showUsageCol ? (c4R + S(16)) : (c3R + S(12));
-    int c5R = std::max(c5L, rightEdge - S(10));
+    int c2L = S(108), c2R = std::min(S(244), rightEdge);
+    int c3L = S(252), c3R = std::min(S(356), rightEdge);
+    int dataRight = rightEdge - S(10);
+    int spaceL = S(366), spaceR = showUsageCol ? std::min(spaceL + S(164), dataRight - S(108)) : dataRight;
+    int usageL = spaceR + S(16), usageR = std::min(usageL + S(314), dataRight);
 
     if (c1L < c1R) TextAt(dc, T(L"start.col.drive"), RECT{ c1L, hdr.top, c1R, hdr.bottom }, g_pal.textDim, g_fontSmall);
     if (c2L < c2R) TextAt(dc, T(L"start.col.label"), RECT{ c2L, hdr.top, c2R, hdr.bottom }, g_pal.textDim, g_fontSmall);
     if (c3L < c3R) TextAt(dc, T(L"start.col.fs"),    RECT{ c3L, hdr.top, c3R, hdr.bottom }, g_pal.textDim, g_fontSmall);
-    if (showUsageCol && c4L < c4R) TextAt(dc, T(L"start.col.usage"), RECT{ c4L, hdr.top, c4R, hdr.bottom }, g_pal.textDim, g_fontSmall);
-    if (c5L < c5R) TextAt(dc, T(L"start.col.space"), RECT{ c5L, hdr.top, c5R, hdr.bottom }, g_pal.textDim, g_fontSmall,
-                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (spaceL < spaceR) TextAt(dc, T(L"start.col.space"), RECT{ spaceL, hdr.top, spaceR, hdr.bottom }, g_pal.textDim, g_fontSmall);
+    if (showUsageCol && usageL < usageR) TextAt(dc, T(L"start.col.usage"), RECT{ usageL, hdr.top, usageR, hdr.bottom }, g_pal.textDim, g_fontSmall);
 
     int y = hdr.bottom;
     for (size_t i = 0; i < g_driveRows.size(); ++i)
@@ -2572,36 +2623,43 @@ static void DrawStart(HDC target, const RECT& rc)
             COLORREF mainFg = dr.ready ? g_pal.text : g_pal.textDim;
             if (c1L < c1R) TextAt(dc, dr.root, RECT{ c1L, r.top, c1R, r.bottom }, mainFg, selected ? g_fontUIBold : g_fontUI);
             if (c2L < c2R) TextAt(dc, dr.label, RECT{ c2L, r.top, c2R, r.bottom }, mainFg, g_fontUI);
-            if (c3L < c3R) TextAt(dc, dr.fs, RECT{ c3L, r.top, c3R, r.bottom }, g_pal.textDim, g_fontSmall);
+            if (c3L < c3R)
+            {
+                std::wstring fs = dr.fs;
+                if (dr.usb || dr.remote)
+                {
+                    if (!fs.empty()) fs += L' ';
+                    fs += dr.usb ? L"[USB]" : T(L"start.drive_network");
+                }
+                TextAt(dc, fs, RECT{ c3L, r.top, c3R, r.bottom }, g_pal.textDim, g_fontSmall);
+            }
 
-            if (showUsageCol && c4L < c4R && dr.ready && dr.totalBytes > 0)
+            if (spaceL < spaceR)
+            {
+                std::wstring sp = dr.ready ? dr.freeTotal : std::wstring(T(L"start.drive_unready"));
+                TextAt(dc, sp, RECT{ spaceL, r.top, spaceR, r.bottom }, g_pal.textDim, g_fontUI);
+            }
+
+            if (showUsageCol && usageL < usageR && dr.ready && dr.totalBytes > 0)
             {
                 double pct = std::clamp((double)dr.usedBytes / (double)dr.totalBytes, 0.0, 1.0);
                 int pctW = S(36);
-                int barR = std::max(c4L + S(24), c4R - pctW - S(6));
+                int barR = usageR - pctW - S(6);
                 int barH = std::max(4, S(6));
                 int barY = r.top + (rowH - barH) / 2;
-                RECT track{ c4L, barY, barR, barY + barH };
+                RECT track{ usageL, barY, barR, barY + barH };
                 Fill(dc, track, g_pal.dark ? RGB(0x32, 0x32, 0x38) : RGB(0xDC, 0xE0, 0xE7));
-                int fillW = (int)std::round((barR - c4L) * pct);
+                int fillW = (int)std::round((barR - usageL) * pct);
                 if (fillW > 0)
                 {
                     COLORREF barCol = (pct >= 0.92) ? (g_pal.dark ? RGB(0xEF, 0x44, 0x44) : RGB(0xDC, 0x26, 0x26))
                                     : (pct >= 0.80) ? (g_pal.dark ? RGB(0xF5, 0x9E, 0x0B) : RGB(0xD9, 0x77, 0x06))
                                                     : g_pal.accent;
-                    Fill(dc, RECT{ c4L, barY, c4L + fillW, barY + barH }, barCol);
+                    Fill(dc, RECT{ usageL, barY, usageL + fillW, barY + barH }, barCol);
                 }
                 wchar_t pBuf[16]{};
                 _snwprintf_s(pBuf, _countof(pBuf), _TRUNCATE, L"%d%%", (int)std::round(pct * 100.0));
-                TextAt(dc, pBuf, RECT{ barR + S(6), r.top, c4R, r.bottom }, g_pal.textDim, g_fontSmall,
-                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            }
-
-            if (c5L < c5R)
-            {
-                std::wstring sp = dr.ready ? dr.freeTotal : std::wstring(T(L"start.drive_unready"));
-                TextAt(dc, sp, RECT{ c5L, r.top, c5R, r.bottom }, g_pal.textDim, g_fontUI,
-                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                TextAt(dc, pBuf, RECT{ barR + S(6), r.top, usageR, r.bottom }, g_pal.textDim, g_fontSmall);
             }
             Frame(dc, RECT{ r.left, r.bottom, r.right, r.bottom + 1 }, g_pal.border);
         }
@@ -3001,8 +3059,12 @@ static void LayoutMain(HWND hwnd)
     int tbH = S(40), tabH = S(30), stH = S(24);
     HideToolbarTip(hwnd);
     g_rcToolbar = { 0, 0, rc.right, tbH };
+    const int settingsLeft = rc.right - S(44) - g_settingsExtraWidth;
+    const int settingsWidth = S(36) + g_settingsExtraWidth;
+    g_rcSettings = { settingsLeft, S(6), settingsLeft + settingsWidth, S(6) + tbH - S(12) };
     if (g_settingsButton)
-        SetWindowPos(g_settingsButton, nullptr, rc.right - S(44), S(6), S(36), tbH - S(12),
+        SetWindowPos(g_settingsButton, nullptr, settingsLeft, g_rcSettings.top, settingsWidth,
+                     g_rcSettings.bottom - g_rcSettings.top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
     g_rcTabs = { 0, tbH, rc.right, tbH + tabH };
     g_rcStatus = { 0, rc.bottom - stH, rc.right, rc.bottom };
@@ -3052,8 +3114,8 @@ static bool IsToolEnabled(int id)
         case CMD_FILTERBAR:    return v != nullptr && !v->scanning && v->tree->Valid(v->tree->root);
         case CMD_DETAIL_MINUS: return hasActiveFocus && g_cfg.initialDetailLevel > 1;
         case CMD_DETAIL_PLUS:  return hasActiveFocus && g_cfg.initialDetailLevel < 15;
-        case CMD_EXPORT:       return hasView && !v->filterJob && !g_exportJob;
-        case CMD_SNAPSHOT:     return hasView;
+        case CMD_EXPORT:       return hasView && !v->filterJob && !g_outputJob;
+        case CMD_SNAPSHOT:     return hasView && !g_outputJob;
         default:               return false;
     }
 }
@@ -3104,6 +3166,15 @@ static void DrawToolbarButton(HDC dc, RECT r, int id, const wchar_t* label, wcha
     }
     if (!iconOnly || !glyph)
     {
+        if (id == CMD_DETAIL_MINUS || id == CMD_DETAIL_PLUS)
+        {
+            const int x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+            const int radius = std::max(3, S(3)), stroke = S(1);
+            Fill(dc, { x - radius, y, x + radius + 1, y + stroke }, fg);
+            if (id == CMD_DETAIL_PLUS)
+                Fill(dc, { x, y - radius, x + stroke, y + radius + 1 }, fg);
+            return;
+        }
         if (!iconOnly)
         {
             r.left += glyph ? S(8) + S(15) + S(5) : S(8);
@@ -3142,7 +3213,7 @@ static void DrawToolbar(HDC dc)
     const int valueWidth = S(24);
     const int detailWidth = cell * 2 + valueWidth - 2;
     const int detailCaption = MeasureStrW(dc, g_fontUI, T(L"tb.detail")) + S(8);
-    const int limit = std::max(S(8), (int)g_rcToolbar.right - S(52));
+    const int limit = std::max(S(8), (int)g_rcSettings.left - S(8));
     struct Item
     {
         const ToolDef* tool = nullptr;
@@ -3280,10 +3351,7 @@ static void DrawToolbar(HDC dc)
              L"⋯", L"tb.more", 0, true);
     }
     if (!g_settingsButton)
-    {
-        const int right = g_rcToolbar.right - S(8);
-        draw(CMD_CONFIG, RECT{ right - S(36), top, right, bottom }, L"⚙", L"tb.config.tip", 0, true);
-    }
+        draw(CMD_CONFIG, g_rcSettings, g_settingsLabel, L"tb.config.tip", g_settingsGlyph, true);
     Frame(dc, RECT{ 0, g_rcToolbar.bottom - 1, g_rcToolbar.right, g_rcToolbar.bottom }, g_pal.border);
 }
 
@@ -3387,10 +3455,10 @@ static LRESULT CALLBACK SettingsButtonProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             HideToolbarTip(owner);
             break;
         case WM_KEYDOWN:
-            if (wp == VK_F6 || wp == VK_ESCAPE)
+            if (wp == VK_ESCAPE)
             {
                 const ViewState* view = g_showStart ? nullptr : CurrentView();
-                SetFocus(view ? view->hwnd : owner);
+                SetFocus(view ? view->hwnd : (g_start ? g_start : owner));
                 return 0;
             }
             if (wp == VK_RETURN)
@@ -3398,6 +3466,10 @@ static LRESULT CALLBACK SettingsButtonProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
                 DoCommand(CMD_CONFIG);
                 return 0;
             }
+            if (HandleWorkspaceKey(msg, wp, lp)) return 0;
+            break;
+        case WM_SYSKEYDOWN:
+            if (HandleWorkspaceKey(msg, wp, lp)) return 0;
             break;
         case WM_NCDESTROY:
             RemoveWindowSubclass(hwnd, SettingsButtonProc, 1);
@@ -3526,9 +3598,9 @@ static void DrawStatus(HDC dc)
     {
         left = T(L"view.status.filtering");
     }
-    else if (g_exportJob)
+    else if (g_outputJob)
     {
-        left = T(L"view.status.exporting");
+        left = T(g_savingSnapshot ? L"view.status.saving_snapshot" : L"view.status.exporting");
     }
     else if (g_tabHoverIdx > 0)
     {
@@ -4349,209 +4421,6 @@ static bool RelaunchElevated(HWND owner, DWORD* outErr)
     return true;
 }
 
-namespace ss::ui {
-
-static constexpr const wchar_t* kShellRegBases[] = {
-    L"Software\\Classes\\Directory\\shell\\NeoSniffer",
-    L"Software\\Classes\\Directory\\Background\\shell\\NeoSniffer",
-    L"Software\\Classes\\Drive\\shell\\NeoSniffer",
-};
-
-static ShellIntegrationStatus g_shellStatus{};
-
-static bool ReadRegStringValue(HKEY root, const wchar_t* subKey, const wchar_t* valName, std::wstring& out)
-{
-    out.clear();
-    HKEY k = nullptr;
-    if (RegOpenKeyExW(root, subKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS) return false;
-    DWORD type = 0, cb = 0;
-    LSTATUS st = RegQueryValueExW(k, valName, nullptr, &type, nullptr, &cb);
-    if (st != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || cb < sizeof(wchar_t))
-    {
-        RegCloseKey(k);
-        return false;
-    }
-    std::wstring buf(cb / sizeof(wchar_t) + 1, L'\0');
-    st = RegQueryValueExW(k, valName, nullptr, &type, reinterpret_cast<BYTE*>(buf.data()), &cb);
-    RegCloseKey(k);
-    if (st != ERROR_SUCCESS) return false;
-    out = buf.c_str();
-    return !out.empty();
-}
-
-const ShellIntegrationStatus& GetShellIntegrationStatus()
-{
-    return g_shellStatus;
-}
-
-bool IsShellIntegrationRegistered()
-{
-    // P1: verify all 3 registry keys exist and point to the current executable path.
-    std::wstring exe(4096, L'\0');
-    DWORD n = GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size());
-    if (n == 0 || n >= exe.size()) return false;
-    exe.resize(n);
-    std::wstring expectedPrefix = L"\"" + exe + L"\"";
-
-    for (const wchar_t* base : kShellRegBases)
-    {
-        std::wstring cmdPath = std::wstring(base) + L"\\command";
-        std::wstring val;
-        if (!ReadRegStringValue(HKEY_CURRENT_USER, cmdPath.c_str(), L"", val))
-            return false;
-        if (val.size() < expectedPrefix.size() ||
-            _wcsnicmp(val.c_str(), expectedPrefix.c_str(), expectedPrefix.size()) != 0)
-            return false;
-    }
-    return true;
-}
-
-ShellIntegrationStatus ApplyShellIntegration(bool enable)
-{
-    ShellIntegrationStatus res{};
-    res.applied = true;
-    res.enabled = enable;
-    res.ok = true;
-    res.errorCode = ERROR_SUCCESS;
-
-    auto recordErr = [&](LSTATUS st, const wchar_t* op, const std::wstring& keyPath)
-    {
-        if (res.ok)
-        {
-            res.ok = false;
-            res.errorCode = st;
-            res.detail = std::wstring(op) + L" " + keyPath;
-        }
-    };
-
-    if (!enable)
-    {
-        bool anyDeleted = false;
-        for (const wchar_t* base : kShellRegBases)
-        {
-            HKEY probe = nullptr;
-            LSTATUS openSt = RegOpenKeyExW(HKEY_CURRENT_USER, base, 0, KEY_QUERY_VALUE, &probe);
-            if (openSt == ERROR_FILE_NOT_FOUND || openSt == ERROR_PATH_NOT_FOUND)
-                continue;
-            if (openSt == ERROR_SUCCESS && probe)
-                RegCloseKey(probe);
-            LSTATUS st = RegDeleteTreeW(HKEY_CURRENT_USER, base);
-            if (st == ERROR_SUCCESS)
-                anyDeleted = true;
-            else if (st != ERROR_FILE_NOT_FOUND && st != ERROR_PATH_NOT_FOUND)
-                recordErr(st, L"RegDeleteTreeW", base);
-        }
-        // P1: only notify Explorer when keys were actually removed (avoids desktop flicker on startup).
-        if (anyDeleted)
-            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-        g_shellStatus = res;
-        return res;
-    }
-
-    std::wstring exe(4096, L'\0');
-    DWORD n = GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size());
-    if (n == 0 || n >= exe.size())
-    {
-        DWORD err = GetLastError();
-        recordErr(err ? (LSTATUS)err : ERROR_GEN_FAILURE, L"GetModuleFileNameW", L"");
-        g_shellStatus = res;
-        return res;
-    }
-    exe.resize(n);
-
-    const wchar_t* label = ss::i18n::T(L"shell.menu_label");
-    std::wstring icon = L"\"" + exe + L"\",0";
-    std::wstring cmd = L"\"" + exe + L"\" scan \"%V\"";
-
-    // P1: skip registry writes & SHChangeNotify if all keys already match desired values.
-    bool alreadyExact = true;
-    for (const wchar_t* base : kShellRegBases)
-    {
-        std::wstring curLabel, curIcon, curCmd;
-        std::wstring cmdPath = std::wstring(base) + L"\\command";
-        if (!ReadRegStringValue(HKEY_CURRENT_USER, base, L"", curLabel) || curLabel != label ||
-            !ReadRegStringValue(HKEY_CURRENT_USER, base, L"Icon", curIcon) || curIcon != icon ||
-            !ReadRegStringValue(HKEY_CURRENT_USER, cmdPath.c_str(), L"", curCmd) || curCmd != cmd)
-        {
-            alreadyExact = false;
-            break;
-        }
-    }
-    if (alreadyExact)
-    {
-        g_shellStatus = res;
-        return res;
-    }
-
-    std::vector<const wchar_t*> writtenBases;
-    for (const wchar_t* base : kShellRegBases)
-    {
-        HKEY key = nullptr;
-        LSTATUS st = RegCreateKeyExW(HKEY_CURRENT_USER, base, 0, nullptr, REG_OPTION_NON_VOLATILE,
-                                     KEY_WRITE, nullptr, &key, nullptr);
-        if (st != ERROR_SUCCESS)
-        {
-            recordErr(st, L"RegCreateKeyExW", base);
-            break;
-        }
-        writtenBases.push_back(base);
-
-        st = RegSetValueExW(key, L"", 0, REG_SZ,
-                            reinterpret_cast<const BYTE*>(label),
-                            static_cast<DWORD>((wcslen(label) + 1) * sizeof(wchar_t)));
-        if (st != ERROR_SUCCESS)
-            recordErr(st, L"RegSetValueExW(Default)", base);
-
-        if (res.ok)
-        {
-            st = RegSetValueExW(key, L"Icon", 0, REG_SZ,
-                                reinterpret_cast<const BYTE*>(icon.c_str()),
-                                static_cast<DWORD>((icon.size() + 1) * sizeof(wchar_t)));
-            if (st != ERROR_SUCCESS)
-                recordErr(st, L"RegSetValueExW(Icon)", base);
-        }
-
-        if (res.ok)
-        {
-            HKEY cmdKey = nullptr;
-            std::wstring cmdKeyPath = std::wstring(base) + L"\\command";
-            st = RegCreateKeyExW(key, L"command", 0, nullptr, REG_OPTION_NON_VOLATILE,
-                                 KEY_WRITE, nullptr, &cmdKey, nullptr);
-            if (st != ERROR_SUCCESS)
-            {
-                recordErr(st, L"RegCreateKeyExW", cmdKeyPath);
-            }
-            else
-            {
-                st = RegSetValueExW(cmdKey, L"", 0, REG_SZ,
-                                    reinterpret_cast<const BYTE*>(cmd.c_str()),
-                                    static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
-                if (st != ERROR_SUCCESS)
-                    recordErr(st, L"RegSetValueExW(Default)", cmdKeyPath);
-                RegCloseKey(cmdKey);
-            }
-        }
-
-        RegCloseKey(key);
-        if (!res.ok) break;
-    }
-
-    if (!res.ok)
-    {
-        // P1: roll back partially written registry keys on failure so no half-registered state remains.
-        for (const wchar_t* base : writtenBases)
-            RegDeleteTreeW(HKEY_CURRENT_USER, base);
-    }
-    else
-    {
-        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-    }
-    g_shellStatus = res;
-    return res;
-}
-
-} // namespace ss::ui
-
 static void SyncShellIntegration(bool enable, bool logSuccess)
 {
     ss::ui::ShellIntegrationStatus st = ss::ui::ApplyShellIntegration(enable);
@@ -4678,8 +4547,8 @@ static void ApplyFilter(ViewState* v)
     wchar_t buf[1024] = {};
     if (v->editFilter) GetWindowTextW(v->editFilter, buf, _countof(buf));
     v->filterText = Trim(buf);
-    RebuildFilter(v);
     LogLine(std::wstring(ss::i18n::T(L"log.filter_applied")) + v->filterText);
+    RebuildFilter(v);
 }
 
 static void PublishFilter(ViewState* v, std::shared_ptr<Tree> result, std::vector<uint32_t> sources)
@@ -4732,6 +4601,12 @@ static void RebuildFilter(ViewState* v)
         }
     };
     v->filterJob = StartTreeJob(std::move(job));
+    if (!v->filterJob)
+    {
+        ClearFilter(v);
+        LogLine(ss::i18n::T(L"log.filter_start_failed"), LogLevel::Error);
+        ShowStatusNotice(ss::i18n::T(L"log.filter_start_failed"));
+    }
     RefreshMain();
 }
 
@@ -4821,6 +4696,17 @@ static void DoCommand(int cmd)
             if (!g_showStart && g_activeView >= 0 && g_activeView < (int)g_views.size())
                 CloseView(g_activeView);
             break;
+        case CMD_NEXT_TAB:
+        case CMD_PREV_TAB:
+        {
+            const int total = 1 + (int)g_views.size();
+            if (total > 1)
+            {
+                const int current = g_showStart ? 0 : g_activeView + 1;
+                ShowView((current + (cmd == CMD_NEXT_TAB ? 1 : -1) + total) % total - 1);
+            }
+            break;
+        }
         case CMD_COPY_PATH:
             if (v && !v->scanning)
             {
@@ -4841,41 +4727,14 @@ static void DoCommand(int cmd)
             break;
         case CMD_EXIT: PostMessageW(g_main, WM_CLOSE, 0, 0); break;
         case CMD_CONFIG: ShowConfigDlg(g_main); break;
-        case CMD_EXPORT: ShowExportDlg(g_main); break;
-        case CMD_SNAPSHOT:
-        {
-            using ss::i18n::T;
-            if (!v || v->scanning || !v->tree->Valid(v->tree->root)) { LogLine(T(L"log.snap_none")); break; }
-            std::vector<wchar_t> fileBuf(4096, L'\0');
-            std::wstring filter = MakeFileFilter({
-                { T(L"dlg.snap_filter_ssx"), L"*.ssx" },
-                { T(L"dlg.snap_filter_du"),  L"*.du" },
-            });
-            OPENFILENAMEW ofn{};
-            ofn.lStructSize = sizeof(ofn);
-            ofn.hwndOwner = g_main;
-            ofn.lpstrFilter = filter.c_str();
-            ofn.lpstrFile = fileBuf.data();
-            ofn.nMaxFile = (DWORD)fileBuf.size();
-            ofn.lpstrDefExt = L"ssx";
-            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-            if (GetSaveFileNameW(&ofn))
-            {
-                bool native = false;
-                if (SaveSnapshot(*v->tree, fileBuf.data(), native))
-                {
-                    std::wstring msg = std::wstring(T(L"log.snap_saved")) + std::wstring(fileBuf.data());
-                    LogLine(msg);
-                    ShowStatusNotice(msg);
-                }
-                else
-                {
-                    LogLine(std::wstring(T(L"log.snap_save_failed")) + L" · " + fileBuf.data(), LogLevel::Error);
-                    ShowStatusNotice(T(L"log.snap_save_failed"));
-                }
-            }
+        case CMD_FOCUS_SETTINGS:
+            if (GetFocus() == g_settingsButton)
+                SetFocus(v ? v->hwnd : (g_start ? g_start : g_main));
+            else if (g_settingsButton)
+                SetFocus(g_settingsButton);
             break;
-        }
+        case CMD_EXPORT: ShowExportDlg(g_main); break;
+        case CMD_SNAPSHOT: ShowSnapshotDlg(g_main); break;
         case CMD_BACK:
             if (v && !v->scanning && !v->back.empty())
             {
@@ -4934,9 +4793,10 @@ static void DoCommand(int cmd)
             if (v && !v->scanning && !v->isSnapshot) { StartScan(v, v->path); }
             break;
         case CMD_FILTERBAR:
+        case CMD_FOCUS_FILTER:
             if (v && !v->scanning && v->tree->Valid(v->tree->root))
             {
-                v->filterVisible = !v->filterVisible;
+                v->filterVisible = cmd == CMD_FOCUS_FILTER || !v->filterVisible;
                 v->hover = Node::kNone;
                 v->mouseX = -1;
                 if (v->editFilter)
@@ -5040,6 +4900,19 @@ static void DoCommand(int cmd)
     }
 }
 
+static bool HandleWorkspaceKey(UINT msg, WPARAM key, LPARAM state, bool editing)
+{
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0 ||
+        (msg == WM_SYSKEYDOWN && (state & (1L << 29)));
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const int command = ss::ui::WorkspaceShortcut(key, ctrl, alt, shift, editing);
+    if (!command || (command == CMD_MORE && g_overflowTools.empty())) return false;
+    if (command == CMD_STOP && !CanStopScan(g_showStart ? nullptr : CurrentView())) return false;
+    DoCommand(command);
+    return true;
+}
+
 // ---------------------------------------------------------------- main proc
 static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -5074,8 +4947,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
             if (!item || item->CtlID != CMD_CONFIG) break;
             Fill(item->hDC, item->rcItem, g_pal.toolbar);
-            const wchar_t glyph = g_hasIconFont && HasGlyph(0xE713, g_fontIcon) ? 0xE713 : 0;
-            DrawToolbarButton(item->hDC, item->rcItem, CMD_CONFIG, L"⚙", glyph, true, true,
+            DrawToolbarButton(item->hDC, item->rcItem, CMD_CONFIG, g_settingsLabel, g_settingsGlyph, true, true,
                               g_toolHoverId == CMD_CONFIG, (item->itemState & ODS_SELECTED) != 0);
             if ((item->itemState & ODS_FOCUS) && !(item->itemState & ODS_NOFOCUSRECT))
                 Frame(item->hDC, item->rcItem, g_pal.accent);
@@ -5168,7 +5040,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_SETTINGCHANGE:
             if (g_cfg.followSystemTheme && lp && _wcsicmp((const wchar_t*)lp, L"ImmersiveColorSet") == 0)
             {
-                bool sysDark = QuerySystemDarkMode();
+                bool sysDark = ss::ui::QuerySystemDarkMode();
                 if (sysDark != g_pal.dark) ApplyEffectiveTheme();
             }
             break;
@@ -5386,67 +5258,11 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         case WM_SYSKEYDOWN:
-        {
-            if (lp & (1 << 29)) // Alt held
-            {
-                if (wp == VK_LEFT)  { DoCommand(CMD_BACK); return 0; }
-                if (wp == VK_RIGHT) { DoCommand(CMD_FWD);  return 0; }
-                if (wp == VK_UP)    { DoCommand(CMD_UP);   return 0; }
-                if (wp == VK_DOWN && !g_overflowTools.empty()) { DoCommand(CMD_MORE); return 0; }
-            }
+            if (HandleWorkspaceKey(msg, wp, lp)) return 0;
             break;
-        }
         case WM_KEYDOWN:
         {
-            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            if (ctrl)
-            {
-                switch (wp)
-                {
-                    case 'N': DoCommand(CMD_NEW); return 0;
-                    case 'O': DoCommand(CMD_OPEN_FOLDER); return 0;
-                    case 'W': DoCommand(CMD_CLOSE_TAB); return 0;
-                    case 'C': DoCommand(CMD_COPY_PATH); return 0;
-                    case VK_OEM_COMMA: DoCommand(CMD_CONFIG); return 0;
-                    case VK_TAB:
-                    {
-                        int total = 1 + (int)g_views.size();
-                        if (total > 1)
-                        {
-                            int cur = g_showStart ? 0 : (g_activeView + 1);
-                            int next = (cur + (shift ? -1 : 1) + total) % total;
-                            ShowView(next == 0 ? -1 : next - 1);
-                        }
-                        return 0;
-                    }
-                    case VK_HOME: DoCommand(CMD_HOME); return 0;
-                    case VK_UP: DoCommand(CMD_UP); return 0;
-                    case VK_OEM_PLUS: case VK_ADD: DoCommand(CMD_DETAIL_PLUS); return 0;
-                    case VK_OEM_MINUS: case VK_SUBTRACT: DoCommand(CMD_DETAIL_MINUS); return 0;
-                    case 'F': DoCommand(CMD_FREE); return 0;
-                    case 'L': DoCommand(CMD_FILTERBAR); return 0;
-                    case 'U': DoCommand(CMD_UNKNOWN); return 0;
-                    case 'T': DoCommand(CMD_STYLE); return 0;
-                    case '1': DoCommand(CMD_TAG1); return 0;
-                    case '2': DoCommand(CMD_TAG2); return 0;
-                    case '3': DoCommand(CMD_TAG3); return 0;
-                    case '4': DoCommand(CMD_TAG4); return 0;
-                    case '0': DoCommand(CMD_TAG0); return 0;
-                }
-            }
-            if (wp == VK_F5) { DoCommand(CMD_REFRESH); return 0; }
-            if (wp == VK_F1) { DoCommand(CMD_HELP); return 0; }
-            if (wp == VK_F6 && g_settingsButton) { SetFocus(g_settingsButton); return 0; }
-            if (wp == VK_BACK) { DoCommand(shift ? CMD_FWD : CMD_BACK); return 0; }
-            if (wp == VK_ESCAPE)
-            {
-                if (ViewState* v = g_showStart ? nullptr : CurrentView(); v && v->scanning)
-                {
-                    DoCommand(CMD_STOP);
-                    return 0;
-                }
-            }
+            if (HandleWorkspaceKey(msg, wp, lp)) return 0;
             if (wp == VK_RETURN)
             {
                 if (ViewState* v = g_showStart ? nullptr : CurrentView(); v && ViewHasTreemapContent(v))
@@ -5522,7 +5338,7 @@ static void RefreshAuxWindows(bool updateText)
 static void StartExport(ViewState* v, const ExportConfig& cfg, const std::wstring& path, bool automatic)
 {
     const std::shared_ptr<const Tree> tree = v->usingFiltered ? v->filtered : v->tree;
-    if (v->filterJob || g_exportJob || !tree->Valid(tree->root)) return;
+    if (v->filterJob || g_outputJob || !tree->Valid(tree->root)) return;
     auto job = std::make_unique<TreeJob>();
     auto result = std::make_shared<ExportResult>();
     job->work = [tree, result, cfg, path, classes = g_cfg.classes](TreeJob&)
@@ -5532,7 +5348,7 @@ static void StartExport(ViewState* v, const ExportConfig& cfg, const std::wstrin
     job->finish = [result, path, automatic](TreeJob&)
     {
         using ss::i18n::T;
-        g_exportJob = nullptr;
+        g_outputJob = nullptr;
         RefreshMain();
         const wchar_t* log = automatic
             ? (result->ok ? L"log.auto_export_done" : L"log.auto_export_failed")
@@ -5545,25 +5361,92 @@ static void StartExport(ViewState* v, const ExportConfig& cfg, const std::wstrin
                         MB_OK | (result->ok ? MB_ICONINFORMATION : MB_ICONERROR));
         }
     };
-    g_exportJob = StartTreeJob(std::move(job));
+    g_savingSnapshot = false;
+    g_outputJob = StartTreeJob(std::move(job));
+    if (!g_outputJob)
+    {
+        LogLine(std::wstring(ss::i18n::T(L"log.export_failed")) + path, LogLevel::Error);
+        ShowStatusNotice(ss::i18n::T(L"log.output_start_failed"));
+    }
     RefreshMain();
+}
+
+static void ShowSnapshotDlg(HWND owner)
+{
+    using ss::i18n::T;
+    const ViewState* v = g_showStart ? nullptr : CurrentView();
+    if (g_outputJob || !v || v->scanning || !v->tree->Valid(v->tree->root)) return;
+    // Keep the unfiltered scan alive even if its view is closed or refreshed.
+    std::shared_ptr<const Tree> tree = v->tree;
+    std::vector<wchar_t> fileBuf(4096, L'\0');
+    std::wstring filter = MakeFileFilter({
+        { T(L"dlg.snap_filter_ssx"), L"*.ssx" },
+        { T(L"dlg.snap_filter_du"),  L"*.du" },
+    });
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter.c_str();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = fileBuf.data();
+    ofn.nMaxFile = (DWORD)fileBuf.size();
+    ofn.lpstrDefExt = L"ssx";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn) || g_outputJob) return;
+    const std::wstring path = fileBuf.data();
+    auto saved = std::make_shared<bool>(false);
+    auto job = std::make_unique<TreeJob>();
+    job->work = [tree = std::move(tree), path, saved](TreeJob&)
+    {
+        *saved = SaveSnapshot(*tree, path, false);
+    };
+    job->finish = [path, saved](TreeJob&)
+    {
+        g_outputJob = nullptr;
+        const std::wstring status = *saved ? std::wstring(T(L"log.snap_saved")) + path
+                                           : T(L"log.snap_save_failed");
+        LogLine(*saved ? status : status + L" · " + path, *saved ? LogLevel::Info : LogLevel::Error);
+        ShowStatusNotice(status);
+    };
+    g_savingSnapshot = true;
+    g_outputJob = StartTreeJob(std::move(job));
+    if (!g_outputJob)
+    {
+        LogLine(std::wstring(T(L"log.output_start_failed")) + L" · " + path, LogLevel::Error);
+        ShowStatusNotice(T(L"log.output_start_failed"));
+    }
+    RefreshMain();
+}
+
+static const wchar_t* ExportLabel(const ExportConfig& config)
+{
+    if (config.builtIn)
+    {
+        using ss::i18n::T;
+        if (config.name == L"Summary") return T(L"export.template.summary");
+        if (config.name == L"Simple file list") return T(L"export.template.files");
+        if (config.name == L"File report") return T(L"export.template.report");
+        if (config.name == L"First level") return T(L"export.template.first");
+        if (config.name == L"CSV") return T(L"export.template.csv");
+    }
+    return config.name.c_str();
 }
 
 static void ShowExportDlg(HWND owner)
 {
     using ss::i18n::T;
-    ViewState* v = CurrentView();
+    ViewState* v = g_showStart ? nullptr : CurrentView();
     if (!v || v->scanning || !v->tree->Valid(v->tree->root))
     {
         MessageBoxW(owner, T(L"export.no_view"), T(L"export.title"), MB_OK | MB_ICONINFORMATION);
         return;
     }
-    if (g_cfg.exports.empty()) return;
+    if (v->filterJob || g_outputJob || g_cfg.exports.empty()) return;
 
     std::vector<PopupMenuItem> items;
     items.reserve(g_cfg.exports.size());
     for (size_t i = 0; i < g_cfg.exports.size(); ++i)
-        items.push_back({ (int)(i + 1), g_cfg.exports[i].name, L"", false, false, true });
+        items.push_back({ (int)(i + 1), ExportLabel(g_cfg.exports[i]), L"", false, false, true });
 
     POINT pt{ 0, 0 };
     GetCursorPos(&pt);                 // open where the user clicked, not at the window corner
@@ -5587,7 +5470,9 @@ static void ShowExportDlg(HWND owner)
     ofn.lpstrFilter = filter.c_str();
     ofn.lpstrFile = fileBuf.data();
     ofn.nMaxFile = (DWORD)fileBuf.size();
-    ofn.lpstrDefExt = L"txt";
+    const bool csv = _wcsicmp(cfg.preferredExtension.c_str(), L".csv") == 0;
+    ofn.nFilterIndex = csv ? 2 : 1;
+    ofn.lpstrDefExt = csv ? L"csv" : L"txt";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (!GetSaveFileNameW(&ofn)) return;
 
@@ -5729,7 +5614,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     int winH = std::min((int)(work.bottom - work.top) - S(40), S(800));
     int winX = work.left + ((work.right - work.left) - winW) / 2;
     int winY = work.top + ((work.bottom - work.top) - winH) / 2;
-    HWND main = CreateWindowExW(0, kMainClass, AppTitle(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+    HWND main = CreateWindowExW(0, kMainClass, AppTitle().c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                                 winX, winY, winW, winH, nullptr, nullptr, inst, nullptr);
     if (!main)
     {
@@ -5765,7 +5650,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
             LogLine(std::wstring(ss::i18n::T(L"log.runas_failed")) + std::to_wstring(startupRunasErr) + L")");
     }
     if (g_cfg.shellIntegration)
-        SyncShellIntegration(true, false);
+    {
+        if (ss::ui::HasShellIntegrationEntries())
+            SyncShellIntegration(true, false);
+        else
+            g_cfg.shellIntegration = false;
+    }
 
     // ---- command line ----
     std::vector<std::wstring> args;
@@ -5827,11 +5717,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
                 auto view = std::find_if(g_views.begin(), g_views.end(),
                     [viewWindow](const auto& v) { return v->hwnd == viewWindow; });
                 if (view == g_views.end()) break;
-                if (!g_exportJob && !(*view)->scanning && !(*view)->filterJob)
+                if (!g_outputJob && !(*view)->scanning && !(*view)->filterJob)
                 {
                     if (exportStarted) break;
                     DoAutoExport(view->get(), r.exportName, r.exportPath);
-                    if (!g_exportJob) break;
+                    if (!g_outputJob) break;
                     exportStarted = true;
                 }
                 MsgWaitForMultipleObjects(0, nullptr, FALSE, INFINITE, QS_ALLINPUT);

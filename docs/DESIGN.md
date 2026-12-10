@@ -28,7 +28,7 @@ Each hard-link path contributes its logical size. The shared allocated bytes are
 
 ### Where Each Metric Appears
 
-- **Start page:** Lists ready and unready logical drives with label, filesystem, usage progress bar (`<80%` accent, `>=80%` amber, `>=92%` red, shown when table width `>= 560 px` at 96 DPI), and `Free / Total`.
+- **Start page:** Lists logical drives with their label, filesystem, and left-aligned `Free / Total`. The usage bar and percentage follow to the right when the table is at least 560 px wide at 96 DPI. The bar uses the accent color below 80%, amber from 80%, and red from 92%.
 - **Breadcrumb bar:**
   - Left: clickable ancestor chain from scan root to current focus (collapsing middle segments to `…` in narrow windows while preserving the current focus segment).
   - Right: the current folder's `Folder allocated X · Logical Y`. When filtered, both sizes reflect matching files in that folder, with a filter pill and a one-click `×` clear when space permits.
@@ -65,12 +65,12 @@ Every view tab transitions cleanly through explicit states rendered either on th
 ## Visual Hierarchy, DPI, and Theme Rules
 
 - **Nested containers:** Folders reserve a tinted header band and inner child-well padding. From outside to inside, folder fills lighten in dark mode and darken in light mode. The first few steps are controlled by `levelContrast` (`0..50`, default `25`) and taper at deeper levels. `borderContrast` (`0..50`) controls the seams. Dark uses light labels and Light uses dark labels. Tile fills adapt to preserve at least 4.5:1 contrast against size labels.
-- **Color modes (`Ctrl+T`):** Type Colors (default) colors files by extension group, which users can edit in **Settings → File Types**. Turning it off uses the uniform file color.
+- **Color modes (`Ctrl+T`):** Type Colors (default) colors files by extension group, which users can edit or reset in **Settings → File Types**. The default palette uses blue for ordinary files, muted rose for video, and warm copper for archives. Turning Type Colors off uses the uniform file color.
 - **Proportions bias (`-60..+60`):** Applied inside `SquarifyLayout`'s virtual aspect space so tiles bias taller/wider without ever overflowing or clipping outside the viewport.
 - **Zoom:** The default duration is 220 ms for new configurations. Existing configurations retain their saved duration.
 - **Unified sharp precision language:** All in-app chrome, toolbar controls, tabs, popup menus, filter chips, state buttons, Settings controls, Help dialog, treemap tooltips, and tag badges use crisp `0 px` square geometry with 1 px structural borders and a harmonized cool-neutral Dark/Light surface hierarchy, while top-level windows preserve Windows 11's native default outer corners.
 - **Toolbar:** **New Scan** opens Start for drive or folder selection. **Export…** opens the export format menu. **Snapshot** opens the save dialog for the active scan or snapshot. Log and Help follow the workspace controls, and the Settings gear stays at the right edge. A **More** menu (`Alt+Down`) holds secondary commands when space runs short. Toolbar tips appear below their buttons after a short delay.
-- **Help & MCP Guide:** Help opens **Quick Start**, with tabs for **Filter & Tags**, **MCP for AI**, and **CLI & Snapshots**. `F1` opens Quick Start, or Filter & Tags while the filter editor has focus. The MCP tab provides copyable setup instructions and JSON for the local MCP program.
+- **Help & MCP Guide:** Help opens **Quick Start**, with tabs for **Filter & Tags**, **Export & Snapshots**, **Command Line**, and **MCP for AI**. `F1` opens Quick Start, or Filter & Tags while the filter editor has focus. The MCP tab provides selectable setup instructions and JSON for the local MCP program.
 - **Per-Monitor V2 DPI:** Main window, Start page, views, Settings, Log, and Help windows scale dynamically via `WM_DPICHANGED` and `GetDpiForWindow`.
 - **Theme synchronization:** Supports `System` (default, reads `HKCU\...\Personalize\AppsUseLightTheme` and responds to `WM_SETTINGCHANGE` `ImmersiveColorSet`), `Dark`, and `Light`. Applies DWM dark title bar/caption/border attributes (`20`/`19`, `34`, `35`, `36`) and custom-draws toolbar, popups, tabs, status bar, tooltips, and dialogs. Where DWM supports custom caption colors, the main title bar and toolbar share a background in both themes.
 
@@ -80,24 +80,25 @@ Every view tab transitions cleanly through explicit states rendered either on th
 |---|---|
 | Drill into folder | Double-click folder tile, or `Enter` on selected folder |
 | Open file from a live scan | Double-click file tile to use its Windows association. Executables, scripts, and shortcuts prompt for confirmation. |
-| Navigate Back / Forward | `Backspace` / `Shift+Backspace`, `Alt+Left` / `Alt+Right`, or Mouse `XBUTTON1` / `XBUTTON2` |
-| Navigate Up / Root | `Ctrl+Up` or `Alt+Up` / `Ctrl+Home`, or click ancestor in breadcrumb bar |
+| Navigate Back / Forward | `Alt+←` (or `Backspace`) / `Alt+→`, or Mouse `XBUTTON1` / `XBUTTON2` |
+| Navigate Up / Root | `Alt+↑` / `Ctrl+Home`, or click an ancestor in the breadcrumb bar |
 | Open a folder's Windows context menu | Right-click its segment in the live scan breadcrumb bar |
 | Open Start / Browse / Settings | `Ctrl+N` / `Ctrl+O` / `Ctrl+,` |
 | Switch / Close tab | Click tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Ctrl+W`, tab `×`, or middle-click tab |
-| Filter bar | `Ctrl+L` toggle; `Enter` apply; `Esc` return focus (hides bar when empty); tooltips hide while filter edit has focus |
+| Filter bar | `Ctrl+F` open and focus, `Enter` apply, **Clear** remove the filter, and `Esc` return focus. Escape hides the bar when empty. `Ctrl+L` remains available as a toggle. |
 | Detail level | `Ctrl++` / `Ctrl+-` (`1..15`) |
-| Toggles | `Ctrl+T` File Classes, `Ctrl+F` Free Space, `Ctrl+U` Unknown Space |
+| Toggles | `Ctrl+T` Type Colors, `Ctrl+Shift+F` Free Space, `Ctrl+U` Unknown Space |
 | Tags & Clipboard | `Ctrl+1..4` toggle Red/Yellow/Green/Blue, `Ctrl+0` clear view tags, `Ctrl+C` copy selected/focused path |
 | Toolbar / Refresh / Stop / Help | `F6` focus Settings, `Alt+Down` open More when present, `F5` rescan, `Esc` stop active scan, `F1` open context-sensitive Help |
 | Explorer menu & Drag-Drop | Right-click non-virtual tile for native Shell context menu; drop folders or `.ssx`/`.sns`/`.du` snapshots onto window |
 | Start page keyboard | `Up` / `Down` select drive, `Enter` scan selected ready drive |
 
-The Start page refreshes drive data in the background after Windows reports a volume arrival or removal. Windows can hide mapped network drives in an elevated session. Run without administrator access to use those mappings.
+The Start page refreshes drive data in the background after Windows reports a volume arrival or removal. It labels detected USB and mapped network volumes beside the file system. The caption identifies elevated sessions. Windows can hide mapped network drives in an elevated session. Run without administrator access to use those mappings.
 
 ## Settings Scope vs. Legacy XML Compatibility
 
-- **General** contains theme, language, and Explorer context menu integration.
+- **General** contains theme, language, Explorer context menu integration, and portable configuration import, export, and reset.
+- **Force Unregister** removes the current user's NeoSniffer Explorer entries when you press OK, even if the portable XML cannot be saved. Startup refreshes existing entries when integration is enabled. Enable integration in Settings to register it again.
 - **Scanning** contains the preference for local NTFS MFT reads and the administrator startup and prompt options.
 - **About** includes **Check for updates**. It checks the latest stable GitHub release for a newer portable ZIP matching the running build's architecture and opens the release page if available.
 - **Treemap** contains virtual space visibility, sorting, file colors, tooltip contents, layout, animation, and the renderer selection under Advanced. Renderer changes apply after restart.

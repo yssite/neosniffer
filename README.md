@@ -1,116 +1,76 @@
 # NeoSniffer
 
-**English** | [简体中文](README_CN.md)
+**English** · [简体中文](README_CN.md)
+<!-- Add the website link here once the public URL is confirmed. -->
 
-An extremely lightweight native Win32 disk-space analyzer with a neat treemap,
-Per-Monitor V2 DPI, dark/light themes, direct NTFS `$MFT` scanning,
-and a standalone read-only MCP server.
+A native Windows disk space analyzer inspired by SpaceSniffer. See what’s taking up space in a zoomable treemap. The portable app is a single executable under 1 MB. It’s open source under the [MIT License](LICENSE).
 
-[Download NeoSniffer](https://github.com/yssite/neosniffer/releases/latest)
+**[Download the latest release for Windows (x64 / ARM64)](https://github.com/yssite/neosniffer/releases/latest)**
 
 ![NeoSniffer treemap in light and dark themes](docs/screenshot.webp)
 
-*Light and dark themes shown with demo data.*
+*Light and dark themes, shown with a demo snapshot.*
 
 ## Features
 
-| Feature | Details |
-|---|---|
-| Portable & lightweight | Single standalone GUI executable (**under 1 MB**), statically linked with no installer, no runtime, and no third-party DLLs — uses Windows system DLLs only |
-| High DPI | Per-Monitor V2 DPI scaling across the main window, views, Settings, Log, and Help windows |
-| System / Dark / Light theme | Follows Windows theme by default; Windows Phone-Inspired rugged UI Design |
-| Dual scan engine | Direct NTFS `$MFT` reading when elevated, with automatic fallback to parallel directory enumeration |
-| Nested treemap | Smooth nonlinear animation via hardware-accelerated Direct2D with V-Sync by default on supported devices, plus automatic or manual GDI fallback |
-| Filter DSL | Semicolon-separated AND filters with `\|` negation, e.g. `*.iso;>1gb;>2weeks;:red` |
-| Export templates | Built-in templates (`Summary`, `Simple file list`, `File report`, `First level`, `CSV`) using `{script}`, `if`, and `leftpad`/`rightpad` |
-| Snapshots | `.ssx` (native read/write), `.du` (text read/write), `.sns` (SpaceSniffer-compatible read) |
-| Check for updates | Settings → About checks the latest stable GitHub release and opens it when a newer portable ZIP is available for the running build's architecture |
-| Windows context menu | Right-click a directory segment in the live scan path bar to open the system menu for that folder |
-| Bilingual UI | English and Simplified Chinese, following the Windows UI language by default |
-| Explorer integration | Optional per-user (`HKCU`) “Analyze with NeoSniffer” context menu for folders, directory backgrounds, and drives. **Force Unregister** in General settings also removes entries from older copies. |
-| Diagnostic log | The Log button flags new warnings and errors, with details on scan fallback and incomplete directories |
-| MCP server | Standalone `NeoSniffer.Mcp.exe` speaking JSON-RPC 2.0 over stdio with 11 read-only analysis tools |
+- Zoom into folders in a Direct2D treemap, with GDI fallback. The interface scales per monitor. Open several scans in tabs and use the Windows context menu from the treemap or path bar.
+- Read NTFS `$MFT` directly when elevated. Parallel directory scanning works with standard permissions and on other file systems.
+- Filter by name, size, age, or tag. Save `.ssx` and `.du` snapshots or export reports and CSV in the background. Open legacy `.sns` files.
 
-## Requirements
+## Getting started
 
-- Windows 7 / 8.x / 10 / 11 (x64 or ARM64)
-- To build from source: [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) 20.x (`clang++` + `windres`/`llvm-rc`)
+1. Extract the ZIP for your PC and run `NeoSniffer.exe`. Choose **x64** for most Intel and AMD PCs or **ARM64** for Windows on Arm.
+2. Select a drive, press `Ctrl+O` to browse for a folder, or drop a folder or snapshot onto the window.
+3. Double-click a folder to zoom in. Press `Alt+←` or `Backspace` to go back, `Ctrl+F` to filter, or `F5` to rescan and pick up new files. Confirmed deletions update the live treemap.
 
-## Build
+Try `*.iso;>1gb` to find ISO files using more than 1 GiB of disk space. From a terminal in the extracted folder, you can also open a scan directly.
 
 ```powershell
-# x64
-powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64
-
-# Windows on ARM (cross-compile on x64)
-powershell -ExecutionPolicy Bypass -File build.ps1 -Target arm64
-
-# Build, run unit tests, and create portable release zip
-powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Test -Package
+.\NeoSniffer.exe scan D:\
 ```
 
-Output: `out\NeoSniffer.exe`, `out\NeoSniffer.Mcp.exe`. For full build and test details, see [docs/TESTING.md](docs/TESTING.md).
+Press `F1` for keyboard shortcuts, export and snapshot formats, and command-line examples. Use **Settings → General** to import or export the portable configuration or restore its defaults.
 
-## Usage
+Supports Windows 10 and 11. Windows 7 SP1 x64 requires the UCRT ([KB2999226](https://support.microsoft.com/en-us/servicing/os/windows/2020/04/update-for-universal-c-runtime-in-windows) or a later update that includes it). On Windows 7, testing has covered basic startup only. See [Windows compatibility testing](docs/TESTING.md#legacy-windows-vm-checklist).
 
-- Double-click `NeoSniffer.exe` and pick a drive, click **Browse Folder...** (`Ctrl+O`), or drop a folder or `.ssx` / `.sns` / `.du` snapshot onto the window. Run without administrator access if you need to scan mapped network drives.
-- Double-click a folder tile or press `Enter` on a selected folder to drill in. Use `Backspace`, `Alt+Left`, or the mouse Back button to go back. Press `Ctrl+L` to open the filter bar.
-- Double-click a file tile in live scan results to open it with its Windows association. Executables, scripts, and shortcuts ask for confirmation.
-- Confirmed deletions update live scan results and active filters. Press `F5` to include new files or refresh after a missed change.
-- **Settings → About → Open file** opens the configuration with the Windows default app for XML. Restart NeoSniffer to load edits.
-- To switch between Direct2D and GDI, open **Settings → Treemap → Advanced → Renderer (after restart)** (`Ctrl+,`). The change takes effect the next time NeoSniffer starts.
+Ordinary scans run without admin rights. Elevate for direct NTFS scanning. Builds are unsigned, so SmartScreen may prompt. The ZIP checksums are on [GitHub Releases](https://github.com/yssite/neosniffer/releases/latest).
 
-Command line:
+## MCP
 
-```powershell
-NeoSniffer.exe scan D:\
-NeoSniffer.exe scan D:\ scan E:\
-NeoSniffer.exe load snapshot.ssx filter "*.iso;>1gb"
-NeoSniffer.exe scan D:\ export "Summary" "report.txt" autoclose
-```
+Each ZIP includes `NeoSniffer.Mcp.exe`, an optional local MCP server. Its tools can inspect disk usage, find large files, and return reports through standard input and output. The tools have no write or delete operations.
 
-## MCP Server
-
-`NeoSniffer.Mcp.exe` speaks JSON-RPC 2.0 over local stdio and never modifies or deletes files.
-Available tools (11): `scan`, `list_children`, `largest_files`, `largest_folders`,
-`search`, `tree`, `file_types`, `duplicates`, `cleanup_candidates`, `volume_info`, `export_report`.
-
-- `export_report` returns bounded report text and a `truncated` flag over stdio (file exports are handled by the desktop app or CLI).
-- `duplicates` and `cleanup_candidates` are heuristic candidates for manual review only.
-- Scanned totals cover discovered files; volume total, used, and free bytes are reported separately.
+Open **Help → MCP for AI** to copy a configuration with the local executable path already filled in, or adapt this example for a JSON-based client.
 
 ```json
 {
   "mcpServers": {
     "neosniffer": {
-      "command": "<path-to-neosniffer>\\NeoSniffer.Mcp.exe",
+      "command": "C:\\Tools\\NeoSniffer\\NeoSniffer.Mcp.exe",
       "args": []
     }
   }
 }
 ```
 
-- Tip: Click **Help → MCP for AI** inside NeoSniffer to copy a ready-to-paste AI Agent setup prompt or pre-filled JSON config with your local `NeoSniffer.Mcp.exe` path.
+[MCP setup, tools and limits](docs/MCP.md)
 
-See [docs/MCP.md](docs/MCP.md) for full tool schemas, limits, and caching behavior.
+## Build from source
 
-## Known Limitations
+Install [llvm-mingw 20.x](https://github.com/mstorsjo/llvm-mingw/releases), add its `bin` directory to `PATH`, and run the build from the repository root.
 
-- Declining UAC when launching elevated continues in standard-user mode using directory enumeration.
-- Tests use synthetic MFT records and an isolated NTFS directory for hard links, resident data, sparse files, and named streams. Raw-volume tests need elevated access. Native 4Kn, unusual UNC paths, and mixed-DPI transitions still require real-hardware checks.
-- Legacy `.sns` snapshots do not store explicit parent IDs; folder nesting is inferred by aggregate size and can be ambiguous when adjacent folders share the same size.
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64
+powershell -ExecutionPolicy Bypass -File build.ps1 -Target arm64
+```
+
+The GUI and MCP executables go to `out\` for x64 and `out\arm64\` for ARM64. See [Building and testing](docs/TESTING.md) for test and packaging commands.
 
 ## Documentation
 
-- [Architecture](docs/ARCHITECTURE.md) · [Product & UX Design](docs/DESIGN.md) · [Formats & CLI](docs/FORMATS.md) · [MCP Protocol](docs/MCP.md) · [Building & Testing](docs/TESTING.md)
-- [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Formats and CLI](docs/FORMATS.md) · [Architecture](docs/ARCHITECTURE.md) · [Design](docs/DESIGN.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
-## Disclaimer
+The GUI has no telemetry and checks for updates only when requested from Settings → About.
 
-NeoSniffer is an **unofficial, independent reimplementation**. It contains no code from the
-original SpaceSniffer by Umberto Uderzo and is not affiliated with or endorsed by its author.
-It reads SpaceSniffer snapshot and configuration formats for interoperability only.
+NeoSniffer is an independent implementation of the treemap workflow popularized by Umberto Uderzo’s SpaceSniffer, with support for reading its snapshots and configuration.
 
-## License
-
-MIT — see [LICENSE](LICENSE).
+AI coding tools assist development. The maintainer reviews and tests the changes.

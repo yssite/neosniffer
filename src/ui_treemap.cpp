@@ -591,7 +591,7 @@ inline COLORREF ComputeBoxColor(const ss::Node& node, int depth, const TreemapSt
     } else {
         if (isFolder || isDrive) {
             hsl.l = ClampVal(hsl.l * 1.30, 0.59, 0.73);
-            hsl.s = ClampVal(hsl.s * 1.02, 0.0, 0.68);
+            hsl.s = ClampVal(hsl.s * 0.87, 0.0, 0.68);
         } else if (isFree) {
             hsl.l = ClampVal(hsl.l * 1.85, 0.56, 0.69);
             hsl.s = ClampVal(hsl.s * 1.10, 0.0, 0.55);
@@ -599,7 +599,8 @@ inline COLORREF ComputeBoxColor(const ss::Node& node, int depth, const TreemapSt
             hsl.l = ClampVal(hsl.l * 1.90, 0.60, 0.74);
             hsl.s = ClampVal(hsl.s * 1.10, 0.0, 0.55);
         } else {
-            hsl.l = ClampVal(hsl.l * (usedClassColor ? 1.22 : 1.15), 0.61, 0.78);
+            hsl.l = ClampVal(hsl.l * (usedClassColor ? 1.28 : 1.21), 0.64, 0.80);
+            hsl.s *= 0.90;
         }
     }
 
@@ -607,13 +608,13 @@ inline COLORREF ComputeBoxColor(const ss::Node& node, int depth, const TreemapSt
     int levels = ClampVal(depth - 1, 0, 16);
     if (lc > 0 && (isFolder || isDrive)) {
         const double contrast = static_cast<double>(lc) / 50.0;
-        const double strength = 0.57 * contrast / (0.12 + contrast);
+        const double strength = (style.dark ? 0.57 : 0.67) * contrast / (0.12 + contrast);
         hsl.l += (style.dark ? 0.26 : -0.31) * strength;
         const COLORREF inner = FitTileContrast(HslToRgb(hsl), style.dark);
         const COLORREF outer = style.dark ? RGB(0, 0, 0) : RGB(255, 255, 255);
         // Start with a readable inner shade. Moving toward the theme surface
         // for outer levels preserves contrast without clipping adjacent bands.
-        return BlendColor(inner, outer, strength / (1.0 + levels * 0.55));
+        return BlendColor(inner, outer, strength / (1.0 + levels * (style.dark ? 0.55 : 0.90)));
     }
     if (lc > 0 && levels > 0) {
         const double contrast = static_cast<double>(lc) / 50.0;
@@ -1626,7 +1627,8 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
         sb.depth            = depth;
         sb.rc               = rc;
         sb.fill             = fill;
-        sb.headerBg         = BlendColor(fill, style.dark ? RGB(0, 0, 0) : RGB(255, 255, 255), 0.18);
+        sb.headerBg         = BlendColor(fill, style.dark ? RGB(0, 0, 0) : RGB(255, 255, 255),
+                                         style.dark ? 0.18 : 0.12);
         sb.hasDrawnChildren = false;
         items.push_back(sb);
     }
@@ -1660,7 +1662,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
     const int bc = ClampVal(style.borderContrast, 0, 50);
     const double outerSeamStr = (bc <= 0) ? 0.0 : (0.34 + 0.50 * (static_cast<double>(bc) / 50.0));
     const double innerSeamStr = (bc <= 0) ? 0.22 : MinVal(0.90, outerSeamStr + 0.14);
-    const COLORREF seamTarget = style.dark ? RGB(0x0A, 0x0B, 0x0F) : RGB(0x1E, 0x22, 0x2A);
+    const COLORREF seamTarget = style.dark ? RGB(0x0A, 0x0B, 0x0F) : RGB(0x4D, 0x5C, 0x70);
 
     int hoverItemIdx = -1;
     int selectedItemIdx = -1;
@@ -1678,7 +1680,8 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
         int h = RectH(sb.rc);
 
         if (bc > 0 && w >= 3 && h >= 3) {
-            COLORREF borderCol = BlendColor(sb.fill, seamTarget, outerSeamStr);
+            const double seam = (style.dark || sb.hasDrawnChildren) ? outerSeamStr : outerSeamStr * 0.72;
+            COLORREF borderCol = BlendColor(sb.fill, seamTarget, seam);
             paint.Fill(sb.rc, borderCol);
             RECT inner{ sb.rc.left + 1, sb.rc.top + 1, sb.rc.right - 1, sb.rc.bottom - 1 };
             paint.Fill(inner, sb.fill);
@@ -1689,7 +1692,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
         if (sb.hasDrawnChildren && w >= 8 && h >= 18) {
             ContainerGeometry geom = ComputeContainerGeometry(sb.rc, sb.depth, dpi);
 
-            // 1) Draw the header with a darker fill.
+            // 1) Distinguish the header from the child well with a tinted fill.
             if (geom.headerRect.right > geom.headerRect.left &&
                 geom.headerRect.bottom > geom.headerRect.top) {
                 paint.Fill(geom.headerRect, sb.headerBg);

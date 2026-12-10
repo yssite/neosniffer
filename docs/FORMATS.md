@@ -4,7 +4,7 @@ This document specifies the data formats, domain-specific languages, configurati
 
 ## 1. Filter DSL (`FilterExpr`)
 
-Filters are shared by the GUI filter bar (`Ctrl+L`), CLI `filter`, and MCP `search`.
+Filters are shared by the GUI filter bar (`Ctrl+F`), CLI `filter`, and MCP `search`.
 
 - Terms are separated by semicolons `;` and combined with logical **AND**.
 - Prefix a term with `|` to **negate** it (e.g. `|*.exe`).
@@ -45,6 +45,9 @@ Export templates evaluate once per node in pre-order traversal (children sorted 
 - Structure: `isfile`, `isfolder`, `iscontainer`, `nestinglevel`, `count` / `localcount` (direct children), `filecount`, `foldercount`, `containsfiles`, `containsfolders`
 
 ### Built-in Export Configurations
+
+The GUI localizes the preset labels. Use the names below in CLI commands with any UI language. GUI reports use the scan's root and honor the active filter.
+
 1. `Summary` (`.txt`)
 2. `Simple file list` (`.txt`)
 3. `File report` (`.txt`)
@@ -60,6 +63,8 @@ Export templates evaluate once per node in pre-order traversal (children sorted 
 | **`.sns`** (legacy SpaceSniffer binary) | Read (core API also has writer) | 512 MiB | Interoperability format; preserves file slack (`disk = size + slack`), attributes, and timestamps. |
 
 SSX and DU store the allocation charged to each path at save time. They have no field for the shared identity of hard links, so reopening a snapshot preserves the charge but cannot reassign it when filtering.
+
+The GUI saves the full unfiltered scan or opened snapshot on a background worker. Navigating or closing its tab can continue while the worker owns the tree.
 
 ### `.ssx` (`SSX1`) Wire Layout
 All integers are little-endian; max tree depth is `512`. Truncated records or trailing bytes are rejected.
@@ -92,9 +97,10 @@ All integers are little-endian; max tree depth is `512`. Truncated records or tr
 - **Location & fallback:** Both `NeoSniffer.exe` and `NeoSniffer.Mcp.exe` look for `NeoSnifferConfig.xml` beside the executable and fall back to reading `SpaceSnifferConfig.xml` if absent.
 - **Atomic save:** `AppConfig::Save()` writes UTF-8 XML to a unique `.tmp.<pid>.<tid>.<tick>` sibling, calls `FlushFileBuffers`, and swaps into place via `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`. If replacement fails (e.g., locked file), the previous file remains intact and Settings reports the failure.
 - **External edits:** The GUI checks whether the configuration changed on disk before saving. An edit made while the GUI is open is loaded at the next launch. `zoomTimeMs` defaults to 220 for new configurations, and a saved value takes precedence.
-- **Validation:** `AppConfig::Load()` requires both `<SpaceSnifferConfig` and closing `</SpaceSnifferConfig>` before applying any values.
+- **Validation:** `AppConfig::Load()` checks for a top-level `<SpaceSnifferConfig>` with its closing tag before applying values. The Settings import picker accepts XML up to 16 MiB.
+- **Settings → General:** Import and Restore Defaults replace the dialog's draft. Press OK to apply it to the active portable configuration. Export writes the current draft to the selected XML file.
 - **Structure:** Root `<SpaceSnifferConfig>` with scalar settings, `<colors>` (`#AARRGGBB` hex colors plus `levelContrast`/`borderContrast`), and `<fileGroups><fileGroup><name/><extensions/><color/></fileGroup></fileGroups>`.
-- **Default file groups:** The 1.2.0 defaults replace the exact earlier built-in preset when loading a configuration. Custom names, membership, colors, and order are preserved.
+- **Default file groups:** Pre-1.2.0 stock groups upgrade to the current defaults. Previous stock Video and Archive swatches and the stock ordinary file color upgrade by value. Custom swatches and file-type lists are preserved, and the default Video list includes MXF. An explicitly empty group list stays empty.
 - **Named NTFS streams:** Set `<scanADS>true</scanADS>` to include named file streams in allocated bytes in both scan modes. Logical file size remains the unnamed stream length. In directory mode this adds a metadata query per accessible non-reparse file, so the option is off by default.
 - **Compatibility-only keys:** `refreshDelayMs`, `useRealZoom`, `mouseHover`, `logPopup`, `logIssue`, `logWarning` are preserved on load/save for SpaceSniffer XML compatibility even though they are not shown in Settings UI.
 
