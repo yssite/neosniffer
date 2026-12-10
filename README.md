@@ -15,7 +15,8 @@ A native Windows disk space analyzer inspired by SpaceSniffer. See what’s taki
 
 - Zoom into folders in a Direct2D treemap, with GDI fallback. The interface scales per monitor. Open several scans in tabs and use the Windows context menu from the treemap or path bar.
 - Read NTFS `$MFT` directly when elevated. Parallel directory scanning works with standard permissions and on other file systems.
-- Filter by name, size, age, or tag. Save `.ssx` and `.du` snapshots or export reports and CSV in the background. Open legacy `.sns` files.
+- Filter by name, size, age, or tag. Export CSV, TXT, or JSON reports with sorting, hierarchy, modification time, and depth options.
+- Save compressed `.ssx`, legacy-compatible `.ssx`, or plain-text `.du` snapshots. Open either `.ssx` format, `.du`, or legacy `.sns` files.
 
 ## Getting started
 
@@ -23,10 +24,11 @@ A native Windows disk space analyzer inspired by SpaceSniffer. See what’s taki
 2. Select a drive, press `Ctrl+O` to browse for a folder, or drop a folder or snapshot onto the window.
 3. Double-click a folder to zoom in. Press `Alt+←` or `Backspace` to go back, `Ctrl+F` to filter, or `F5` to rescan and pick up new files. Confirmed deletions update the live treemap.
 
-Try `*.iso;>1gb` to find ISO files using more than 1 GiB of disk space. From a terminal in the extracted folder, you can also open a scan directly.
+Try `*.iso;>1gb` to find ISO files using more than 1 GiB of disk space. In PowerShell, use `nogui` and pipe to `Out-Host` to display logs and wait for completion.
 
 ```powershell
-.\NeoSniffer.exe scan D:\
+.\NeoSniffer.exe nogui scan D:\ filter ">100mb" export Summary report.txt | Out-Host
+.\NeoSniffer.exe help | Out-Host
 ```
 
 Press `F1` for keyboard shortcuts, export and snapshot formats, and command-line examples. Use **Settings → General** to import or export the portable configuration or restore its defaults.

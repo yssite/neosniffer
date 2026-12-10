@@ -1,4 +1,5 @@
 #include "i18n.h"
+#include "core.h"
 #include "app_version.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -33,7 +34,7 @@ constexpr Entry kTable[] = {
     { L"help.cli.title",     L"命令行帮助",                        L"Command Line Help" },
     { L"help.mcp.title",     L"MCP 使用帮助",                      L"MCP Usage Help" },
     { L"about.title",        L"关于 NeoSniffer",                   L"About NeoSniffer" },
-    { L"export.title",       L"NeoSniffer 导出",                   L"NeoSniffer Export" },
+    { L"export.title",       L"导出 - NeoSniffer",                 L"Export - NeoSniffer" },
 
     // ---- toolbar buttons & tooltips ----
     { L"tb.new",             L"新建扫描",                          L"New Scan" },
@@ -206,6 +207,7 @@ constexpr Entry kTable[] = {
     { L"log.style",              L"样式: ",                        L"Style: " },
     { L"log.export_done",        L"导出完成: ",                    L"Export completed: " },
     { L"log.export_failed",      L"导出失败: ",                    L"Export failed: " },
+    { L"log.drop_filter_failed", L"无法启用管理员窗口的资源管理器拖放（Win32 错误 ", L"Could not enable Explorer drops into the elevated window (Win32 " },
     { L"log.auto_export_done",   L"自动导出完成: ",                L"Auto export completed: " },
     { L"log.auto_export_failed", L"自动导出失败: ",                L"Auto export failed: " },
     { L"log.shell_reg_ok",       L"资源管理器右键菜单已注册",      L"Explorer context menu registered" },
@@ -221,20 +223,25 @@ constexpr Entry kTable[] = {
     { L"dlg.snap_open_title",    L"打开快照",                      L"Open Snapshot" },
     { L"dlg.snap_open_filter",   L"支持的快照 (*.ssx;*.sns;*.du)", L"Supported Snapshots (*.ssx;*.sns;*.du)" },
     { L"dlg.snap_filter_ssx",    L"NeoSniffer 快照 (*.ssx)",       L"NeoSniffer Snapshot (*.ssx)" },
+    { L"dlg.snap_filter_compressed", L"NeoSniffer 快照（压缩，*.ssx）", L"NeoSniffer Snapshot (Compressed, *.ssx)" },
+    { L"dlg.snap_filter_uncompressed", L"NeoSniffer 快照（兼容旧版，*.ssx）", L"NeoSniffer Snapshot (Legacy Compatible, *.ssx)" },
     { L"dlg.snap_filter_sns",    L"SpaceSniffer 快照 (*.sns)",     L"SpaceSniffer Snapshot (*.sns)" },
     { L"dlg.snap_filter_du",     L"DU 文本 (*.du)",                L"DU Text (*.du)" },
     { L"dlg.export_filter_txt",  L"文本 (*.txt)",                  L"Text (*.txt)" },
     { L"dlg.export_filter_csv",  L"CSV (*.csv)",                   L"CSV (*.csv)" },
     { L"dlg.export_filter_all",  L"所有文件 (*.*)",                L"All Files (*.*)" },
     { L"export.no_view",         L"当前没有可导出的视图。",        L"There is no active view to export." },
-    { L"export.done_msg",        L"导出完成:\n",                   L"Export completed:\n" },
     { L"export.fail_msg",        L"导出失败:\n",                   L"Export failed:\n" },
     { L"export.cfg_not_found",   L"找不到导出配置: ",              L"Export configuration not found: " },
-    { L"export.template.summary", L"汇总",                         L"Summary" },
-    { L"export.template.files",   L"简明文件列表",                 L"Simple file list" },
-    { L"export.template.report",  L"文件报告",                     L"File report" },
-    { L"export.template.first",   L"顶层项目",                     L"First level" },
-    { L"export.template.csv",     L"CSV 表格",                     L"CSV" },
+    { L"export.format",          L"格式",                          L"Format" },
+    { L"export.sort",            L"排序",                          L"Sort by" },
+    { L"export.sort.size",       L"↓ 大小",                        L"↓ Size" },
+    { L"export.sort.modified",   L"↓ 日期",                        L"↓ Date" },
+    { L"export.hierarchy",       L"树状结构",                      L"Tree structure" },
+    { L"export.modified",        L"包含修改时间",                  L"Include modified time" },
+    { L"export.depth",           L"目录深度",                      L"Directory depth" },
+    { L"export.save",            L"导出",                          L"Export" },
+    { L"export.open_folder_failed", L"无法打开导出目录: ",          L"Could not open export folder: " },
 
     // ---- treemap tooltip ----
     { L"tip.disk_size",          L"磁盘占用 ",                     L"Disk " },
@@ -423,6 +430,45 @@ const wchar_t* T(const wchar_t* key)
     }
     // Unknown key: return key itself so English mode never gets Chinese or an empty label.
     return key;
+}
+
+std::wstring DescribeScanIssue(const ScanDiagnostic& diagnostic)
+{
+    const wchar_t* key = nullptr;
+    switch (diagnostic.issue)
+    {
+        case ScanIssue::None: return {};
+        case ScanIssue::EmptyTarget: key = L"scan.issue.empty"; break;
+        case ScanIssue::NonNtfs: key = L"scan.issue.non_ntfs"; break;
+        case ScanIssue::LocalVolumeRequired: key = L"scan.issue.local_volume"; break;
+        case ScanIssue::OpenVolume: key = L"scan.issue.open_volume"; break;
+        case ScanIssue::VolumeData: key = L"scan.issue.volume_data"; break;
+        case ScanIssue::RecordLayout: key = L"scan.issue.record_layout"; break;
+        case ScanIssue::MftRuns: key = L"scan.issue.mft_runs"; break;
+        case ScanIssue::MftCoverage: key = L"scan.issue.mft_coverage"; break;
+        case ScanIssue::MftRead: key = L"scan.issue.mft_read"; break;
+        case ScanIssue::MftRecord: key = L"scan.issue.mft_record"; break;
+        case ScanIssue::MftAttributeList: key = L"scan.issue.mft_attrlist"; break;
+        case ScanIssue::MftExtension: key = L"scan.issue.mft_extension"; break;
+        case ScanIssue::MftRoot: key = L"scan.issue.mft_root"; break;
+        case ScanIssue::MftScope: key = L"scan.issue.mft_scope"; break;
+        case ScanIssue::MftTotals: key = L"scan.issue.mft_totals"; break;
+        case ScanIssue::DirectoryOpen: key = L"scan.issue.dir_open"; break;
+        case ScanIssue::DirectoryRead: key = L"scan.issue.dir_read"; break;
+    }
+    std::wstring reason = T(key);
+    if (diagnostic.record >= 0)
+        reason += L" · " + std::wstring(T(L"log.mft_record")) + std::to_wstring(diagnostic.record);
+    if (diagnostic.error != ERROR_SUCCESS)
+    {
+        reason += L" (Win32 " + std::to_wstring(diagnostic.error) + L")";
+        wchar_t systemMessage[512]{};
+        if (FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS |
+                           FORMAT_MESSAGE_MAX_WIDTH_MASK, nullptr, diagnostic.error, 0,
+                           systemMessage, _countof(systemMessage), nullptr))
+            reason += L" " + Trim(systemMessage);
+    }
+    return reason;
 }
 
 } // namespace ss::i18n

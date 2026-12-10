@@ -302,7 +302,9 @@ std::wstring ExportPreview(const Tree& t, uint32_t root, const ExportConfig& cfg
                            size_t maxNodes, size_t maxChars, bool& truncated);
 
 // ---------------------------------------------------------------- snapshot
-bool SaveSnapshot(const Tree& t, const std::wstring& path, bool nativeSns);
+enum class SnapshotFormat { Ssx, CompressedSsx, Sns };
+bool SnapshotCompressionAvailable();
+bool SaveSnapshot(const Tree& t, const std::wstring& path, SnapshotFormat format = SnapshotFormat::Ssx);
 bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error);
 
 // ---------------------------------------------------------------- equality/dup helpers

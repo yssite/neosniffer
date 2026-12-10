@@ -1,6 +1,6 @@
 # NeoSniffer Formats, DSLs, and CLI Specification
 
-This document specifies the data formats, domain-specific languages, configuration XML, and GUI command-line interface implemented in `src/core_features.cpp` and `src/main.cpp`.
+This document specifies NeoSniffer's file formats, filter and export template syntax, portable configuration, and command-line interface.
 
 ## 1. Filter DSL (`FilterExpr`)
 
@@ -27,7 +27,7 @@ Examples:
 
 ## 2. Export Template DSL (`ExportPreview` / `ExportRun`)
 
-Export templates evaluate once per node in pre-order traversal (children sorted by `fineSorting`: `size` or `name`, depth capped at 512).
+Command-line exports use the named templates below. Templates evaluate once per node in pre-order traversal (children sorted by `fineSorting`: `size` or `name`, depth capped at 512).
 
 ### Syntax
 - `{script}`: Optional marker; everything before `{script}` is skipped.
@@ -46,7 +46,7 @@ Export templates evaluate once per node in pre-order traversal (children sorted 
 
 ### Built-in Export Configurations
 
-The GUI localizes the preset labels. Use the names below in CLI commands with any UI language. GUI reports use the scan's root and honor the active filter.
+Use these English names in CLI commands with any UI language. Template names are case-insensitive. Commands can also use templates in the portable configuration by name.
 
 1. `Summary` (`.txt`)
 2. `Simple file list` (`.txt`)
@@ -54,15 +54,27 @@ The GUI localizes the preset labels. Use the names below in CLI commands with an
 4. `First level` (`.txt`)
 5. `CSV` (`.csv`)
 
+### Reports from the Export Dialog
+
+The dialog exports files and directories beneath the scan or snapshot root and applies the active filter. It skips free space, unknown space, and other virtual entries. Size sorting uses allocated bytes. Date sorting uses modification time with the newest first. With **Tree structure** selected, items are sorted within each folder. Clearing the option sorts the entire report together. Depth `1` includes the root's immediate children. The slider accepts `1`–`50` and `∞` uses the full supported tree depth (up to 512).
+
+- **CSV** uses comma-separated UTF-8 with a BOM for spreadsheet applications. **TXT** uses tab-separated UTF-8. Both include path, kind, allocated bytes, logical bytes, and depth. Tree mode adds an indented name column.
+- **JSON** uses UTF-8 and contains the scan root and an `items` array. In tree mode each folder contains a `children` array. Each item includes its name, path, kind, both sizes in bytes, and depth.
+- **Include modified time** adds an ISO 8601 UTC timestamp. Missing timestamps are blank in CSV/TXT and `null` in JSON.
+
+Reports are written in the background, and Explorer opens the destination folder after a successful write.
+
 ## 3. Snapshot Formats (`SaveSnapshot` / `LoadSnapshot`)
 
 | Format | GUI Support | Max File Size | Fidelity & Notes |
 |---|---|---|---|
-| **`.ssx`** (`SSX1` binary) | Read & Write | 512 MiB | Native format; preserves logical size, allocated size, attributes, timestamps, tags, file class group, and exact hierarchy. |
+| **`.ssx`** (`SSZ1` compressed, `SSX1` uncompressed) | Read & Write | 512 MiB before compression | Native format. Preserves logical size, allocated size, attributes, timestamps, tags, file class group, and hierarchy. |
 | **`.du`** (UTF-8 text) | Read & Write | 256 MiB | Portable text format; single size column (disk size), so logical and allocated size are equal on load. |
 | **`.sns`** (legacy SpaceSniffer binary) | Read (core API also has writer) | 512 MiB | Interoperability format; preserves file slack (`disk = size + slack`), attributes, and timestamps. |
 
 SSX and DU store the allocation charged to each path at save time. They have no field for the shared identity of hard links, so reopening a snapshot preserves the charge but cannot reassign it when filtering.
+
+On Windows 10 and 11, compressed `.ssx` is the default. Older NeoSniffer versions and Windows 7 can use the **Legacy Compatible** `.ssx` option. NeoSniffer detects either format from the file signature, so existing files retain the same extension and open as before. On Windows without the Compression API, the save dialog offers uncompressed `.ssx` and `.du`.
 
 The GUI saves the full unfiltered scan or opened snapshot on a background worker. Navigating or closing its tab can continue while the worker owns the tree.
 
@@ -79,6 +91,10 @@ All integers are little-endian; max tree depth is `512`. Truncated records or tr
   - `created: uint64`, `modified: uint64`, `accessed: uint64` (Win32 `FILETIME`)
   - `tag: uint8`, `group: int16`
   - `childCount: uint32` (must be `0` for non-folders), followed by `childCount` child nodes.
+
+### Compressed `.ssx` (`SSZ1`)
+
+A four-byte `SSZ1` signature is followed by blocks. Each block has a little-endian `uint32` decoded length, a `uint32` stored length, and the stored bytes. Each decoded block is 1 MiB except for the last one, which can be shorter. Equal lengths indicate an uncompressed block. Smaller stored blocks use Windows XPRESS Huffman in buffer mode. Concatenating the decoded blocks yields a complete `SSX1` stream. The loader checks framing and the 512 MiB decoded limit before allocating the output buffer.
 
 ### `.sns` Legacy Layout & Caveat
 - Stream of records `[0x02][type:u8][nameLen:u32][base64(UTF-8 name)][payload]`:
@@ -104,25 +120,31 @@ All integers are little-endian; max tree depth is `512`. Truncated records or tr
 - **Named NTFS streams:** Set `<scanADS>true</scanADS>` to include named file streams in allocated bytes in both scan modes. Logical file size remains the unnamed stream length. In directory mode this adds a metadata query per accessible non-reparse file, so the option is off by default.
 - **Compatibility-only keys:** `refreshDelayMs`, `useRealZoom`, `mouseHover`, `logPopup`, `logIssue`, `logWarning` are preserved on load/save for SpaceSniffer XML compatibility even though they are not shown in Settings UI.
 
-## 5. GUI Command-Line Interface (`NeoSniffer.exe`)
+## 5. Command-Line Interface
 
-Tokens are case-insensitive and parsed sequentially; multiple `scan`/`load` requests open multiple tabs in a single launch (there is no single-instance IPC forwarding).
+Command tokens are case-insensitive. Multiple `scan`/`load` requests open separate tabs in one GUI launch or run sequentially with `nogui`.
 
 ```powershell
-NeoSniffer.exe scan "<path>"
-NeoSniffer.exe load "<snapshot>"
-NeoSniffer.exe scan D:\ filter "*.iso;>1gb" export "Summary" "report.txt" autoclose
-NeoSniffer.exe help
+.\NeoSniffer.exe scan D:\
+.\NeoSniffer.exe nogui load "scan.ssx" filter "*.iso;>1gb" export "Summary" "report.txt" | Out-Host
+.\NeoSniffer.exe help | Out-Host
 ```
 
 | Token | Behavior |
 |---|---|
-| `scan <target>` / `path <target>` | Opens a scan tab for `<target>`. |
-| `load <file>` | Opens a snapshot tab (`.ssx`, `.sns`, `.du`). |
+| `nogui` | Runs without opening a window or writing the portable configuration. Logs go to the invoking terminal. Exits after the last task. |
+| `scan <target>` / `path <target>` | Scans a drive or folder. |
+| `load <file>` | Loads a snapshot (`.ssx`, `.sns`, `.du`). |
 | `filter <expr>` | Attaches a filter expression to the preceding `scan`/`load` request. |
-| `export <name> <outPath>` | Attaches an automatic export (case-insensitive built-in template name) to the preceding `scan`/`load` request; waits for that view's scan/load to finish before writing `<outPath>`. |
-| `autoclose` | Posts `WM_CLOSE` after all queued requests (and any awaited exports) finish. |
-| `help` / `/?` / `-h` | Opens the Command Line Help window. |
-| `<bare path>` | Any non-option argument: opens as snapshot if it is an existing non-directory file, otherwise opens as a scan. |
+| `export <name> <outPath>` | Exports the preceding `scan`/`load` result using a named template. |
+| `autoclose` | Closes the GUI after the queued work finishes. Optional with `nogui`. |
+| `help` / `/?` / `-h` / `--help` | Prints English help in the terminal and exits. |
+| `<bare path>` | Existing files are loaded as snapshots. Other paths are scanned. |
+
+`NeoSniffer.exe` uses the Windows GUI subsystem. Redirect terminal-mode output to a pipeline or file so it stays separate from the shell prompt. In PowerShell, pipe to `Out-Host` to see the output and wait for completion. In Command Prompt, use `NeoSniffer.exe help | more`.
+
+Scripts can capture stdout and stderr as UTF-8. In terminal mode, scan permissions are those of the launching terminal, including when portable settings request elevation for the GUI.
+
+Exit status is `0` for success or help, `1` if a requested task fails, and `2` for invalid terminal-mode arguments. MFT fallback and incomplete directory enumeration are logged as warnings. A successful fallback or partial result retains a successful exit status.
 
 **Explorer `"%V"` quote sanitization:** When Windows Explorer passes a drive root via `"%V"` (e.g. `"C:\"`), `CommandLineToArgvW` interprets `\"` as a literal trailing quote. NeoSniffer detects a trailing `"` on path arguments and normalizes it back to `\`.

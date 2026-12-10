@@ -13,7 +13,7 @@ This document covers the local build matrix, automated verification suites, GUI 
 All builds are driven by [build.ps1](../build.ps1) with `-std=c++20 -municode -static -ffunction-sections -fdata-sections -fmerge-all-constants -fno-rtti -fno-exceptions -flto=thin -Wl,--gc-sections -Wl,--icf=all -Wl,--strip-all` (`-O2` for hot scanner/core/treemap units, `-Os` for UI/config/i18n units; pass `-Symbols` to keep debug symbols and disable LTO stripping):
 
 ```powershell
-# Build x64 GUI + MCP server -> out\NeoSniffer.exe, out\NeoSniffer.Mcp.exe
+# Build x64 GUI and MCP server
 powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64
 
 # Build x64 + compile and run unit tests -> out\mfttest.exe
@@ -22,7 +22,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Test
 # Build x64 + create portable release archive -> out\NeoSniffer-<ver>-win-x64.zip
 powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Package
 
-# Cross-compile ARM64 binaries -> out\arm64\NeoSniffer.exe, out\arm64\NeoSniffer.Mcp.exe
+# Cross-compile ARM64 binaries -> out\arm64\
 powershell -ExecutionPolicy Bypass -File build.ps1 -Target arm64
 ```
 
@@ -38,7 +38,7 @@ Coverage:
 - **Synthetic NTFS `$MFT` parsing:** regular file (`$STANDARD_INFORMATION`, `$FILE_NAME`, non-resident `$DATA`), directory, metadata (`$MFT`) and free record skipping, compressed file size handling, run-list decoding (including negative LCN deltas), cluster alignment, resident data, hard-link names versus DOS aliases, and separate named data streams.
 - **Tree accounting & filters:** volume totals excluding virtual `Free Space`, bare size/age expressions (`>1gb`, `>2weeks`), inherited parent tags (`:red`), compact and comma-separated negative attributes (`:attr:a+h-s`, `:attr:a,h,-s`), filtered node source-index mapping, and unmatched filters producing an empty projected root.
 - **Export templates:** conditional evaluation in built-in `Simple file list`, `File report`, and `First level` templates.
-- **Snapshot round-trip & malformed-input rejection:** `.ssx` (`SSX1`) and `.du` round-trips, fixed wire fixtures for `.ssx`, `.sns` (slack/attributes/timestamps), and `.du` (UTF-8 BOM, Unicode names, tab separators, prefix-sharing siblings), plus rejection of truncated `.ssx`, `.sns`, and `.du` inputs.
+- **Snapshot round-trip and malformed input:** Uncompressed `SSX1`, multi-block compressed `SSZ1`, and `.du` round-trips. Fixed legacy `.sns`, `SSX1`, and `.du` wire fixtures, and rejection of truncated records and blocks.
 - **Atomic configuration save:** atomic replacement, locked-file failure reporting without corrupting the previous file, and rejection of incomplete XML.
 - **Live NTFS accounting:** Creates a file with two hard-link paths in different directories, a resident file, and resident and non-resident named streams. Verifies allocation totals, filter projection, removal accounting, and scanning the alias directory by itself. Runs the same fixture through raw MFT mode when permissions allow.
 - **Filesystem allocation & cancellation:** creates an isolated temporary sparse file (skipped if the host temp filesystem does not support sparse files), verifies `ScanFast` records actual allocated bytes via `GetCompressedFileSizeW`, and verifies a pre-cancelled `ScanProgress` produces an empty tree.
@@ -84,7 +84,7 @@ Coverage:
 1. Downloads `llvm-mingw` 20.1.2 (`20250402`, `ucrt-x86_64`) and checks its pinned SHA-256 before extraction. The workflow pins GitHub Actions to commit SHAs.
 2. Verifies `clang++` and `x86_64-w64-mingw32-windres`.
 3. Runs `powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Test`.
-4. Uploads `out/NeoSniffer.exe` and `out/NeoSniffer.Mcp.exe` as workflow artifacts.
+4. Uploads the GUI and MCP server as workflow artifacts.
 
 Note: CI currently runs x64 build + `mfttest.exe`. ARM64 cross-compilation, `test/ui_smoke.ps1`, and `test/mcp_smoke.ps1` should be executed locally before releases or relevant UI/MCP changes.
 
@@ -95,6 +95,8 @@ Note: CI currently runs x64 build + `mfttest.exe`. ARM64 cross-compilation, `tes
 - **UI responsiveness:** Verify non-blocking scan stop, tab close, and large-snapshot loading keep message dispatch responsive (< 500 ms probe in `-Lifecycle`). When testing snapshot saves, switch tabs during a large write, then reopen the completed file and confirm it contains the unfiltered tree.
 - **Safe test data:** Always test scans, exports, and snapshots on isolated temporary fixtures — never run destructive operations against real user directories.
 
+Run `.\test\cli_smoke.ps1` after building x64 to check redirected English help, UTF-8 logs, filtered export with Unicode filenames, queued snapshot export, and failure exit codes. Run `.\NeoSniffer.exe help | Out-Host` in PowerShell or `NeoSniffer.exe help | more` in Command Prompt, and confirm the next prompt appears below the completed help text.
+
 ## Manual Verification Matrix (Not Covered by Automated Tests)
 
 Explicitly report when changes affect these areas and real-hardware checks could not be run:
@@ -102,8 +104,11 @@ Explicitly report when changes affect these areas and real-hardware checks could
 - **Unusual paths:** Network UNC shares (`\\server\share\sub`), mounted volume folders, and paths exceeding `MAX_PATH`.
 - **Multi-monitor mixed DPI:** Dragging the main window, Settings, Log, and Help windows between 100% / 150% / 200% displays.
 - **OS integration & elevation:** UAC accept/decline on `Always run as administrator` and `Restart as Admin`, live Windows theme change (`WM_SETTINGCHANGE`), and Explorer right-click shell integration across folders, folder backgrounds, and drives.
+- **Explorer drag-and-drop:** From an ordinary File Explorer window, drag a test folder and a snapshot into the Start page while NeoSniffer runs as administrator. Verify that each opens the expected tab. Repeat with standard permissions.
 - **Drive list:** Connect and remove a USB drive with Start open. Check the type label and that selection on another drive survives the refresh. Verify the Network label on a mapped drive and compare visibility between standard and elevated sessions.
 - **Portable configuration and shortcuts:** Import a copy in General, then check both Cancel and OK. Export a draft, reopen it, and confirm File Types and theme survive. Check `Alt+←`, `Alt+→`, `Alt+↑`, tab switching, and the filter's `Ctrl+F` and Clear with the treemap and text field focused.
+- **Report dialog:** Export a filtered fixture as CSV, TXT and JSON. Check both hierarchy settings, depth `1` and `∞`, and modification times. Confirm successful exports open the chosen folder in Explorer and cancelling the dialog leaves it unopened. Check buttons and the depth slider with keyboard input in both themes.
+- **Compressed snapshots:** Save the same fixture as compressed and legacy-compatible `.ssx`, compare file sizes, and reopen both. Verify that the legacy-compatible file opens in an older NeoSniffer build.
 - **Local demo:** Keep generated sample files, launchers, and capture assets under the ignored `.demo/` directory. Scan a disposable live directory for native Explorer actions and use a fixed snapshot when you need a repeatable static layout.
 
 ### Legacy Windows VM Checklist

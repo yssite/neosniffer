@@ -72,6 +72,9 @@ static void CheckSnapshotFixtures(const std::wstring& prefix)
     check(L"partial.ssx", std::string_view(ssx).substr(0, ssx.size() - 1),
         [](bool ok, const ss::Tree& tree) { return !ok && tree.nodes.empty(); },
         "SSX1 with a truncated child is rejected");
+    check(L"truncated-ssz.ssx", std::string_view("SSZ1\20\0\0\0\10\0\0\0x", 13),
+        [](bool ok, const ss::Tree& tree) { return !ok && tree.nodes.empty(); },
+        "compressed SSX with a truncated block is rejected");
     check(L"fixed.sns", sns, [](bool ok, const ss::Tree& tree) {
         auto child = tree.FindChild(tree.root, L"a");
         return ok && tree.Valid(child) && tree.nodes[child].size == 1 && tree.nodes[child].disk == 4096 &&
@@ -88,6 +91,30 @@ static void CheckSnapshotFixtures(const std::wstring& prefix)
     check(L"partial.du", "<dir> 7 X:\\\r\n7",
         [](bool ok, const ss::Tree& tree) { return !ok && tree.nodes.empty(); },
         "DU with a truncated record is rejected");
+
+    if (ss::SnapshotCompressionAvailable()) {
+        ss::Tree source;
+        source.root = source.AddNode(ss::Node::kNone, L"X:\\CompressionFixture", ss::Kind::Folder);
+        constexpr int fileCount = 8000;
+        for (int i = 0; i < fileCount; ++i) {
+            auto child = source.AddNode(source.root, L"repeated-filename-\u6587-" + std::to_wstring(i), ss::Kind::File);
+            source.nodes[child].disk = 4096;
+            source.nodes[child].size = 130;
+            source.nodes[child].modified.dwLowDateTime = 42;
+        }
+        source.Aggregate();
+        const auto path = prefix + L"compressed.ssx";
+        const bool written = ss::SaveSnapshot(source, path, ss::SnapshotFormat::CompressedSsx);
+        ss::Tree loaded;
+        std::wstring error;
+        const bool read = written && ss::LoadSnapshot(path, loaded, error);
+        const auto child = loaded.FindChild(loaded.root, L"repeated-filename-\u6587-7999");
+        Check(read && loaded.nodes.size() == source.nodes.size() && loaded.Valid(child) &&
+              loaded.nodes[loaded.root].disk == source.nodes[source.root].disk &&
+              loaded.nodes[child].size == 130 && loaded.nodes[child].modified.dwLowDateTime == 42,
+              "multi-block compressed SSX preserves hierarchy, bytes and timestamps");
+        DeleteFileW(path.c_str());
+    }
 }
 
 static void CheckConfigSave(const std::wstring& prefix)
@@ -674,7 +701,7 @@ int wmain()
             std::wstring prefix = testDir + L"\\";
             std::wstring duPath = prefix + L"roundtrip.du";
             std::wstring ssxPath = prefix + L"roundtrip.ssx";
-            Check(ss::SaveSnapshot(tree, duPath, false), ".du snapshot saved as text");
+            Check(ss::SaveSnapshot(tree, duPath), ".du snapshot saved as text");
             ss::Tree duLoaded;
             std::wstring err;
             Check(ss::LoadSnapshot(duPath, duLoaded, err), ".du snapshot loaded");
@@ -684,7 +711,7 @@ int wmain()
                   ".du snapshot preserves exact nested path without doubling");
             DeleteFileW(duPath.c_str());
 
-            Check(ss::SaveSnapshot(tree, ssxPath, false), ".ssx snapshot saved");
+            Check(ss::SaveSnapshot(tree, ssxPath), ".ssx snapshot saved");
             ss::Tree ssxLoaded;
             Check(ss::LoadSnapshot(ssxPath, ssxLoaded, err) && ssxLoaded.nodes[ssxLoaded.root].disk == tree.nodes[tree.root].disk,
                   ".ssx snapshot round-trip preserves total disk size");

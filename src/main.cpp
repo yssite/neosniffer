@@ -1,5 +1,7 @@
 // NeoSniffer — native Win32 UI (main window, tabs, toolbar, treemap view, dialogs).
 #include "core.h"
+#include "app_cli.h"
+#include "ui_theme.h"
 #include "ui_treemap.h"
 #include "ui_commands.h"
 #include "ui_config.h"
@@ -137,7 +139,7 @@ struct Palette
     COLORREF bg = RGB(0x1B, 0x1B, 0x1F);
     COLORREF panel = RGB(0x22, 0x22, 0x27);
     COLORREF panelAlt = RGB(0x2A, 0x2A, 0x31);
-    COLORREF toolbar = RGB(0x28, 0x28, 0x2F);
+    COLORREF toolbar = ss::ui::kDarkChrome;
     COLORREF inputBg = RGB(0x2A, 0x2A, 0x31);
     COLORREF hoverBg = RGB(0x31, 0x31, 0x3A);
     COLORREF pressedBg = RGB(0x26, 0x26, 0x2E);
@@ -157,7 +159,7 @@ struct Palette
     COLORREF dangerPressed = RGB(0x2C, 0x17, 0x1B);
     COLORREF dangerBorder = RGB(0x9E, 0x3E, 0x48);
     COLORREF dangerText = RGB(0xF3, 0xB7, 0xBE);
-    COLORREF canvas = RGB(0x16, 0x16, 0x1A);
+    COLORREF canvas = ss::ui::kDarkWorkspace;
     bool dark = true;
 };
 
@@ -277,7 +279,7 @@ static void InitTheme(bool dark)
         g_pal.bg = RGB(0x1B, 0x1B, 0x1F);
         g_pal.panel = RGB(0x22, 0x22, 0x27);
         g_pal.panelAlt = RGB(0x2A, 0x2A, 0x31);
-        g_pal.toolbar = RGB(0x28, 0x28, 0x2F);
+        g_pal.toolbar = ss::ui::kDarkChrome;
         g_pal.inputBg = RGB(0x2A, 0x2A, 0x31);
         g_pal.hoverBg = RGB(0x31, 0x31, 0x3A);
         g_pal.pressedBg = RGB(0x26, 0x26, 0x2E);
@@ -297,14 +299,14 @@ static void InitTheme(bool dark)
         g_pal.dangerPressed = RGB(0x2C, 0x17, 0x1B);
         g_pal.dangerBorder = RGB(0x9E, 0x3E, 0x48);
         g_pal.dangerText = RGB(0xF3, 0xB7, 0xBE);
-        g_pal.canvas = RGB(0x16, 0x16, 0x1A);
+        g_pal.canvas = ss::ui::kDarkWorkspace;
     }
     else
     {
-        g_pal.bg = RGB(0xF4, 0xF5, 0xF8);
+        g_pal.bg = ss::ui::kLightChrome;
         g_pal.panel = RGB(0xFF, 0xFF, 0xFF);
         g_pal.panelAlt = RGB(0xEC, 0xEE, 0xF2);
-        g_pal.toolbar = g_pal.panelAlt;
+        g_pal.toolbar = ss::ui::kLightChrome;
         g_pal.inputBg = RGB(0xFF, 0xFF, 0xFF);
         g_pal.hoverBg = RGB(0xE3, 0xE6, 0xEC);
         g_pal.pressedBg = RGB(0xD7, 0xDC, 0xE5);
@@ -412,24 +414,6 @@ static void TextAt(HDC dc, const std::wstring& s, RECT r, COLORREF c, HFONT f, U
     SelectObject(dc, old);
 }
 
-
-// ---------------------------------------------------------------- window chrome (DWM)
-// DWMWA_USE_IMMERSIVE_DARK_MODE 20/19, DWMWA_BORDER_COLOR 34,
-// DWMWA_CAPTION_COLOR 35, DWMWA_TEXT_COLOR 36
-static void ApplyDwmChrome(HWND hwnd, bool aboveToolbar = false)
-{
-    if (!hwnd) return;
-    BOOL dark = g_pal.dark ? TRUE : FALSE;
-    if (FAILED(DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark))))
-        DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
-
-    COLORREF border = g_pal.border;
-    COLORREF caption = aboveToolbar ? g_pal.toolbar : (g_pal.dark ? RGB(0x18, 0x18, 0x1C) : g_pal.panelAlt);
-    COLORREF text = g_pal.text;
-    DwmSetWindowAttribute(hwnd, 34, &border, sizeof(border));
-    DwmSetWindowAttribute(hwnd, 35, &caption, sizeof(caption));
-    DwmSetWindowAttribute(hwnd, 36, &text, sizeof(text));
-}
 
 // ---------------------------------------------------------------- treemap layout (implemented in ui_treemap.cpp)
 struct ScanJob
@@ -694,7 +678,7 @@ static void ApplyEffectiveTheme()
     InitTheme(EffectiveDarkMode());
     RebuildFonts();
     if (g_main) LayoutMain(g_main);
-    ApplyDwmChrome(g_main, true);
+    ss::ui::ApplyWindowChrome(g_main, g_pal.dark);
     if (g_start) InvalidateRect(g_start, nullptr, TRUE);
     for (auto& vp : g_views)
         if (vp->hwnd) InvalidateRect(vp->hwnd, nullptr, TRUE);
@@ -720,7 +704,7 @@ static void ShowConfigDlg(HWND owner)
         InitTheme(EffectiveDarkMode());
         RebuildFonts();
         if (g_main) LayoutMain(g_main);
-        ApplyDwmChrome(g_main, true);
+        ss::ui::ApplyWindowChrome(g_main, g_pal.dark);
         if (g_main) SetWindowTextW(g_main, AppTitle().c_str());
         // push the new settings into every open view
         for (auto& vp : g_views)
@@ -1562,46 +1546,6 @@ static void StartScan(ViewState* v, const std::wstring& path, bool snapshot = fa
     RefreshMain();
 }
 
-static std::wstring DescribeScanIssue(const ScanDiagnostic& diagnostic)
-{
-    using ss::i18n::T;
-    const wchar_t* key = nullptr;
-    switch (diagnostic.issue)
-    {
-        case ScanIssue::None: return {};
-        case ScanIssue::EmptyTarget: key = L"scan.issue.empty"; break;
-        case ScanIssue::NonNtfs: key = L"scan.issue.non_ntfs"; break;
-        case ScanIssue::LocalVolumeRequired: key = L"scan.issue.local_volume"; break;
-        case ScanIssue::OpenVolume: key = L"scan.issue.open_volume"; break;
-        case ScanIssue::VolumeData: key = L"scan.issue.volume_data"; break;
-        case ScanIssue::RecordLayout: key = L"scan.issue.record_layout"; break;
-        case ScanIssue::MftRuns: key = L"scan.issue.mft_runs"; break;
-        case ScanIssue::MftCoverage: key = L"scan.issue.mft_coverage"; break;
-        case ScanIssue::MftRead: key = L"scan.issue.mft_read"; break;
-        case ScanIssue::MftRecord: key = L"scan.issue.mft_record"; break;
-        case ScanIssue::MftAttributeList: key = L"scan.issue.mft_attrlist"; break;
-        case ScanIssue::MftExtension: key = L"scan.issue.mft_extension"; break;
-        case ScanIssue::MftRoot: key = L"scan.issue.mft_root"; break;
-        case ScanIssue::MftScope: key = L"scan.issue.mft_scope"; break;
-        case ScanIssue::MftTotals: key = L"scan.issue.mft_totals"; break;
-        case ScanIssue::DirectoryOpen: key = L"scan.issue.dir_open"; break;
-        case ScanIssue::DirectoryRead: key = L"scan.issue.dir_read"; break;
-    }
-    std::wstring reason = T(key);
-    if (diagnostic.record >= 0)
-        reason += L" · " + std::wstring(T(L"log.mft_record")) + std::to_wstring(diagnostic.record);
-    if (diagnostic.error != ERROR_SUCCESS)
-    {
-        reason += L" (Win32 " + std::to_wstring(diagnostic.error) + L")";
-        wchar_t systemMessage[512]{};
-        if (FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS |
-                           FORMAT_MESSAGE_MAX_WIDTH_MASK, nullptr, diagnostic.error, 0,
-                           systemMessage, _countof(systemMessage), nullptr))
-            reason += L" " + Trim(systemMessage);
-    }
-    return reason;
-}
-
 static void FinishScan(ViewState* v)
 {
     if (!v || !v->scanJob || !v->scanJob->Ready()) return;
@@ -1621,13 +1565,13 @@ static void FinishScan(ViewState* v)
             const bool expected = issue.issue == ScanIssue::NonNtfs || issue.issue == ScanIssue::LocalVolumeRequired ||
                 (issue.issue == ScanIssue::OpenVolume && !g_isElevated &&
                  (issue.error == ERROR_ACCESS_DENIED || issue.error == ERROR_PRIVILEGE_NOT_HELD));
-            LogLine(std::wstring(T(L"log.mft_fallback")) + DescribeScanIssue(issue) + L" · " + job->path,
+            LogLine(std::wstring(T(L"log.mft_fallback")) + ss::i18n::DescribeScanIssue(issue) + L" · " + job->path,
                     expected ? LogLevel::Info : LogLevel::Warning);
         }
         if (job->progress.incompleteDirectories)
         {
             LogLine(std::wstring(T(L"log.dir_partial")) + FmtCount(job->progress.incompleteDirectories) +
-                    L" · " + DescribeScanIssue({ScanIssue::DirectoryRead, job->progress.firstDirectoryError}) +
+                    L" · " + ss::i18n::DescribeScanIssue({ScanIssue::DirectoryRead, job->progress.firstDirectoryError}) +
                     L" · " + T(L"log.dir_first") + job->progress.firstIncompleteDirectory + L" · " + job->path,
                     LogLevel::Warning);
         }
@@ -1655,7 +1599,7 @@ static void FinishScan(ViewState* v)
         v->scanCancelled = cancelled;
         v->scanFailed = !cancelled;
         if (!cancelled)
-            v->scanError = v->isSnapshot ? job->error : DescribeScanIssue(job->progress.directoryIssue);
+            v->scanError = v->isSnapshot ? job->error : ss::i18n::DescribeScanIssue(job->progress.directoryIssue);
         v->title = v->path;
         v->status = T(cancelled ? L"view.status.scan_cancelled"
             : v->isSnapshot ? L"view.load_failed_title" : L"view.status.scan_failed");
@@ -3508,7 +3452,8 @@ static std::wstring TabFullPath(int i)
 
 static void DrawTabs(HDC dc)
 {
-    Fill(dc, g_rcTabs, g_pal.panelAlt);
+    const COLORREF tabStrip = g_pal.dark ? ss::ui::kDarkChrome : g_pal.panelAlt;
+    Fill(dc, g_rcTabs, tabStrip);
     g_tabHits.clear();
     int x = 0;
     int count = 1 + (int)g_views.size();
@@ -3528,9 +3473,9 @@ static void DrawTabs(HDC dc)
         RECT r{ x, g_rcTabs.top, x + w, g_rcTabs.bottom };
         bool active = (i == 0 && g_showStart) || (i > 0 && !g_showStart && g_activeView == i - 1);
         bool hovered = (!active && g_tabHoverIdx == i);
-        COLORREF tabBg = active ? g_pal.panel
+        COLORREF tabBg = active ? (g_pal.dark ? ss::ui::kDarkWorkspace : g_pal.panel)
                        : hovered ? g_pal.hoverBg
-                                 : g_pal.panelAlt;
+                                 : tabStrip;
         Fill(dc, r, tabBg);
 
         if (closable)
@@ -4232,7 +4177,7 @@ static void ShowLogWindow(HWND owner)
                             owner, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (g_log)
     {
-        ApplyDwmChrome(g_log);
+        ss::ui::ApplyWindowChrome(g_log, g_pal.dark);
         ShowWindow(g_log, SW_SHOW);
         UpdateWindow(g_log);
     }
@@ -5052,7 +4997,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
                 if (len == 0 || len > 4000) continue;
                 std::wstring p(len + 1, L'\0');
-                DragQueryFileW(hDrop, i, p.data(), len + 1);
+                if (DragQueryFileW(hDrop, i, p.data(), len + 1) != len) continue;
                 p.resize(len);
                 DWORD attrs = GetFileAttributesW(p.c_str());
                 if (attrs == INVALID_FILE_ATTRIBUTES) continue;
@@ -5306,7 +5251,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 static void ApplyThemeToEditWindow(HWND hwnd, HWND edit)
 {
     if (!hwnd || !IsWindow(hwnd)) return;
-    ApplyDwmChrome(hwnd);
+    ss::ui::ApplyWindowChrome(hwnd, g_pal.dark);
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     if (edit && IsWindow(edit))
@@ -5334,31 +5279,36 @@ static void RefreshAuxWindows(bool updateText)
     }
 }
 
-static void StartExport(ViewState* v, const ExportConfig& cfg, const std::wstring& path, bool automatic)
+static void StartExport(std::shared_ptr<const Tree> tree, const std::wstring& path, bool automatic,
+                        std::function<bool(const Tree&, const std::wstring&)> write)
 {
-    const std::shared_ptr<const Tree> tree = v->usingFiltered ? v->filtered : v->tree;
-    if (v->filterJob || g_outputJob || !tree->Valid(tree->root)) return;
+    if (g_outputJob || !tree->Valid(tree->root)) return;
     auto job = std::make_unique<TreeJob>();
-    auto result = std::make_shared<ExportResult>();
-    job->work = [tree, result, cfg, path, classes = g_cfg.classes](TreeJob&)
+    auto saved = std::make_shared<bool>(false);
+    job->work = [tree = std::move(tree), saved, path, write = std::move(write)](TreeJob&)
     {
-        *result = ExportRun(*tree, tree->root, cfg, classes, path, nullptr);
+        *saved = write(*tree, path);
     };
-    job->finish = [result, path, automatic](TreeJob&)
+    job->finish = [saved, path, automatic](TreeJob&)
     {
         using ss::i18n::T;
         g_outputJob = nullptr;
         RefreshMain();
         const wchar_t* log = automatic
-            ? (result->ok ? L"log.auto_export_done" : L"log.auto_export_failed")
-            : (result->ok ? L"log.export_done" : L"log.export_failed");
-        LogLine(std::wstring(T(log)) + path, result->ok ? LogLevel::Info : LogLevel::Error);
-        if (!automatic && g_main)
+            ? (*saved ? L"log.auto_export_done" : L"log.auto_export_failed")
+            : (*saved ? L"log.export_done" : L"log.export_failed");
+        LogLine(std::wstring(T(log)) + path, *saved ? LogLevel::Info : LogLevel::Error);
+        if (automatic || !g_main) return;
+        if (!*saved)
         {
-            auto msg = std::wstring(T(result->ok ? L"export.done_msg" : L"export.fail_msg")) + path;
-            MessageBoxW(g_main, msg.c_str(), T(L"export.title"),
-                        MB_OK | (result->ok ? MB_ICONINFORMATION : MB_ICONERROR));
+            const auto msg = std::wstring(T(L"export.fail_msg")) + path;
+            MessageBoxW(g_main, msg.c_str(), T(L"export.title"), MB_OK | MB_ICONERROR);
+            return;
         }
+        const auto slash = path.find_last_of(L"\\/");
+        const auto folder = slash == std::wstring::npos ? L"." : path.substr(0, slash + 1);
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(g_main, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            LogLine(std::wstring(T(L"export.open_folder_failed")) + folder, LogLevel::Warning);
     };
     g_savingSnapshot = false;
     g_outputJob = StartTreeJob(std::move(job));
@@ -5378,9 +5328,14 @@ static void ShowSnapshotDlg(HWND owner)
     // Keep the unfiltered scan alive even if its view is closed or refreshed.
     std::shared_ptr<const Tree> tree = v->tree;
     std::vector<wchar_t> fileBuf(4096, L'\0');
-    std::wstring filter = MakeFileFilter({
+    const bool canCompress = SnapshotCompressionAvailable();
+    std::wstring filter = canCompress ? MakeFileFilter({
+        { T(L"dlg.snap_filter_compressed"), L"*.ssx" },
+        { T(L"dlg.snap_filter_uncompressed"), L"*.ssx" },
+        { T(L"dlg.snap_filter_du"), L"*.du" },
+    }) : MakeFileFilter({
         { T(L"dlg.snap_filter_ssx"), L"*.ssx" },
-        { T(L"dlg.snap_filter_du"),  L"*.du" },
+        { T(L"dlg.snap_filter_du"), L"*.du" },
     });
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -5393,11 +5348,12 @@ static void ShowSnapshotDlg(HWND owner)
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (!GetSaveFileNameW(&ofn) || g_outputJob) return;
     const std::wstring path = fileBuf.data();
+    const auto format = canCompress && ofn.nFilterIndex == 1 ? SnapshotFormat::CompressedSsx : SnapshotFormat::Ssx;
     auto saved = std::make_shared<bool>(false);
     auto job = std::make_unique<TreeJob>();
-    job->work = [tree = std::move(tree), path, saved](TreeJob&)
+    job->work = [tree = std::move(tree), path, saved, format](TreeJob&)
     {
-        *saved = SaveSnapshot(*tree, path, false);
+        *saved = SaveSnapshot(*tree, path, format);
     };
     job->finish = [path, saved](TreeJob&)
     {
@@ -5417,80 +5373,54 @@ static void ShowSnapshotDlg(HWND owner)
     RefreshMain();
 }
 
-static const wchar_t* ExportLabel(const ExportConfig& config)
-{
-    if (config.builtIn)
-    {
-        using ss::i18n::T;
-        if (config.name == L"Summary") return T(L"export.template.summary");
-        if (config.name == L"Simple file list") return T(L"export.template.files");
-        if (config.name == L"File report") return T(L"export.template.report");
-        if (config.name == L"First level") return T(L"export.template.first");
-        if (config.name == L"CSV") return T(L"export.template.csv");
-    }
-    return config.name.c_str();
-}
-
 static void ShowExportDlg(HWND owner)
 {
     using ss::i18n::T;
-    ViewState* v = g_showStart ? nullptr : CurrentView();
+    const ViewState* v = g_showStart ? nullptr : CurrentView();
     if (!v || v->scanning || !v->tree->Valid(v->tree->root))
     {
         MessageBoxW(owner, T(L"export.no_view"), T(L"export.title"), MB_OK | MB_ICONINFORMATION);
         return;
     }
-    if (v->filterJob || g_outputJob || g_cfg.exports.empty()) return;
+    if (v->filterJob || g_outputJob) return;
+    auto tree = v->usingFiltered ? v->filtered : v->tree;
 
-    std::vector<PopupMenuItem> items;
-    items.reserve(g_cfg.exports.size());
-    for (size_t i = 0; i < g_cfg.exports.size(); ++i)
-        items.push_back({ (int)(i + 1), ExportLabel(g_cfg.exports[i]), L"", false, false, true });
-
-    POINT pt{ 0, 0 };
-    GetCursorPos(&pt);                 // open where the user clicked, not at the window corner
-    int sel = TrackCustomPopupMenu(owner, items, pt, nullptr, -1, nullptr);
-    if (sel <= 0 || (size_t)(sel - 1) >= g_cfg.exports.size()) return;
-    const ExportConfig cfg = g_cfg.exports[(size_t)(sel - 1)];
-
-    std::wstring defName = cfg.preferredFileName + cfg.preferredExtension;
+    ReportOptions options;
+    if (!ss::ui::ShowExportOptions(owner, options, g_dpi, g_pal.dark)) return;
+    const wchar_t* extension = ReportExtension(options.format);
+    const std::wstring pattern = std::wstring(L"*.") + extension;
+    const std::wstring defName = L"NeoSniffer-export" + pattern.substr(1);
     std::vector<wchar_t> fileBuf(4096, L'\0');
     wcsncpy_s(fileBuf.data(), fileBuf.size(), defName.c_str(), _TRUNCATE);
-
-    std::wstring filter = MakeFileFilter({
-        { T(L"dlg.export_filter_txt"), L"*.txt" },
-        { T(L"dlg.export_filter_csv"), L"*.csv" },
-        { T(L"dlg.export_filter_all"), L"*.*" },
-    });
+    const auto filter = MakeFileFilter({{pattern.c_str(), pattern.c_str()}});
 
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
     ofn.lpstrFilter = filter.c_str();
+    ofn.nFilterIndex = 1;
     ofn.lpstrFile = fileBuf.data();
-    ofn.nMaxFile = (DWORD)fileBuf.size();
-    const bool csv = _wcsicmp(cfg.preferredExtension.c_str(), L".csv") == 0;
-    ofn.nFilterIndex = csv ? 2 : 1;
-    ofn.lpstrDefExt = csv ? L"csv" : L"txt";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
+    ofn.lpstrDefExt = extension;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return;
-
-    // Re-fetch current view safely after modal file dialog
-    v = g_showStart ? nullptr : CurrentView();
-    if (!v || v->scanning) return;
-    StartExport(v, cfg, fileBuf.data(), false);
+    StartExport(std::move(tree), fileBuf.data(), false, [options](const Tree& input, const std::wstring& path) {
+        return WriteReport(input, options, path);
+    });
 }
 
 // ---------------------------------------------------------------- startup / command line
-struct CmdRequest { bool load; std::wstring target; std::wstring filter, exportName, exportPath; };
-
 static void DoAutoExport(ViewState* v, const std::wstring& name, const std::wstring& path)
 {
     using ss::i18n::T;
     for (auto& e : g_cfg.exports)
     {
         if (_wcsicmp(e.name.c_str(), name.c_str()) != 0) continue;
-        StartExport(v, e, path, true);
+        auto tree = v->usingFiltered ? v->filtered : v->tree;
+        StartExport(std::move(tree), path, true, [report = e, classes = g_cfg.classes](const Tree& input,
+                                                                                      const std::wstring& output) {
+            return ExportRun(input, input.root, report, classes, output, nullptr).ok;
+        });
         return;
     }
     std::wstring warn = std::wstring(T(L"export.cfg_not_found")) + name;
@@ -5500,6 +5430,23 @@ static void DoAutoExport(ViewState* v, const std::wstring& name, const std::wstr
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
 {
     (void)cmdLine;
+    const auto command = ss::cli::ParseCommandLine();
+    if (command.help) return ss::cli::Run(command);
+    g_cfg = AppConfig::Default();
+    std::wstring exeBuf(4096, L'\0');
+    DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf.data(), (DWORD)exeBuf.size());
+    std::wstring exeDir = (exeLen > 0 && exeLen < exeBuf.size()) ? exeBuf.substr(0, exeLen) : L"";
+    size_t slash = exeDir.find_last_of(L'\\');
+    if (slash != std::wstring::npos) exeDir = exeDir.substr(0, slash);
+    std::wstring newCfgPath = exeDir.empty() ? L"NeoSnifferConfig.xml" : (exeDir + L"\\NeoSnifferConfig.xml");
+    std::wstring legacyCfgPath = exeDir.empty() ? L"SpaceSnifferConfig.xml" : (exeDir + L"\\SpaceSnifferConfig.xml");
+    if (!g_cfg.Load(newCfgPath))
+    {
+        g_cfg.Load(legacyCfgPath);
+        g_cfg.path = newCfgPath;
+    }
+    if (command.noGui) return ss::cli::Run(command, &g_cfg);
+
     bool oleInited = SUCCEEDED(OleInitialize(nullptr));
     {
         using SetCtxFn = BOOL (WINAPI*)(void*);
@@ -5518,20 +5465,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     }
     if (g_dpi <= 0) g_dpi = 96;
 
-    g_cfg = AppConfig::Default();
-    std::wstring exeBuf(4096, L'\0');
-    DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf.data(), (DWORD)exeBuf.size());
-    std::wstring exeDir = (exeLen > 0 && exeLen < exeBuf.size()) ? exeBuf.substr(0, exeLen) : L"";
-    size_t slash = exeDir.find_last_of(L'\\');
-    if (slash != std::wstring::npos) exeDir = exeDir.substr(0, slash);
-    std::wstring newCfgPath = exeDir.empty() ? L"NeoSnifferConfig.xml" : (exeDir + L"\\NeoSnifferConfig.xml");
-    std::wstring legacyCfgPath = exeDir.empty() ? L"SpaceSnifferConfig.xml" : (exeDir + L"\\SpaceSnifferConfig.xml");
     g_configFile = ReadConfigFileState(newCfgPath);
-    if (!g_cfg.Load(newCfgPath))
-    {
-        g_cfg.Load(legacyCfgPath);
-        g_cfg.path = newCfgPath;
-    }
     g_treemapDirect2D = g_cfg.treemapDirect2D;
     // first run (or migrated from legacy config): persist to NeoSnifferConfig.xml
     if (!g_configFile.exists) SaveGuiConfig();
@@ -5625,8 +5559,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     if (hIconBig) SendMessageW(main, WM_SETICON, ICON_BIG, (LPARAM)hIconBig);
     if (hIconSm)  SendMessageW(main, WM_SETICON, ICON_SMALL, (LPARAM)hIconSm);
 
-    ApplyDwmChrome(main, true);
-    DragAcceptFiles(main, TRUE);
+    ss::ui::ApplyWindowChrome(main, g_pal.dark);
+    const DWORD dropError = ss::ui::EnableExplorerDrops(main, g_isElevated);
     ShowWindow(main, show);
     UpdateWindow(main);
     {
@@ -5641,6 +5575,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     LayoutMain(main);
     ShowView(-1);
     LogLine(ss::i18n::T(L"log.started"));
+    if (dropError != ERROR_SUCCESS)
+        LogLine(std::wstring(ss::i18n::T(L"log.drop_filter_failed")) + std::to_wstring(dropError) + L")",
+                LogLevel::Warning);
     if (startupRunasFailed)
     {
         if (startupRunasErr == ERROR_CANCELLED)
@@ -5656,58 +5593,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
             g_cfg.shellIntegration = false;
     }
 
-    // ---- command line ----
-    std::vector<std::wstring> args;
-    {
-        int argc = 0;
-        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-        if (argv)
-        {
-            for (int i = 1; i < argc; ++i) args.push_back(argv[i]);
-            LocalFree(argv);
-        }
-    }
-    auto sanitizeCliPath = [](std::wstring s) -> std::wstring
-    {
-        // Explorer expands "%V" for a drive root as "C:\", and CommandLineToArgvW
-        // parses the trailing \" as a literal quote (yielding C:"). Restore the backslash.
-        if (!s.empty() && s.back() == L'"')
-            s.back() = L'\\';
-        return s;
-    };
-    bool autoClose = false;
-    std::vector<CmdRequest> requests;
-    for (size_t i = 0; i < args.size(); ++i)
-    {
-        std::wstring a = Lowercase(args[i]);
-        if (a == L"scan" || a == L"path") { if (i + 1 < args.size()) { CmdRequest r{}; r.load = false; r.target = sanitizeCliPath(args[++i]); requests.push_back(r); } }
-        else if (a == L"load") { if (i + 1 < args.size()) { CmdRequest r{}; r.load = true; r.target = sanitizeCliPath(args[++i]); requests.push_back(r); } }
-        else if (a == L"filter") { if (i + 1 < args.size() && !requests.empty()) requests.back().filter = args[++i]; else if (i + 1 < args.size()) ++i; }
-        else if (a == L"export")
-        {
-            if (i + 2 < args.size() && !requests.empty()) { requests.back().exportName = args[++i]; requests.back().exportPath = args[++i]; }
-            else i = std::min(args.size(), i + 2);
-        }
-        else if (a == L"autoclose") autoClose = true;
-        else if (a == L"help" || a == L"/?" || a == L"-h")
-        {
-            ss::ui::ShowHelpDialog(main, ss::ui::HelpTab::Cli, g_dpi, g_pal.dark);
-        }
-        else if (!a.empty() && a[0] != L'-' && a[0] != L'/')
-        {
-            CmdRequest r{};
-            std::wstring p = sanitizeCliPath(args[i]);
-            DWORD attrs = GetFileAttributesW(p.c_str());
-            r.load = attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
-            r.target = std::move(p);
-            requests.push_back(r);
-        }
-    }
     bool quitting = false;
-    for (auto& r : requests)
+    for (const auto& r : command.requests)
     {
         ViewState* opened = OpenScanView(r.target, r.filter, r.load);
-        if (opened && !r.exportName.empty())
+        if (opened && (command.autoClose || !r.exportName.empty()))
         {
             HWND viewWindow = opened->hwnd;
             bool exportStarted = false;
@@ -5718,7 +5608,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
                 if (view == g_views.end()) break;
                 if (!g_outputJob && !(*view)->scanning && !(*view)->filterJob)
                 {
-                    if (exportStarted) break;
+                    if (exportStarted || r.exportName.empty()) break;
                     DoAutoExport(view->get(), r.exportName, r.exportPath);
                     if (!g_outputJob) break;
                     exportStarted = true;
@@ -5741,7 +5631,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
         }
         if (quitting || !g_main) break;
     }
-    if (autoClose && g_main && !quitting)
+    if (command.autoClose && g_main && !quitting)
     {
         PostMessageW(main, WM_CLOSE, 0, 0);
     }

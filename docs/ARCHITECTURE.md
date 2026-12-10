@@ -4,11 +4,11 @@ This document describes the current implementation of NeoSniffer based directly 
 
 ## High-Level Structure
 
-NeoSniffer compiles into two independent, statically linked native Windows executables built from C++20 (`clang++`, `llvm-mingw`) with zero third-party runtime dependencies:
+NeoSniffer builds native Windows executables from C++20 (`clang++`, `llvm-mingw`) with zero third-party runtime dependencies:
 
 | Binary | Subsystem | Sources | System Libraries | Role |
 |---|---|---|---|---|
-| `out/NeoSniffer.exe` | `windows` | `main.cpp`, `core_scan.cpp`, `core_features.cpp`, `ui_treemap.cpp`, `ui_live.cpp`, `ui_config.cpp`, `ui_help.cpp`, `ui_commands.cpp`, `ui_shell.cpp`, `i18n.cpp`, `app.rc` | Win32, ComCtl32, DWM, Shell32, OLE, UxTheme, Advapi32, Msimg32, ComDlg32, UUID, Direct2D (`d2d1`), DirectWrite (`dwrite`), WinHTTP (`winhttp`) | Portable single-file desktop disk-space analyzer |
+| `out/NeoSniffer.exe` | `windows` | `main.cpp`, `app_cli.cpp`, `core_scan.cpp`, `core_features.cpp`, `core_report.cpp`, `snapshot_codec.cpp`, `ui_treemap.cpp`, `ui_live.cpp`, `ui_config.cpp`, `ui_help.cpp`, `ui_commands.cpp`, `ui_shell.cpp`, `i18n.cpp`, `app.rc` | Win32, ComCtl32, DWM, Shell32, OLE, UxTheme, Advapi32, Msimg32, ComDlg32, UUID, Direct2D (`d2d1`), DirectWrite (`dwrite`), WinHTTP (`winhttp`) | Portable disk-space analyzer with GUI and terminal modes |
 | `out/NeoSniffer.Mcp.exe` | `console` | `core_scan.cpp`, `core_features.cpp`, `mcp_main.cpp` | `advapi32` (plus standard Win32 kernel) | Standalone read-only stdio JSON-RPC 2.0 MCP server |
 
 GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_features.cpp`). Neither links against the other's presentation or transport code.
@@ -20,11 +20,15 @@ GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_featu
 | `src/core.h` | Core data model (`Kind`, `Node`, `Tree`, `VolumeInfo`, `ScanOptions`, `ScanProgress`, `FileClasses`, `AppConfig`, `ExportConfig`, `FilterExpr`, snapshot & export APIs) |
 | `src/core_scan.cpp` | Volume queries (`QueryVolume`), `\\?\` extended-length/UNC path normalization (`ToLongPath`), iterative tree aggregation (`Tree::Aggregate`), parallel directory scanner (`ScanFast`), direct NTFS `$MFT` reader (`ScanMftEx`), and `SS_TEST_HOOKS` unit-test exports |
 | `src/core_features.cpp` | XML configuration load/atomic save (`AppConfig`), Filter DSL parser/evaluator and filtered tree projection (`FilterExpr`, `ProjectFilter`), Export Template DSL parser/renderer (`ExportPreview`, `ExportRun`), and snapshot serialization/deserialization (`.ssx`, `.sns`, `.du`) |
+| `src/core_report.cpp` | CSV, TXT, and JSON serialization for the Export dialog. Streams the report and replaces the destination after writing succeeds |
+| `src/snapshot_codec.cpp` | Streams SSX to disk, optionally compressing 1 MiB blocks with the Windows Compression API. Reads both SSX signatures and bounds decoded size |
+| `src/app_cli.cpp` | Shared command-line parsing and terminal execution over the core scan, filter, snapshot, and template APIs. Writes UTF-8 to redirected streams |
 | `src/ui_treemap.h`, `src/ui_treemap.cpp` | Squarified nested container layout (`LayoutTreemap`), geometry-matched hit testing (`HitTestTreemap`), Direct2D + DirectWrite hardware renderer with V-Sync (`TreemapRenderer`), GDI double-buffered fallback (`DrawTreemapFrame`), per-view zoom animation (`TreemapAnim*`), and custom treemap tooltips |
-| `src/ui_config.h`, `src/ui_config.cpp` | Custom-drawn modal Settings dialog (`NeoSnifferConfigDialogCompact`, GDI and `AlphaBlend`), File Classes inline table editor, portable configuration transfer, live theme and language preview, and DPI handling |
+| `src/ui_config.h`, `src/ui_config.cpp` | Settings and Export dialogs with shared GDI styling and DPI metrics, File Classes inline table editor, portable configuration transfer, and live theme and language preview |
+| `src/ui_theme.h` | Shared window chrome colors and DWM caption styling |
 | `src/ui_help.h`, `src/ui_help.cpp` | Five-tab Help dialog with keyboard shortcuts, filter and export references, and selectable CLI and MCP examples |
 | `src/ui_commands.h`, `src/ui_commands.cpp` | Shared workspace command IDs and keyboard mapping for the main window, scan views, and filter edit |
-| `src/ui_shell.h`, `src/ui_shell.cpp` | Per-user Explorer context menu registration and status |
+| `src/ui_shell.h`, `src/ui_shell.cpp` | Per-user Explorer context menu registration and drag-and-drop registration. Elevated main windows allow only the two messages used for Explorer file drops through the window's UIPI filter |
 | `src/ui_live.h`, `src/ui_live.cpp` | Live directory notification and verification worker for GUI scans |
 | `src/i18n.h`, `src/i18n.cpp` | Static bilingual localization table (`zh` / `en`) with system UI language detection (`auto`) and non-empty English fallback |
 | `src/main.cpp` | Win32 shell with toolbar, tabs, status, popup menus, Start page, scan and snapshot views, background job orchestration, native context menus, Log, and CLI |
@@ -83,7 +87,7 @@ flowchart LR
 
 - `NeoSnifferMainWindow` (`g_main`): Top-level frame painting the streamlined toolbar, tab strip, and status bar; hosts child windows `NeoSnifferStartWindow` and one `NeoSnifferViewWindow` per open tab.
 - `NeoSnifferViewWindow` (`ViewState::hwnd`): Hosts the filter `EDIT` control (subclassed via `FilterEditSubclassProc`) and child `NeoSnifferTreemapCanvas` (which returns `HTTRANSPARENT` to forward mouse input to `ViewProc`).
-- Auxiliary windows: transient `NeoSnifferPopupMenu` (export template picker), modeless owned `NeoSnifferLogWindow`, and modal owned `NeoSnifferConfigDialogCompact` and `NeoSnifferHelpDialog`.
+- Auxiliary windows include transient `NeoSnifferPopupMenu` (toolbar overflow), modeless `NeoSnifferLogWindow`, and the modal Settings, Help, and Export dialogs.
 
 ### Threading and Non-Blocking Lifecycle
 

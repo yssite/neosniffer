@@ -15,7 +15,8 @@
 
 - 在 Direct2D 矩形树图中逐层查看目录，也可回退到 GDI。界面按显示器 DPI 缩放，支持多标签页。右键点击树图或路径栏即可打开 Windows 系统菜单。
 - 管理员权限下可直读 NTFS `$MFT`。普通权限和其他文件系统使用并行目录枚举。
-- 按名称、大小、时间或标签筛选。后台保存 `.ssx` 和 `.du` 快照，或导出报告和 CSV。支持打开旧版 `.sns` 文件。
+- 按名称、大小、时间或标签筛选。可导出 CSV、TXT 或 JSON，并设置排序、树状结构、修改时间和目录深度。
+- 可保存压缩 `.ssx`、兼容旧版的 `.ssx` 或纯文本 `.du`，也能打开旧版 SpaceSniffer 的 `.sns` 快照。
 
 ## 快速上手
 
@@ -23,10 +24,11 @@
 2. 选择驱动器，按 `Ctrl+O` 浏览文件夹，也可以把文件夹或快照拖进窗口。
 3. 双击文件夹放大查看，按 `Alt+←` 或 `Backspace` 返回、`Ctrl+F` 筛选、`F5` 重新扫描以纳入新增文件。已确认的删除会即时反映在树图中。
 
-试试 `*.iso;>1gb`，找出磁盘占用超过 1 GiB 的 ISO 文件。也可以在解压目录中打开终端，从命令行直接扫描。
+试试 `*.iso;>1gb`，找出磁盘占用超过 1 GiB 的 ISO 文件。也可在解压目录中打开 PowerShell，使用 `nogui` 在终端运行，通过 `Out-Host` 显示日志并等待任务完成。
 
 ```powershell
-.\NeoSniffer.exe scan D:\
+.\NeoSniffer.exe nogui scan D:\ filter ">100mb" export Summary report.txt | Out-Host
+.\NeoSniffer.exe help | Out-Host
 ```
 
 按 `F1` 查看快捷键、导出和快照格式以及命令行示例。可在 **设置 → 常规** 导入、导出便携配置文件，或恢复默认配置。

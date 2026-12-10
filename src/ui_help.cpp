@@ -3,10 +3,10 @@
 // ============================================================================
 
 #include "ui_help.h"
+#include "ui_theme.h"
 #include "i18n.h"
 
 #include <windowsx.h>
-#include <dwmapi.h>
 
 #include <algorithm>
 #include <bit>
@@ -89,7 +89,7 @@ HelpPalette MakeHelpPalette(bool dark)
     if (dark)
     {
         return HelpPalette{
-            RGB(0x1B, 0x1B, 0x1F), // bg
+            kDarkChrome,           // bg
             RGB(0x22, 0x22, 0x27), // panel
             RGB(0x2A, 0x2A, 0x31), // panelAlt
             RGB(0x16, 0x16, 0x1B), // codeBg
@@ -111,7 +111,7 @@ HelpPalette MakeHelpPalette(bool dark)
         };
     }
     return HelpPalette{
-        RGB(0xF4, 0xF5, 0xF8), // bg
+        kLightChrome,           // bg
         RGB(0xFF, 0xFF, 0xFF), // panel
         RGB(0xEC, 0xEE, 0xF2), // panelAlt
         RGB(0xF0, 0xF2, 0xF6), // codeBg
@@ -131,20 +131,6 @@ HelpPalette MakeHelpPalette(bool dark)
         RGB(0xE0, 0xB2, 0x5C), // warnBorder
         RGB(0x8A, 0x58, 0x0A), // warnText
     };
-}
-
-void ApplyDwm(HWND hwnd, bool dark)
-{
-    if (!hwnd) return;
-    BOOL val = dark ? TRUE : FALSE;
-    if (FAILED(DwmSetWindowAttribute(hwnd, 20, &val, sizeof(val))))
-        DwmSetWindowAttribute(hwnd, 19, &val, sizeof(val));
-    COLORREF border = dark ? RGB(0x39, 0x39, 0x43) : RGB(0xCF, 0xD4, 0xDC);
-    COLORREF caption = dark ? RGB(0x18, 0x18, 0x1C) : RGB(0xEC, 0xEE, 0xF2);
-    COLORREF text = dark ? RGB(0xEC, 0xEC, 0xF0) : RGB(0x1B, 0x1D, 0x22);
-    DwmSetWindowAttribute(hwnd, 34, &border, sizeof(border));
-    DwmSetWindowAttribute(hwnd, 35, &caption, sizeof(caption));
-    DwmSetWindowAttribute(hwnd, 36, &text, sizeof(text));
 }
 
 std::wstring EscapeJsonPath(const std::wstring& path)
@@ -763,6 +749,7 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
         }
         case HelpTab::Filter:
         {
+            drawParagraph(en ? L"Compatible with SpaceSniffer filter syntax." : L"兼容 SpaceSniffer 过滤语法。", p.textMuted);
             drawParagraph(en
                 ? L"Ctrl + F opens the filter, Ctrl + L toggles the bar. Press Enter to apply, or click Clear to reset the filter. Esc returns focus to the treemap."
                 : L"按 Ctrl + F 打开过滤器，按 Ctrl + L 显示或隐藏过滤栏。按 Enter 应用过滤，点「清除」还原结果。按 Esc 返回树图。", p.text);
@@ -879,45 +866,45 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
         }
         case HelpTab::Cli:
         {
+            drawParagraph(en ? L"Compatible with SpaceSniffer command syntax." : L"兼容 SpaceSniffer 命令行语法。", p.textMuted);
             drawHeading(en ? L"Command Line Arguments" : L"命令行参数");
-            drawKvRow(L"scan \"<path>\"",             en ? L"Open a scan view for the given drive or folder" : L"打开指定驱动器或文件夹的扫描视图");
+            drawKvRow(L"nogui",                       en ? L"Run without a window and redirect logs to the terminal or a file" : L"不打开窗口，将日志重定向到终端或文件");
+            drawKvRow(L"scan \"<path>\"",             en ? L"Scan the given drive or folder" : L"扫描指定驱动器或文件夹");
             drawKvRow(L"load \"<file>\"",             en ? L"Open a saved snapshot (.ssx / .sns / .du)" : L"打开已保存的快照文件（.ssx / .sns / .du）");
             drawKvRow(L"filter \"<expr>\"",           en ? L"Apply a filter to the preceding scan or load" : L"对前一个 scan / load 视图应用过滤条件");
             drawKvRow(L"export \"<name>\" \"<out>\"", en ? L"Export from the preceding scan or load using its template name and an output path" : L"按模板名称将前一个 scan / load 的结果导出到指定路径");
-            drawKvRow(L"autoclose",                   en ? L"Close automatically after queued scans and exports finish" : L"排队的扫描和导出完成后自动关闭");
-            drawKvRow(L"help",                        en ? L"Open this Help dialog" : L"打开本帮助窗口");
+            drawKvRow(L"autoclose",                   en ? L"Close the GUI after queued tasks finish" : L"排队的任务完成后自动关闭窗口");
+            drawKvRow(L"help",                        en ? L"Print English command help in the terminal" : L"在终端显示英文命令帮助");
             y += st.S(8);
             drawParagraph(en
                 ? L"Use the English names Summary, Simple file list, File report, First level, and CSV in every UI language."
                 : L"内置模板始终使用英文名称 Summary、Simple file list、File report、First level 和 CSV。",
                 p.textMuted);
 
-            drawCopyCard(en ? L"Automate a Filtered Report" : L"自动导出筛选报告",
-                         en ? L"Scan C:\\Users and save a summary for items over 100 MB."
-                            : L"扫描 C:\\Users 并保存占用超过 100 MB 的项目汇总。",
+            drawCopyCard(en ? L"Export a Filtered Report in PowerShell" : L"在 PowerShell 中导出筛选报告",
+                         en ? L"Scan C:\\Users and save a summary for items over 100 MB. Out-Host waits for the command to finish."
+                            : L"扫描 C:\\Users，保存占用超过 100 MB 的项目汇总。Out-Host 会等待命令执行完毕。",
                          en ? L"Copy Command" : L"复制命令",
-                         L"NeoSniffer.exe scan \"C:\\Users\" filter \">100mb\" export \"Summary\" \"report.txt\" autoclose",
+                         L".\\NeoSniffer.exe nogui scan \"C:\\Users\" filter \">100mb\" export Summary report.txt | Out-Host",
                          false, true);
             break;
         }
         case HelpTab::Output:
         {
-            using ss::i18n::T;
             drawHeading(en ? L"Export a Report" : L"导出报告");
             drawParagraph(en
-                ? L"Choose Export and pick a template. Reports use the whole scan or snapshot and honor the active filter, even when you are browsing a subfolder."
-                : L"点击「导出…」并选取模板。报告应用当前过滤条件，范围始终从扫描或快照的根目录开始。",
+                ? L"Choose Export to set the file format, sorting, tree structure, modification time, and directory depth. The report starts at the scan or snapshot root and honors the active filter. Explorer opens the destination folder when the report is ready."
+                : L"点击「导出…」可设置格式、排序、树状结构、修改时间和目录深度。报告从扫描或快照的根目录开始，应用当前过滤条件，完成后会在资源管理器中打开保存目录。",
                 p.textMuted);
-            drawKvRow(T(L"export.template.summary"),
-                en ? L"Allocated size, file and folder counts, and the scanned path (.txt)" : L"磁盘占用、文件与目录数量、扫描路径（.txt）", false);
-            drawKvRow(T(L"export.template.files"),
-                en ? L"Allocated size and full path for every file (.txt)" : L"逐个列出文件的磁盘占用和完整路径（.txt）", false);
-            drawKvRow(T(L"export.template.report"),
-                en ? L"File sizes organized by containing folder (.txt)" : L"按目录分组列出文件及其占用（.txt）", false);
-            drawKvRow(T(L"export.template.first"),
-                en ? L"Names and allocated sizes of the root’s immediate children (.txt)" : L"列出根目录下一级项目的名称与磁盘占用（.txt）", false);
-            drawKvRow(T(L"export.template.csv"),
-                en ? L"Path, allocated bytes, logical bytes, and depth for each row (.csv)" : L"每行包含路径、占用字节数、逻辑字节数和深度（.csv）", false);
+            drawKvRow(L".csv", en ? L"Spreadsheet-ready table" : L"用于电子表格的逗号分隔表格");
+            drawKvRow(L".txt", en ? L"Plain text, with tab-separated fields" : L"使用制表符分隔字段的纯文本");
+            drawKvRow(L".json", en ? L"Structured data with nested children or a flat list" : L"供程序读取的结构化数据，支持嵌套目录和扁平列表");
+            drawKvRow(en ? L"Tree structure" : L"树状结构",
+                      en ? L"Sort within each folder. Turn it off to sort all exported items together."
+                         : L"在每个目录内分别排序。关闭后对所有导出项目统一排序。", false);
+            drawKvRow(en ? L"Directory depth" : L"目录深度",
+                      en ? L"∞ includes all levels. 1 exports only the root’s immediate children."
+                         : L"∞ 包含全部层级。1 仅导出根目录的直接子项。", false);
 
             drawHeading(en ? L"Save or Open a Snapshot" : L"保存或打开快照");
             drawParagraph(en
@@ -925,7 +912,8 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
                 : L"点击「快照」保存过滤前的完整扫描结果。在开始页打开快照，或将快照文件拖入窗口，即可浏览保存的结果。",
                 p.textMuted);
             drawHeading(en ? L"Snapshot Formats" : L"支持的快照格式");
-            drawKvRow(L".ssx", en ? L"NeoSniffer format. Saves the folder hierarchy, both sizes, and timestamps." : L"NeoSniffer 格式。支持读写，保留目录结构、占用、逻辑大小和时间戳。");
+            drawKvRow(L".ssx", en ? L"Native format, compressed by default on Windows 10/11. Choose Legacy Compatible to share with older versions."
+                                   : L"原生格式，在 Windows 10/11 默认压缩。需要用旧版打开时，选择「兼容旧版」。");
             drawKvRow(L".du",  en ? L"Readable UTF-8 text. Reads and writes one size per item (allocated bytes)." : L"可阅读的 UTF-8 文本。支持读写，每项仅保存磁盘占用。");
             drawKvRow(L".sns", en ? L"Legacy SpaceSniffer format. Open for browsing." : L"旧版 SpaceSniffer 格式。支持打开浏览。");
             break;
@@ -1363,7 +1351,7 @@ void ShowHelpDialog(HWND owner, HelpTab initialTab, int dpi, bool darkMode)
         return;
     }
 
-    ApplyDwm(dlg, st.dark);
+    ApplyWindowChrome(dlg, st.dark);
     st.UpdateChromeRects();
     ShowWindow(dlg, SW_SHOW);
     UpdateWindow(dlg);

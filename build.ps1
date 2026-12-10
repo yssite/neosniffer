@@ -106,8 +106,11 @@ function Build-Binary {
 
 $guiSources = @(
     (Join-Path $srcDir "main.cpp"),
+    (Join-Path $srcDir "app_cli.cpp"),
     (Join-Path $srcDir "core_scan.cpp"),
     (Join-Path $srcDir "core_features.cpp"),
+    (Join-Path $srcDir "core_report.cpp"),
+    (Join-Path $srcDir "snapshot_codec.cpp"),
     (Join-Path $srcDir "ui_treemap.cpp"),
     (Join-Path $srcDir "ui_live.cpp"),
     (Join-Path $srcDir "ui_config.cpp"),
@@ -120,6 +123,7 @@ $guiSources = @(
 $mcpSources = @(
     (Join-Path $srcDir "core_scan.cpp"),
     (Join-Path $srcDir "core_features.cpp"),
+    (Join-Path $srcDir "snapshot_codec.cpp"),
     (Join-Path $srcDir "mcp_main.cpp")
 )
 
@@ -161,6 +165,7 @@ if ($Test) {
     $testSources = @(
         (Join-Path $srcDir "core_scan.cpp"),
         (Join-Path $srcDir "core_features.cpp"),
+        (Join-Path $srcDir "snapshot_codec.cpp"),
         $mftTestSrc
     )
     $testExe = Build-Binary -Name "mfttest" -Subsystem "console" -Sources $testSources -Libs $consoleLibs -ExtraFlags @("-DSS_TEST_HOOKS")

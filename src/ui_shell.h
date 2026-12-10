@@ -17,4 +17,5 @@ ShellIntegrationStatus ApplyShellIntegration(bool enable);
 const ShellIntegrationStatus& GetShellIntegrationStatus();
 bool HasShellIntegrationEntries();
 bool IsShellIntegrationRegistered();
+DWORD EnableExplorerDrops(HWND hwnd, bool elevated);
 }

@@ -17,12 +17,13 @@
 #include "ui_config.h"
 #include "ui_shell.h"
 #include "ui_help.h"
+#include "ui_theme.h"
 #include "i18n.h"
 #include "app_version.h"
 
 #include <windowsx.h>
 #include <commdlg.h>
-#include <dwmapi.h>
+#include <commctrl.h>
 #include <shellapi.h>
 #include <winhttp.h>
 
@@ -208,21 +209,6 @@ struct ScopedDC {
     ScopedDC& operator=(const ScopedDC&) = delete;
     operator HDC() const { return handle; }
 };
-
-void ApplyTitleBarDarkMode(HWND hwnd, bool dark) {
-    if (!hwnd) return;
-    BOOL val = dark ? TRUE : FALSE;
-    // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+/Win11), 19 = older Win10
-    if (FAILED(DwmSetWindowAttribute(hwnd, 20, &val, sizeof(val)))) {
-        DwmSetWindowAttribute(hwnd, 19, &val, sizeof(val));
-    }
-    COLORREF border = dark ? RGB(0x39, 0x39, 0x43) : RGB(0xCF, 0xD4, 0xDC);
-    COLORREF caption = dark ? RGB(0x18, 0x18, 0x1C) : RGB(0xEC, 0xEE, 0xF2);
-    COLORREF text = dark ? RGB(0xEC, 0xEC, 0xF0) : RGB(0x1B, 0x1D, 0x22);
-    DwmSetWindowAttribute(hwnd, 34, &border, sizeof(border));
-    DwmSetWindowAttribute(hwnd, 35, &caption, sizeof(caption));
-    DwmSetWindowAttribute(hwnd, 36, &text, sizeof(text));
-}
 
 // ============================================================================
 // C++20 Safe Adapters for ss::AppConfig Fields
@@ -449,7 +435,7 @@ struct ThemePalette {
 ThemePalette MakePalette(bool dark) {
     if (dark) {
         return ThemePalette{
-            RGB(0x1B, 0x1B, 0x1F),  // bg
+            kDarkChrome,            // bg
             RGB(0x22, 0x22, 0x27),  // panel
             RGB(0x2A, 0x2A, 0x31),  // input
             RGB(0x39, 0x39, 0x43),  // border
@@ -466,7 +452,7 @@ ThemePalette MakePalette(bool dark) {
         };
     }
     return ThemePalette{
-        RGB(0xF4, 0xF5, 0xF8),  // bg
+        kLightChrome,            // bg
         RGB(0xFF, 0xFF, 0xFF),  // panel
         RGB(0xEC, 0xEE, 0xF2),  // input
         RGB(0xCF, 0xD4, 0xDC),  // border
@@ -1148,7 +1134,7 @@ struct DialogState {
         if (draft.shellIntegration) forceShellUnregister = false;
         darkMode = draft.followSystemTheme ? QuerySystemDarkMode() : draft.darkMode;
         pal = MakePalette(darkMode);
-        ApplyTitleBarDarkMode(hwnd, darkMode);
+        ApplyWindowChrome(hwnd, darkMode);
         ss::i18n::Init(draft.language);
         SetWindowTextW(hwnd, ss::i18n::T(L"cfg.window_title"));
         selectedClass = activeTab == TabId::FileClasses && ClassCount() > 0 ? 0 : -1;
@@ -1770,13 +1756,12 @@ void DrawCheckmarkAA(HDC hdc, const RECT& box, float strokeW, COLORREF col) {
     SelectObject(memDc, oldBmp);
 }
 
-void DrawCheckboxControl(HDC hdc, const DialogState& st,
+void DrawCheckboxControl(HDC hdc, const ThemePalette& pal, const LayoutMetrics& m,
                          const RECT& box, bool checked, bool hovered) {
-    const auto& pal = st.pal;
     if (checked) {
         FillSolidRect(hdc, box, hovered ? pal.accentHover : pal.accent);
         DrawRectBorder1px(hdc, box, hovered ? pal.accentHover : pal.accent);
-        float strokeW = (st.m.Sf(2.0f) < 1.8f) ? 1.8f : st.m.Sf(2.0f);
+        float strokeW = std::max(1.8f, m.Sf(2.0f));
         DrawCheckmarkAA(hdc, box, strokeW, pal.accentText);
     } else {
         FillSolidRect(hdc, box, pal.input);
@@ -1784,46 +1769,38 @@ void DrawCheckboxControl(HDC hdc, const DialogState& st,
     }
 }
 
-void DrawSliderControl(HDC hdc, const DialogState& st,
-                       const RECT& rc, int val, int minVal, int maxVal,
-                       bool hovered, bool dragging) {
-    const auto& pal = st.pal;
-    const int thumbSz = st.m.SliderThumbSize();
+void DrawSliderRail(HDC hdc, const ThemePalette& pal, const LayoutMetrics& m,
+                    const RECT& rc, int thumbCx, bool filled, bool active) {
+    const int thumbSz = m.SliderThumbSize();
     const int halfThumb = thumbSz / 2;
-    const int trackH = st.m.SliderTrackH();
-
-    const int trackL = rc.left + halfThumb;
-    const int trackR = rc.right - halfThumb;
+    const int trackH = m.SliderTrackH();
     const int cy = (rc.top + rc.bottom) / 2;
     const int trackTop = cy - trackH / 2;
     const int trackBot = trackTop + trackH;
 
-    float ratio = 0.0f;
-    if (maxVal > minVal) {
-        ratio = static_cast<float>(kClampInt(val, minVal, maxVal) - minVal) /
-                static_cast<float>(maxVal - minVal);
-    }
-    const int thumbCx = trackL + static_cast<int>(std::lround(ratio * static_cast<float>(trackR - trackL)));
-
-    // Unfilled track (crisp integer-snapped sharp rectangle)
-    FillSolidRect(hdc, RECT{trackL, trackTop, trackR, trackBot}, pal.border);
-
-    // Filled track
-    if (thumbCx > trackL) {
-        FillSolidRect(hdc, RECT{trackL, trackTop, thumbCx, trackBot}, pal.accent);
-    }
-
-    // Crisp square thumb (accent fill + 1px border)
+    FillSolidRect(hdc, RECT{rc.left, trackTop, rc.right, trackBot}, pal.border);
+    if (filled)
+        FillSolidRect(hdc, RECT{rc.left, trackTop, thumbCx, trackBot}, pal.accent);
     const int tx = thumbCx - halfThumb;
     const int ty = cy - halfThumb;
     RECT thumbRc{tx, ty, tx + thumbSz, ty + thumbSz};
-    FillSolidRect(hdc, thumbRc, (hovered || dragging) ? pal.accentHover : pal.accent);
-    DrawRectBorder1px(hdc, thumbRc, (hovered || dragging) ? pal.thumbBorderActive : pal.thumbBorder);
+    FillSolidRect(hdc, thumbRc, active ? pal.accentHover : pal.accent);
+    DrawRectBorder1px(hdc, thumbRc, active ? pal.thumbBorderActive : pal.thumbBorder);
 }
 
-void DrawButtonFlat(HDC hdc, const DialogState& st, const RECT& rc, const wchar_t* label,
+void DrawSliderControl(HDC hdc, const DialogState& st,
+                       const RECT& rc, int val, int minVal, int maxVal,
+                       bool hovered, bool dragging) {
+    const int halfThumb = st.m.SliderThumbSize() / 2;
+    const int trackL = rc.left + halfThumb;
+    const int trackR = rc.right - halfThumb;
+    const int offset = maxVal > minVal ? MulDiv(kClampInt(val, minVal, maxVal) - minVal,
+                                                trackR - trackL, maxVal - minVal) : 0;
+    DrawSliderRail(hdc, st.pal, st.m, rc, trackL + offset, val > minVal, hovered || dragging);
+}
+
+void DrawButtonFlat(HDC hdc, const ThemePalette& pal, HFONT font, bool dark, const RECT& rc, const wchar_t* label,
                     bool primary, bool hovered, bool enabled = true, bool isPressed = false) {
-    const auto& pal = st.pal;
     COLORREF bg = pal.input;
     COLORREF bd = pal.border;
     COLORREF fg = pal.text;
@@ -1833,7 +1810,7 @@ void DrawButtonFlat(HDC hdc, const DialogState& st, const RECT& rc, const wchar_
         bd = pal.border;
         fg = pal.textMuted;
     } else if (primary) {
-        bg = isPressed ? (st.darkMode ? RGB(0x3B, 0x87, 0xEB) : RGB(0x16, 0x52, 0xB5))
+        bg = isPressed ? (dark ? RGB(0x3B, 0x87, 0xEB) : RGB(0x16, 0x52, 0xB5))
            : hovered   ? pal.accentHover : pal.accent;
         bd = hovered ? pal.accentHover : bg;
         fg = pal.accentText;
@@ -1845,8 +1822,13 @@ void DrawButtonFlat(HDC hdc, const DialogState& st, const RECT& rc, const wchar_
 
     FillSolidRect(hdc, rc, bg);
     DrawRectBorder1px(hdc, rc, bd);
-    DrawTextClipped(hdc, st.fonts.ui, fg, label, -1, rc,
+    DrawTextClipped(hdc, font, fg, label, -1, rc,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+void DrawButtonFlat(HDC hdc, const DialogState& st, const RECT& rc, const wchar_t* label,
+                    bool primary, bool hovered, bool enabled = true, bool isPressed = false) {
+    DrawButtonFlat(hdc, st.pal, st.fonts.ui, st.darkMode, rc, label, primary, hovered, enabled, isPressed);
 }
 
 void DrawSidebar(HDC hdc, const DialogState& st) {
@@ -1936,7 +1918,7 @@ void DrawSettingsBody(HDC hdc, const DialogState& st) {
         switch (row.kind) {
             case RowKind::Checkbox: {
                 bool val = GetBoolField(st.draft, row.field);
-                DrawCheckboxControl(hdc, st, rg.controlRect, val, ctrlHover);
+                DrawCheckboxControl(hdc, st.pal, st.m, rg.controlRect, val, ctrlHover);
                 const wchar_t* stateStr = ss::i18n::T(val ? L"cfg.enabled" : L"cfg.disabled");
                 COLORREF valColor = ctrlHover ? pal.text : pal.textMuted;
                 DrawTextClipped(hdc, st.fonts.small, valColor, stateStr, -1, rg.valueRect,
@@ -2222,12 +2204,18 @@ void DrawAboutBody(HDC hdc, const DialogState& st) {
     const int titleLeft = left + icon + st.m.S(10);
     const RECT update = st.AboutActionRect(kUpdateAction);
     const int titleRight = update.left - st.m.S(12);
-    DrawIconEx(hdc, left, top, LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1)),
+    const int mid = (update.top + update.bottom) / 2;
+    const int titleH = st.m.S(19), licenseH = st.m.S(15);
+    const int titleTop = mid - (titleH + licenseH) / 2;
+    auto hIcon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1),
+                                              IMAGE_ICON, icon, icon, LR_SHARED));
+    DrawIconEx(hdc, left, mid - icon / 2, hIcon,
                icon, icon, 0, nullptr, DI_NORMAL);
     DrawTextClipped(hdc, st.fonts.title, st.pal.text, T(L"about.heading"), -1,
-                    RECT{titleLeft, top, titleRight, top + st.m.S(18)}, DT_LEFT | DT_SINGLELINE);
+                    RECT{titleLeft, titleTop, titleRight, titleTop + titleH}, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     DrawTextClipped(hdc, st.fonts.small, st.pal.textMuted, T(L"about.license"), -1,
-                    RECT{titleLeft, top + st.m.S(19), titleRight, top + st.m.S(38)}, DT_LEFT | DT_SINGLELINE);
+                    RECT{titleLeft, titleTop + titleH, titleRight, titleTop + titleH + licenseH},
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     const bool updateHot = st.hover.kind == HitKind::AboutAction && st.hover.index == kUpdateAction;
     DrawButtonFlat(hdc, st, update, T(st.updateCheck ? L"about.checking" : L"about.check_update"),
                    false, updateHot, !st.updateCheck, updateHot && st.pressed == st.hover);
@@ -2452,7 +2440,7 @@ void HandleLButtonDown(DialogState& st, int x, int y) {
                     st.darkMode = st.draft.darkMode;
                 }
                 st.pal = MakePalette(st.darkMode);
-                ApplyTitleBarDarkMode(st.hwnd, st.darkMode);
+                ApplyWindowChrome(st.hwnd, st.darkMode);
             } else if (row.field == FieldId::Language) {
                 cfg_detail::WriteLanguageIndex(st.draft.language, hit.subIndex);
                 ss::i18n::Init(st.draft.language);
@@ -2855,7 +2843,236 @@ POINT ComputeCenteredOrigin(HWND owner, int winW, int winH) {
     return POINT{x, y};
 }
 
+// Native child controls provide Tab navigation, focus and trackbar keyboard input.
+// Paint them with the same palette, typeface and metrics as Settings.
+enum ReportControl {
+    ReportCsv = 100, ReportText, ReportJson,
+    ReportSize, ReportDate, ReportName,
+    ReportHierarchy, ReportModified, ReportDepth
+};
+
+struct ReportDialog {
+    ReportOptions options;
+    LayoutMetrics m;
+    ThemePalette pal;
+    GdiFonts fonts;
+    bool dark;
+};
+
+void LayoutReportDialog(HWND hwnd, const ReportDialog& st, const RECT* suggested = nullptr) {
+    const auto& m = st.m;
+    RECT frame{0, 0, m.S(460), m.PadTop() * 2 + m.RowH() * 5 + m.FooterH()};
+    using AdjustForDpi = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    const auto adjust = std::bit_cast<AdjustForDpi>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi"));
+    const auto style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    const auto exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    if (adjust) adjust(&frame, style, FALSE, exStyle, st.m.dpi);
+    else AdjustWindowRectEx(&frame, style, FALSE, exStyle);
+    const int w = frame.right - frame.left, h = frame.bottom - frame.top;
+    const POINT origin = suggested ? POINT{suggested->left, suggested->top}
+                                   : ComputeCenteredOrigin(GetWindow(hwnd, GW_OWNER), w, h);
+    SetWindowPos(hwnd, nullptr, origin.x, origin.y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    const int left = m.PadX() + m.LabelW();
+    const int right = client.right - m.PadX();
+    const int rowH = m.RowH();
+    const auto move = [&](int id, int x, int y, int width, int height) {
+        HWND child = GetDlgItem(hwnd, id);
+        MoveWindow(child, x, y, width, height, TRUE);
+    };
+    for (int row = 0; row < 2; ++row) {
+        const int y = m.PadTop() + rowH * row + (rowH - m.SegItemH()) / 2;
+        for (int i = 0; i < 3; ++i) {
+            const int x = left + (right - left) * i / 3;
+            move(ReportCsv + row * 3 + i, x, y, left + (right - left) * (i + 1) / 3 - x, m.SegItemH());
+        }
+    }
+    for (int row = 2; row < 4; ++row)
+        move(ReportHierarchy + row - 2, left, m.PadTop() + rowH * row, right - left, rowH - 1);
+    const int depthWidth = right - left - m.S(32);
+    const int depthMid = m.PadTop() + rowH * 4 + rowH / 2;
+    move(ReportDepth, left, depthMid - m.CtrlH() / 2, depthWidth, m.CtrlH());
+    RECT thumb{};
+    SendDlgItemMessageW(hwnd, ReportDepth, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
+    move(ReportDepth, left, depthMid - (thumb.top + thumb.bottom) / 2, depthWidth, m.CtrlH());
+    const int footerY = client.bottom - (m.FooterH() + m.FooterBtnH()) / 2;
+    move(IDCANCEL, right - m.FooterBtnW(), footerY, m.FooterBtnW(), m.FooterBtnH());
+    move(IDOK, right - m.FooterBtnW() * 2 - m.FooterBtnGap(), footerY, m.FooterBtnW(), m.FooterBtnH());
+}
+
+INT_PTR CALLBACK ReportDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    using i18n::T;
+    auto* st = reinterpret_cast<ReportDialog*>(GetWindowLongPtrW(hwnd, DWLP_USER));
+    if (msg == WM_INITDIALOG) {
+        st = reinterpret_cast<ReportDialog*>(lp);
+        SetWindowLongPtrW(hwnd, DWLP_USER, lp);
+        SetWindowTextW(hwnd, T(L"export.title"));
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL,
+                     reinterpret_cast<LPARAM>(LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1))));
+        const auto button = [&](int id, const wchar_t* caption) {
+            return CreateWindowExW(0, L"BUTTON", caption, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                   0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                   GetModuleHandleW(nullptr), nullptr);
+        };
+        const wchar_t* labels[] = {L".csv", L".txt", L".json", T(L"export.sort.size"), T(L"export.sort.modified"),
+                                  L"A–Z", T(L"export.hierarchy"), T(L"export.modified")};
+        bool created = true;
+        for (int id = ReportCsv; id <= ReportModified; ++id)
+            if (!button(id, labels[id - ReportCsv])) created = false;
+        HWND depth = CreateWindowExW(0, TRACKBAR_CLASSW, T(L"export.depth"),
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_NOTICKS | TBS_FIXEDLENGTH,
+                                     0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(ReportDepth),
+                                     GetModuleHandleW(nullptr), nullptr);
+        if (!button(IDOK, T(L"export.save")) || !button(IDCANCEL, T(L"cfg.btn.cancel")) || !depth || !created) {
+            EndDialog(hwnd, IDCANCEL);
+            return TRUE;
+        }
+        SendMessageW(depth, TBM_SETRANGE, FALSE, MAKELPARAM(0, 50));
+        SendMessageW(depth, TBM_SETPOS, FALSE, st->options.depth);
+        SendMessageW(depth, TBM_SETTHUMBLENGTH, st->m.SliderThumbSize(), 0);
+        SendMessageW(hwnd, DM_SETDEFID, IDOK, 0);
+        ApplyWindowChrome(hwnd, st->dark);
+        LayoutReportDialog(hwnd, *st);
+        return TRUE;
+    }
+    if (!st) return FALSE;
+    switch (msg) {
+        case WM_COMMAND: {
+            const int id = LOWORD(wp);
+            if (id == IDOK || id == IDCANCEL) {
+                EndDialog(hwnd, id);
+                return TRUE;
+            }
+            if (id >= ReportCsv && id <= ReportJson) st->options.format = static_cast<ReportFormat>(id - ReportCsv);
+            else if (id >= ReportSize && id <= ReportName) st->options.sort = static_cast<ReportSort>(id - ReportSize);
+            else if (id == ReportHierarchy) st->options.hierarchy = !st->options.hierarchy;
+            else if (id == ReportModified) st->options.modifiedTime = !st->options.modifiedTime;
+            else break;
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            return TRUE;
+        }
+        case WM_HSCROLL: {
+            HWND slider = GetDlgItem(hwnd, ReportDepth);
+            st->options.depth = static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0));
+            // Native trackbars invalidate only their thumb while moving. Our rail also changes.
+            InvalidateRect(slider, nullptr, FALSE);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return TRUE;
+        }
+        case WM_DPICHANGED:
+            st->m.dpi = HIWORD(wp);
+            st->fonts.Create(st->m.dpi);
+            SendDlgItemMessageW(hwnd, ReportDepth, TBM_SETTHUMBLENGTH, st->m.SliderThumbSize(), 0);
+            LayoutReportDialog(hwnd, *st, reinterpret_cast<const RECT*>(lp));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return TRUE;
+        case WM_ERASEBKGND:
+            return TRUE;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            FillSolidRect(dc, client, st->pal.bg);
+            const auto& m = st->m;
+            const int left = m.PadX(), right = client.right - left;
+            const int footerY = client.bottom - m.FooterH();
+            FillSolidRect(dc, RECT{0, footerY, client.right, client.bottom}, st->pal.panel);
+            DrawLine1px(dc, 0, footerY, client.right, footerY, st->pal.border);
+            const wchar_t* rows[] = {L"export.format", L"export.sort", L"export.hierarchy", L"export.modified", L"export.depth"};
+            SetBkMode(dc, TRANSPARENT);
+            for (int i = 0; i < static_cast<int>(std::size(rows)); ++i) {
+                const int y = m.PadTop() + m.RowH() * i;
+                DrawTextClipped(dc, st->fonts.ui, st->pal.text, T(rows[i]), -1,
+                                RECT{left, y, left + m.LabelW() - m.InlineGap(), y + m.RowH()},
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                if (i + 1 < static_cast<int>(std::size(rows)))
+                    DrawLine1px(dc, left, y + m.RowH() - 1, right, y + m.RowH() - 1, st->pal.border);
+            }
+            const auto depth = st->options.depth ? std::to_wstring(st->options.depth) : L"∞";
+            const int y = m.PadTop() + m.RowH() * 4;
+            DrawTextClipped(dc, st->fonts.ui, st->pal.textMuted, depth.c_str(), -1,
+                            RECT{right - m.S(32), y, right, y + m.RowH()}, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            EndPaint(hwnd, &ps);
+            return TRUE;
+        }
+        case WM_DRAWITEM: {
+            const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+            const int id = item.CtlID;
+            const auto& m = st->m;
+            const RECT rect = item.rcItem;
+            SetBkMode(item.hDC, TRANSPARENT);
+            const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+            const bool focused = (item.itemState & ODS_FOCUS) != 0;
+            if (id == ReportHierarchy || id == ReportModified) {
+                FillSolidRect(item.hDC, rect, st->pal.bg);
+                const bool checked = id == ReportHierarchy ? st->options.hierarchy : st->options.modifiedTime;
+                const int size = m.CheckboxSize();
+                const int y = (rect.bottom - size) / 2;
+                DrawCheckboxControl(item.hDC, st->pal, m, RECT{0, y, size, y + size}, checked, pressed);
+                DrawTextClipped(item.hDC, st->fonts.ui, st->pal.textMuted, T(checked ? L"cfg.enabled" : L"cfg.disabled"), -1,
+                                RECT{size + m.InlineGap(), rect.top, rect.right, rect.bottom},
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                wchar_t caption[64]{};
+                GetWindowTextW(item.hwndItem, caption, static_cast<int>(std::size(caption)));
+                const bool selected = id == IDOK || id == ReportCsv + static_cast<int>(st->options.format) ||
+                                      id == ReportSize + static_cast<int>(st->options.sort);
+                DrawButtonFlat(item.hDC, st->pal, st->fonts.ui, st->dark, rect, caption, selected, focused, true, pressed);
+            }
+            if (focused && !(item.itemState & ODS_NOFOCUSRECT)) {
+                RECT focus = rect;
+                InflateRect(&focus, -2, -2);
+                DrawFocusRect(item.hDC, &focus);
+            }
+            return TRUE;
+        }
+        case WM_NOTIFY: {
+            const auto& header = *reinterpret_cast<const NMHDR*>(lp);
+            if (header.idFrom != ReportDepth || header.code != NM_CUSTOMDRAW) break;
+            const auto& draw = *reinterpret_cast<const NMCUSTOMDRAW*>(lp);
+            if (draw.dwDrawStage != CDDS_PREPAINT) break;
+            RECT thumb{};
+            SendMessageW(header.hwndFrom, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
+            RECT bounds{};
+            GetClientRect(header.hwndFrom, &bounds);
+            FillSolidRect(draw.hdc, bounds, st->pal.bg);
+            const int x = (thumb.left + thumb.right) / 2;
+            const int y = (thumb.top + thumb.bottom) / 2;
+            RECT rail{bounds.left, y - st->m.SliderThumbSize() / 2, bounds.right,
+                      y + st->m.SliderThumbSize() / 2};
+            DrawSliderRail(draw.hdc, st->pal, st->m, rail, x, st->options.depth != 0,
+                           GetCapture() == header.hwndFrom);
+            if (GetFocus() == header.hwndFrom && !(SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS))
+                DrawFocusRect(draw.hdc, &bounds);
+            SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, CDRF_SKIPDEFAULT);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 }  // namespace
+
+bool ShowExportOptions(HWND owner, ReportOptions& options, int dpi, bool darkMode) {
+    struct EmptyDialogTemplate {
+        DLGTEMPLATE dialog;
+        WORD menu, windowClass, title;
+    };
+    alignas(DWORD) const EmptyDialogTemplate layout{
+        {WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | WS_CLIPCHILDREN, 0, 0, 0, 0, 0, 0}, 0, 0, 0
+    };
+    ReportDialog state{options, {dpi > 0 ? dpi : 96}, MakePalette(darkMode), {}, darkMode};
+    state.fonts.Create(state.m.dpi);
+    const auto result = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &layout.dialog, owner, ReportDialogProc,
+                                                reinterpret_cast<LPARAM>(&state));
+    if (result != IDOK) return false;
+    options = state.options;
+    return true;
+}
 
 bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode, bool& forceShellUnregister) {
     HINSTANCE hInst = GetModuleHandleW(nullptr);
@@ -2926,7 +3143,7 @@ bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode, bo
         return false;
     }
 
-    ApplyTitleBarDarkMode(hwnd, state.darkMode);
+    ApplyWindowChrome(hwnd, state.darkMode);
     state.RebuildLayout();
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);

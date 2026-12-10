@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-11
+
+### Added
+
+- Run scans, snapshot loads, filters, and template exports with `NeoSniffer.exe nogui`. Redirect output to see logs or English command-line help.
+- Save compressed `.ssx` snapshots by default where the Windows Compression API is available. Choose the legacy-compatible option for older NeoSniffer versions.
+
+### Changed
+
+- Replace the Export template menu with a dialog for CSV, TXT, and JSON reports. Set sorting, tree structure, modification time, and directory depth. Explorer opens the destination folder when the report is ready.
+- Match dark title bars, the toolbar, and settings content at `#252528`. Align the About identity block and Settings controls.
+
+### Fixed
+
+- Accept folders and snapshots dragged from File Explorer when NeoSniffer is running as administrator.
+- Repaint the report depth slider during dragging so earlier thumb positions do not remain visible.
+
 ## [1.3.1] - 2026-12-10
 
 ### Changed

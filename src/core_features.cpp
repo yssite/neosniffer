@@ -1,5 +1,6 @@
 // Config XML, filter DSL, export template engine and snapshot formats.
 #include "core.h"
+#include "snapshot_codec.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -1256,39 +1257,13 @@ bool WriteBinaryFile(const std::wstring& path, const std::string& data)
     return ok;
 }
 
-bool ReadBinaryFile(const std::wstring& path, std::string& data)
-{
-    // P0-5: support >MAX_PATH snapshot paths via \\?\ prefix.
-    std::wstring lp = ToLongPath(path);
-    HANDLE h = CreateFileW(lp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || sz.QuadPart > 512LL * 1024 * 1024)
-    {
-        CloseHandle(h);
-        return false;
-    }
-    data.resize((size_t)sz.QuadPart);
-    size_t total = 0;
-    bool ok = true;
-    while (total < data.size())
-    {
-        DWORD want = (DWORD)std::min<size_t>(data.size() - total, 16u * 1024 * 1024);
-        DWORD got = 0;
-        if (!ReadFile(h, data.data() + total, want, &got, nullptr)) { ok = false; break; }
-        if (got == 0) break;
-        total += got;
-    }
-    ok = ok && total == data.size();
-    CloseHandle(h);
-    return ok;
-}
-
 // P0-3: iterative pre-order serialization with depth cap matching DeserializeNode (512).
 static constexpr int kMaxSnapshotDepth = 512;
 
-void SerializeNode(const Tree& t, uint32_t root, std::string& b)
+bool SerializeSsx(const Tree& t, uint32_t root, SsxWriter& writer)
 {
+    std::string b = "SSX1";
+    b.reserve(kSsxBlockSize);
     struct Frame { uint32_t node; int depth; };
     std::vector<Frame> stack;
     if (t.Valid(root)) stack.push_back({ root, 0 });
@@ -1318,9 +1293,11 @@ void SerializeNode(const Tree& t, uint32_t root, std::string& b)
                 kids.push_back(k);
         }
         PutU32(b, (uint32_t)kids.size());
+        if (b.size() >= kSsxBlockSize && !writer.Flush(b, false)) return false;
         for (size_t i = kids.size(); i-- > 0;)
             stack.push_back({ kids[i], f.depth + 1 });
     }
+    return writer.Flush(b, true);
 }
 
 bool DeserializeNode(const std::string& b, size_t& p, Tree& t, uint32_t parent, int depth)
@@ -1471,7 +1448,7 @@ std::wstring Utf8ToW(std::string_view s)
 
 } // namespace
 
-bool SaveSnapshot(const Tree& t, const std::wstring& path, bool nativeSns)
+bool SaveSnapshot(const Tree& t, const std::wstring& path, SnapshotFormat format)
 {
     if (!t.Valid(t.root)) return false;
     std::wstring lower = Lowercase(path);
@@ -1504,11 +1481,10 @@ bool SaveSnapshot(const Tree& t, const std::wstring& path, bool nativeSns)
         }
         return WriteWholeFile(path, out);
     }
-    if (!nativeSns || (lower.size() > 4 && lower.substr(lower.size() - 4) == L".ssx"))
+    if (format != SnapshotFormat::Sns || lower.ends_with(L".ssx"))
     {
-        std::string b = "SSX1";
-        SerializeNode(t, t.root, b);
-        return WriteBinaryFile(path, b);
+        SsxWriter writer(path, format == SnapshotFormat::CompressedSsx);
+        return writer.Good() && SerializeSsx(t, t.root, writer);
     }
     std::string b;
     PutSnsRecord(b, t, t.root, true);
@@ -1519,7 +1495,8 @@ bool SaveSnapshot(const Tree& t, const std::wstring& path, bool nativeSns)
 bool LoadSnapshot(const std::wstring& path, Tree& out, std::wstring& error)
 {
     std::string d;
-    if (!ReadBinaryFile(path, d)) { error = L"无法打开文件"; return false; }
+    error.clear();
+    if (!ReadSnapshotBytes(path, d, error)) return false;
     if (d.empty()) { error = L"空快照"; return false; }
 
     if (d.starts_with("SSX1"))

@@ -72,7 +72,7 @@ Historical investigations, old reviews, and superseded design decisions belong i
 
 Update existing relevant documents when behavior changes instead of generating redundant progress reports. Keep public docs free of private paths, temporary scratch notes, and unverified performance claims.
 
-Write GitHub Release notes in English first, followed by Simplified Chinese.
+Write GitHub Release notes in English first, followed by Simplified Chinese. Use short `Add:`, `Change:`, and `Fix:` prefixes, and link to the version's entry in `CHANGELOG.md`.
 
 ## Completion
 

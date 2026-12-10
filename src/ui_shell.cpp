@@ -1,10 +1,29 @@
-// Per-user Explorer context menu registration.
+// Explorer context menu registration and file drops.
 #include "ui_shell.h"
 #include "i18n.h"
+#include <shellapi.h>
 #include <shlobj.h>
 #include <vector>
 
 namespace ss::ui {
+
+DWORD EnableExplorerDrops(HWND hwnd, bool elevated)
+{
+    DragAcceptFiles(hwnd, TRUE);
+    if (!elevated) return ERROR_SUCCESS;
+
+    // Explorer uses WM_COPYGLOBALDATA to transfer the HDROP behind WM_DROPFILES.
+    constexpr UINT copyGlobalData = 0x0049;
+    if (!ChangeWindowMessageFilterEx(hwnd, copyGlobalData, MSGFLT_ALLOW, nullptr))
+        return GetLastError();
+    if (!ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr))
+    {
+        const DWORD error = GetLastError();
+        ChangeWindowMessageFilterEx(hwnd, copyGlobalData, MSGFLT_RESET, nullptr);
+        return error;
+    }
+    return ERROR_SUCCESS;
+}
 
 static constexpr const wchar_t* kShellRegBases[] = {
     L"Software\\Classes\\Directory\\shell\\NeoSniffer",
