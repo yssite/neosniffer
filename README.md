@@ -1,47 +1,53 @@
-# NeoSniffer
+# NeoSniffer - Neo Disk-Space Analyzer
 
-**English** · [简体中文](README_CN.md)
-<!-- Add the website link here once the public URL is confirmed. -->
+**English**  ·  [简体中文](README_CN.md)  ·  [Website](https://neosniffer.pages.dev)
 
-A native Windows disk space analyzer inspired by SpaceSniffer. See what’s taking up space in a zoomable treemap. The portable app is a single executable under 1 MB. It’s open source under the [MIT License](LICENSE).
+A lightweight, open-source disk space analyzer for Windows, inspired by SpaceSniffer.
 
-**[Download the latest release for Windows (x64 / ARM64)](https://github.com/yssite/neosniffer/releases/latest)**
+Written in C++20 using the native Win32 API. Under 1 MB, with a modern, responsive and intuitive interface.
+
+**[Download the latest release (x64 / ARM64)](https://github.com/yssite/neosniffer/releases/latest)**
 
 ![NeoSniffer treemap in light and dark themes](docs/screenshot.webp)
 
-*Light and dark themes, shown with a demo snapshot.*
+---
 
 ## Features
 
-- Zoom into folders in a Direct2D treemap, with GDI fallback. The interface scales per monitor. Open several scans in tabs and use the Windows context menu from the treemap or path bar.
-- Read NTFS `$MFT` directly when elevated. Parallel directory scanning works with standard permissions and on other file systems.
-- Filter by name, size, age, or tag. Export CSV, TXT, or JSON reports with sorting, hierarchy, modification time, and depth options.
-- Save compressed `.ssx`, legacy-compatible `.ssx`, or plain-text `.du` snapshots. Open either `.ssx` format, `.du`, or legacy `.sns` files.
+| Feature | Description |
+| :--- | :--- |
+| **Small footprint** | A single executable under 1 MB, using less than 200 MB of memory when scanning one million files. Native Win32 throughout, with no third-party dependencies. |
+| **Treemap rendering** | Smooth, efficient animations with non-linear easing. Direct2D for rendering and DirectWrite for text layout, with automatic fallback to double-buffered GDI when hardware rendering is unavailable. |
+| **Scan engine** | Reads the NTFS Master File Table (`$MFT`) directly when running with administrator privileges, completing scans in seconds. Falls back to multithreaded directory enumeration when elevation is unavailable or the target does not support MFT scanning (e.g. exFAT or network shares). |
+| **Disk usage accounting** | Treemap areas reflect allocated disk space, with logical file sizes shown separately. Hard-linked files are counted only once when file IDs are available. NTFS alternate data streams can optionally be included. Full-volume views also show free space and unknown space separately. |
+| **Modern interface** | A flat, high-density interface inspired by Windows Phone. Browse multiple scans and snapshots in tabs. Supports Per-Monitor V2 DPI scaling, with light and dark themes that can follow the system setting. |
+| **Filtering and reports** | Combine filename wildcards, file sizes, timestamps, attributes and color tags in filter expressions. Compatible with SpaceSniffer's filter syntax. |
+| **Exports and snapshots** | Export to CSV, TXT or JSON, with options for sorting, tree structure, modification timestamps and directory depth. Full scan results are saved as compressed `.ssx` snapshots by default, with options for backward-compatible `.ssx` files or plain-text `.du` files. Legacy SpaceSniffer `.sns` snapshots can also be opened. [Formats and import limitations](docs/FORMATS.md#3-snapshot-formats-savesnapshot--loadsnapshot) |
+| **Windows shell integration** | Access native Windows context menus from treemap blocks or the path bar. Optionally register NeoSniffer in File Explorer to scan drives and folders directly from their context menus. The treemap and disk usage statistics update immediately after files or folders are deleted. |
+| **CLI / MCP support** | Command-line and MCP interfaces for automation, scripting and AI-assisted workflows. |
+| **Privacy** | No ads, donation banners, telemetry or background services. Connects to GitHub only when you manually check for updates under Settings → About. |
 
 ## Getting started
 
-1. Extract the ZIP for your PC and run `NeoSniffer.exe`. Choose **x64** for most Intel and AMD PCs or **ARM64** for Windows on Arm.
-2. Select a drive, press `Ctrl+O` to browse for a folder, or drop a folder or snapshot onto the window.
-3. Double-click a folder to zoom in. Press `Alt+←` or `Backspace` to go back, `Ctrl+F` to filter, or `F5` to rescan and pick up new files. Confirmed deletions update the live treemap.
+Choose **x64** for most PCs, or **ARM64** for Windows on Arm devices such as those powered by Snapdragon X Elite.
 
-Try `*.iso;>1gb` to find ISO files using more than 1 GiB of disk space. In PowerShell, use `nogui` and pipe to `Out-Host` to display logs and wait for completion.
+1. Extract the ZIP and run `NeoSniffer.exe`.
+2. Select a drive, browse for a folder (`Ctrl+O`), or drag and drop a folder or snapshot onto the window.
+3. Click **Filter** or press `Ctrl+F`. Try `*.iso;>1gb` to find ISO files taking up more than 1 GiB of disk space.
+4. In PowerShell, use `nogui` for terminal-only scans and pipe to `Out-Host` to display logs and wait for completion.
 
 ```powershell
 .\NeoSniffer.exe nogui scan D:\ filter ">100mb" export Summary report.txt | Out-Host
 .\NeoSniffer.exe help | Out-Host
 ```
 
-Press `F1` for keyboard shortcuts, export and snapshot formats, and command-line examples. Use **Settings → General** to import or export the portable configuration or restore its defaults.
+Press `F1` to open the built-in help for detailed usage instructions.
 
-Supports Windows 10 and 11. Windows 7 SP1 x64 requires the UCRT ([KB2999226](https://support.microsoft.com/en-us/servicing/os/windows/2020/04/update-for-universal-c-runtime-in-windows) or a later update that includes it). On Windows 7, testing has covered basic startup only. See [Windows compatibility testing](docs/TESTING.md#legacy-windows-vm-checklist).
+## MCP integration for AI agents
 
-Ordinary scans run without admin rights. Elevate for direct NTFS scanning. Builds are unsigned, so SmartScreen may prompt. The ZIP checksums are on [GitHub Releases](https://github.com/yssite/neosniffer/releases/latest).
+The release package includes `NeoSniffer.Mcp.exe`, an optional MCP server that runs independently of the GUI. Clients communicate with it over local stdio using JSON-RPC 2.0, with 11 read-only tools for inspecting directory trees, finding large files and retrieving reports.
 
-## MCP
-
-Each ZIP includes `NeoSniffer.Mcp.exe`, an optional local MCP server. Its tools can inspect disk usage, find large files, and return reports through standard input and output. The tools have no write or delete operations.
-
-Open **Help → MCP for AI** to copy a configuration with the local executable path already filled in, or adapt this example for a JSON-based client.
+Open **Help → MCP for AI** in the main application to copy a ready-to-use setup prompt for your AI agent. For clients that use JSON configuration, see the example below.
 
 ```json
 {
@@ -54,25 +60,37 @@ Open **Help → MCP for AI** to copy a configuration with the local executable p
 }
 ```
 
-[MCP setup, tools and limits](docs/MCP.md)
+Documentation: [MCP setup, tools and limitations](docs/MCP.md)
 
-## Build from source
+---
 
-Install [llvm-mingw 20.x](https://github.com/mstorsjo/llvm-mingw/releases), add its `bin` directory to `PATH`, and run the build from the repository root.
+## Compatibility
+
+Windows 10 and 11 are fully supported. Windows 7 SP1 x64 requires the Universal C Runtime ([KB2999226](https://support.microsoft.com/en-us/servicing/os/windows/2020/04/update-for-universal-c-runtime-in-windows) or a later update that includes it). Windows 7 testing has been limited to basic startup with v1.2.4. See [Windows compatibility testing](docs/TESTING.md#legacy-windows-vm-checklist).
+
+Release executables are unsigned and may trigger a SmartScreen warning. ZIP checksums are available on the [release page](https://github.com/yssite/neosniffer/releases/latest).
+
+---
+
+## Building from source
+
+Install [llvm-mingw 20.x](https://github.com/mstorsjo/llvm-mingw/releases), add its `bin` directory to `PATH`, and run the following commands from the repository root.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64
 powershell -ExecutionPolicy Bypass -File build.ps1 -Target arm64
 ```
 
-The GUI and MCP executables go to `out\` for x64 and `out\arm64\` for ARM64. See [Building and testing](docs/TESTING.md) for test and packaging commands.
+The GUI and MCP executables are built to `out\` for x64 and `out\arm64\` for ARM64. See [Building and testing](docs/TESTING.md) for testing and packaging commands.
+
+---
 
 ## Documentation
 
-[Formats and CLI](docs/FORMATS.md) · [Architecture](docs/ARCHITECTURE.md) · [Design](docs/DESIGN.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Formats and CLI](docs/FORMATS.md) · [Architecture](docs/ARCHITECTURE.md) · [Product and interaction design](docs/DESIGN.md) · [Comparison with other disk space analyzers (Chinese)](docs/COMPARISON_CN.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 
-The GUI has no telemetry and checks for updates only when requested from Settings → About.
+---
 
-NeoSniffer is an independent implementation of the treemap workflow popularized by Umberto Uderzo’s SpaceSniffer, with support for reading its snapshots and configuration.
+NeoSniffer is an independent, open-source implementation with support for reading snapshots and configuration files from Umberto Uderzo's SpaceSniffer. Released under the [MIT License](LICENSE).
 
-AI coding tools assist development. The maintainer reviews and tests the changes.
+Development is assisted by Codex and Antigravity. Changes are reviewed by the maintainer and refined through ongoing use and feedback.

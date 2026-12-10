@@ -23,6 +23,7 @@ NeoSniffer/
 │   └── mcp_smoke.ps1           # Isolated MCP protocol & read-only boundary smoke script
 ├── docs/                       # Current engineering & protocol docs (see docs/archive/ for historical records)
 │   ├── ARCHITECTURE.md         # Current architecture & module responsibilities
+│   ├── COMPARISON.md           # Honest comparison with SpaceSniffer, WizTree, and WinDirStat (EN / CN)
 │   ├── DESIGN.md               # UX principles, view states & space accounting semantics
 │   ├── FORMATS.md              # Filter/Export DSLs, snapshots, Config XML & CLI specification
 │   ├── MCP.md                  # MCP server protocol & tool reference
