@@ -1,68 +1,68 @@
 {
-    "version": "1.4.0",
-    "description": "Lightweight, open-source Win32 native disk space analyzer under 1 MB, inspired by SpaceSniffer.",
-    "homepage": "https://neosniffer.pages.dev/",
-    "license": "MIT",
-    "architecture": {
-        "64bit": {
-            "url": "https://github.com/yssite/neosniffer/releases/download/v1.4.0/NeoSniffer-1.4.0-win-x64.zip",
-            "hash": "11c80659cebb402c103c52ba947e7c56477b320d38e94031bd115b5f8ec11975"
-        },
-        "arm64": {
-            "url": "https://github.com/yssite/neosniffer/releases/download/v1.4.0/NeoSniffer-1.4.0-win-arm64.zip",
-            "hash": "9f0f1eb78776d4270aa260bb7319d4872ba130bdbb6a70643d0219b7e9e0181d"
-        }
+  "version": "1.4.1",
+  "description": "Lightweight, open-source Win32 native disk space analyzer under 1 MB, inspired by SpaceSniffer.",
+  "homepage": "https://neosniffer.pages.dev/",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/yssite/neosniffer/releases/download/v1.4.1/NeoSniffer-1.4.1-win-x64.zip",
+      "hash": "7dd310ce82a66ff4aabfcce9b4fcb9d72132e5f90aed04209c9355ee566dbdbe"
     },
-    "pre_install": [
-        "$config = Join-Path $dir 'NeoSnifferConfig.xml'",
-        "$backup = Join-Path $persist_dir 'NeoSnifferConfig.xml'",
-        "if ((Test-Path -LiteralPath $backup -PathType Leaf) -and !(Test-Path -LiteralPath $config)) { Copy-Item -LiteralPath $backup -Destination $config -ErrorAction Stop }"
-    ],
-    "bin": [
-        "NeoSniffer.exe",
-        "NeoSniffer.Mcp.exe"
-    ],
-    "shortcuts": [
-        [
-            "NeoSniffer.exe",
-            "NeoSniffer"
-        ]
-    ],
-    "pre_uninstall": [
-        "$config = Join-Path $dir 'NeoSnifferConfig.xml'",
-        "if (Test-Path -LiteralPath $config -PathType Leaf) {",
-        "    $null = New-Item -ItemType Directory -Path $persist_dir -Force -ErrorAction Stop",
-        "    $backup = Join-Path $persist_dir 'NeoSnifferConfig.xml'",
-        "    $temporary = \"$backup.$PID.tmp\"",
-        "    try {",
-        "        Copy-Item -LiteralPath $config -Destination $temporary -ErrorAction Stop",
-        "        if ([IO.File]::Exists($backup)) { [IO.File]::Replace($temporary, $backup, [NullString]::Value) }",
-        "        else { [IO.File]::Move($temporary, $backup) }",
-        "    } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }",
-        "}"
-    ],
-    "post_uninstall": [
-        "if ($subCommand -eq 'uninstall') {",
-        "    $packageRoot = Split-Path -Parent $dir",
-        "    foreach ($item in 'Directory', 'Directory\\Background', 'Drive') {",
-        "        $key = \"HKCU:\\Software\\Classes\\$item\\shell\\NeoSniffer\"",
-        "        $entry = Get-Item -LiteralPath \"$key\\command\" -ErrorAction SilentlyContinue",
-        "        $command = if ($entry) { $entry.GetValue('') }",
-        "        if ($command -match ('^\"' + [regex]::Escape($packageRoot) + '\\\\[^\\\\]+\\\\NeoSniffer\\.exe\" scan \"%V\"$')) { Remove-Item -LiteralPath $key -Recurse -ErrorAction Stop }",
-        "    }",
-        "}"
-    ],
-    "checkver": {
-        "github": "https://github.com/yssite/neosniffer"
-    },
-    "autoupdate": {
-        "architecture": {
-            "64bit": {
-                "url": "https://github.com/yssite/neosniffer/releases/download/v$version/NeoSniffer-$version-win-x64.zip"
-            },
-            "arm64": {
-                "url": "https://github.com/yssite/neosniffer/releases/download/v$version/NeoSniffer-$version-win-arm64.zip"
-            }
-        }
+    "arm64": {
+      "url": "https://github.com/yssite/neosniffer/releases/download/v1.4.1/NeoSniffer-1.4.1-win-arm64.zip",
+      "hash": "54f3e9d0bb352e2080cbc0d785f3a99f3186c9ea8160ee71b6cdf527ba3cf372"
     }
+  },
+  "pre_install": [
+    "$config = Join-Path $dir 'NeoSnifferConfig.xml'",
+    "$backup = Join-Path $persist_dir 'NeoSnifferConfig.xml'",
+    "if ((Test-Path -LiteralPath $backup -PathType Leaf) -and !(Test-Path -LiteralPath $config)) { Copy-Item -LiteralPath $backup -Destination $config -ErrorAction Stop }"
+  ],
+  "bin": [
+    "NeoSniffer.exe",
+    "NeoSniffer.Mcp.exe"
+  ],
+  "shortcuts": [
+    [
+      "NeoSniffer.exe",
+      "NeoSniffer"
+    ]
+  ],
+  "pre_uninstall": [
+    "$config = Join-Path $dir 'NeoSnifferConfig.xml'",
+    "if (Test-Path -LiteralPath $config -PathType Leaf) {",
+    "    $null = New-Item -ItemType Directory -Path $persist_dir -Force -ErrorAction Stop",
+    "    $backup = Join-Path $persist_dir 'NeoSnifferConfig.xml'",
+    "    $temporary = \"$backup.$PID.tmp\"",
+    "    try {",
+    "        Copy-Item -LiteralPath $config -Destination $temporary -ErrorAction Stop",
+    "        if ([IO.File]::Exists($backup)) { [IO.File]::Replace($temporary, $backup, [NullString]::Value) }",
+    "        else { [IO.File]::Move($temporary, $backup) }",
+    "    } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }",
+    "}"
+  ],
+  "post_uninstall": [
+    "if ($subCommand -eq 'uninstall') {",
+    "    $packageRoot = Split-Path -Parent $dir",
+    "    foreach ($item in 'Directory', 'Directory\\Background', 'Drive') {",
+    "        $key = \"HKCU:\\Software\\Classes\\$item\\shell\\NeoSniffer\"",
+    "        $entry = Get-Item -LiteralPath \"$key\\command\" -ErrorAction SilentlyContinue",
+    "        $command = if ($entry) { $entry.GetValue('') }",
+    "        if ($command -match ('^\"' + [regex]::Escape($packageRoot) + '\\\\[^\\\\]+\\\\NeoSniffer\\.exe\" scan \"%V\"$')) { Remove-Item -LiteralPath $key -Recurse -ErrorAction Stop }",
+    "    }",
+    "}"
+  ],
+  "checkver": {
+    "github": "https://github.com/yssite/neosniffer"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/yssite/neosniffer/releases/download/v$version/NeoSniffer-$version-win-x64.zip"
+      },
+      "arm64": {
+        "url": "https://github.com/yssite/neosniffer/releases/download/v$version/NeoSniffer-$version-win-arm64.zip"
+      }
+    }
+  }
 }
