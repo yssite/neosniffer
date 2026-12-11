@@ -111,6 +111,11 @@ Explicitly report when changes affect these areas and real-hardware checks could
 - **Compressed snapshots:** Save the same fixture as compressed and legacy-compatible `.ssx`, compare file sizes, and reopen both. Verify that the legacy-compatible file opens in an older NeoSniffer build.
 - **Local demo:** Keep generated sample files, launchers, and capture assets under the ignored `.demo/` directory. Scan a disposable live directory for native Explorer actions and use a fixed snapshot when you need a repeatable static layout.
 
+### Windows on Arm and CrossOver
+
+- **Windows on Arm VM:** The maintainer reported that the v1.4.0 ARM64 build ran successfully in a Windows on Arm VM on a Mac. The report did not identify the Windows build or break down the test cases. v1.4.1 requires its own native runtime check on Windows on Arm.
+- **CrossOver/Wine on macOS (experimental):** The app launched and the high-DPI interface rendered. Icon glyphs were missing with the installed fonts, scans were slower, and some directories could not be scanned. The renderer was not confirmed.
+
 ### Legacy Windows VM Checklist
 
 Windows 10 and 11 are the supported targets. Compatibility on older Windows is best effort. A Windows 7 SP1 x64 VM with KB2999226 confirmed that v1.2.4 launches and displays its main window. Scanning, renderer coverage, Explorer integration, MCP and online updates remain unverified on Windows 7. Windows 8.x is unverified.

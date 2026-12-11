@@ -97,7 +97,9 @@ The Start page refreshes drive data in the background after Windows reports a vo
 
 ## Settings Scope vs. Legacy XML Compatibility
 
-- **General** contains theme, language, Explorer context menu integration, and portable configuration import, export, and reset.
+- **General** contains theme, language, Explorer context menu integration, shortcut creation, and portable configuration import, export, and reset. Explorer controls and shortcut buttons start at the same right-column edge. The shortcut buttons stack when horizontal space is limited.
+- The Explorer setting takes effect on **OK**. Ordinary registration and removal respect the current executable's ownership of the three per-user Explorer verbs. **Force Unregister** queues removal of those NeoSniffer verbs regardless of ownership until **OK**. **Cancel** discards the queued action.
+- Shortcut buttons immediately create `NeoSniffer (Portable).lnk` in the current user's Programs or Desktop known folder. An existing item at that path is kept, including if another process creates it at the same time. Settings reports the path so the user can manage the item separately. These actions are independent of the Settings draft.
 - **Force Unregister** removes the current user's NeoSniffer Explorer entries when you press OK, even if the portable XML cannot be saved. Startup refreshes existing entries when integration is enabled. Enable integration in Settings to register it again.
 - **Scanning** contains the preference for local NTFS MFT reads and the administrator startup and prompt options.
 - **About** includes **Check for updates**. It checks the latest stable GitHub release for a newer portable ZIP matching the running build's architecture and opens the release page if available.

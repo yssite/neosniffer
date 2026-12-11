@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.12.0.schema.json
+
+PackageIdentifier: Yssite.NeoSniffer
+PackageVersion: 1.4.0
+InstallerType: zip
+NestedInstallerType: portable
+Scope: user
+NestedInstallerFiles:
+- RelativeFilePath: NeoSniffer.exe
+  PortableCommandAlias: NeoSniffer
+- RelativeFilePath: NeoSniffer.Mcp.exe
+  PortableCommandAlias: NeoSniffer.Mcp
+ArchiveBinariesDependOnPath: true
+ReleaseDate: 2026-12-10
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/yssite/neosniffer/releases/download/v1.4.0/NeoSniffer-1.4.0-win-x64.zip
+  InstallerSha256: 11C80659CEBB402C103C52BA947E7C56477B320D38E94031BD115B5F8EC11975
+- Architecture: arm64
+  InstallerUrl: https://github.com/yssite/neosniffer/releases/download/v1.4.0/NeoSniffer-1.4.0-win-arm64.zip
+  InstallerSha256: 9F0F1EB78776D4270AA260BB7319D4872BA130BDBB6A70643D0219B7E9E0181D
+ManifestType: installer
+ManifestVersion: 1.12.0

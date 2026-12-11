@@ -28,7 +28,7 @@ GUI and MCP share only the headless core (`core.h`, `core_scan.cpp`, `core_featu
 | `src/ui_theme.h` | Shared window chrome colors and DWM caption styling |
 | `src/ui_help.h`, `src/ui_help.cpp` | Five-tab Help dialog with keyboard shortcuts, filter and export references, and selectable CLI and MCP examples |
 | `src/ui_commands.h`, `src/ui_commands.cpp` | Shared workspace command IDs and keyboard mapping for the main window, scan views, and filter edit |
-| `src/ui_shell.h`, `src/ui_shell.cpp` | Per-user Explorer context menu registration and drag-and-drop registration. Elevated main windows allow only the two messages used for Explorer file drops through the window's UIPI filter |
+| `src/ui_shell.h`, `src/ui_shell.cpp` | Per-user Explorer verbs, explicit portable shortcut creation, and drag-and-drop registration. Shortcut file I/O and Shell Link COM calls run on a Settings worker. Elevated main windows allow only the two Explorer file-drop messages through the window's UIPI filter |
 | `src/ui_live.h`, `src/ui_live.cpp` | Live directory notification and verification worker for GUI scans |
 | `src/i18n.h`, `src/i18n.cpp` | Static bilingual localization table (`zh` / `en`) with system UI language detection (`auto`) and non-empty English fallback |
 | `src/main.cpp` | Win32 shell with toolbar, tabs, status, popup menus, Start page, scan and snapshot views, background job orchestration, native context menus, Log, and CLI |

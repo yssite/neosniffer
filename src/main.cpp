@@ -629,7 +629,7 @@ static void BrowseOpenSnapshot(HWND owner);
 static void StartBrowseForFolder(HWND owner);
 static void ResetStartAdminHintState();
 static bool RelaunchElevated(HWND owner, DWORD* outErr = nullptr);
-static void SyncShellIntegration(bool enable, bool logSuccess);
+static void SyncShellIntegration(ss::ui::ShellIntegrationAction action);
 static void ApplyThemeToEditWindow(HWND hwnd, HWND edit);
 static void RefreshAuxWindows(bool updateText);
 static void ApplyEffectiveTheme();
@@ -695,7 +695,8 @@ static void ShowConfigDlg(HWND owner)
     {
         ++g_classesRevision;
         // A stale copy of the configuration must not recreate removed Explorer verbs.
-        if (prevShell && g_cfg.shellIntegration && !ss::ui::HasShellIntegrationEntries())
+        const bool requestedShell = g_cfg.shellIntegration;
+        if (prevShell && requestedShell && ss::ui::GetShellRegistration() != ss::ui::ShellRegistration::Current)
             g_cfg.shellIntegration = false;
         const auto saveResult = SaveGuiConfig();
         ss::i18n::Init(g_cfg.language);
@@ -733,8 +734,13 @@ static void ShowConfigDlg(HWND owner)
         LogLine(message, saveResult == ConfigSave::Saved ? LogLevel::Info : LogLevel::Warning);
         if (saveResult == ConfigSave::Saved)
             ShowStatusNotice(message);
-        if (forceShellUnregister || g_cfg.shellIntegration != prevShell || g_cfg.shellIntegration)
-            SyncShellIntegration(g_cfg.shellIntegration, true);
+        using ss::ui::ShellIntegrationAction;
+        if (forceShellUnregister)
+            SyncShellIntegration(ShellIntegrationAction::ForceUnregister);
+        else if (requestedShell != prevShell)
+            SyncShellIntegration(requestedShell ? ShellIntegrationAction::Enable : ShellIntegrationAction::Disable);
+        else if (g_cfg.shellIntegration)
+            SyncShellIntegration(ShellIntegrationAction::Refresh);
         if (saveResult != ConfigSave::Saved)
             ShowStatusNotice(message);
         if (g_main)
@@ -4365,26 +4371,28 @@ static bool RelaunchElevated(HWND owner, DWORD* outErr)
     return true;
 }
 
-static void SyncShellIntegration(bool enable, bool logSuccess)
+static void SyncShellIntegration(ss::ui::ShellIntegrationAction action)
 {
-    ss::ui::ShellIntegrationStatus st = ss::ui::ApplyShellIntegration(enable);
+    const auto st = ss::ui::ApplyShellIntegration(action);
+    const bool interactive = action != ss::ui::ShellIntegrationAction::Refresh;
     if (!st.ok)
     {
-        std::wstring msg = std::wstring(ss::i18n::T(L"log.shell_reg_failed")) +
-                           std::to_wstring(st.errorCode) + L")";
-        if (!st.detail.empty()) msg += L" [" + st.detail + L"]";
+        std::wstring msg = st.conflict ? ss::i18n::T(L"log.shell_conflict") :
+            std::wstring(ss::i18n::T(L"log.shell_reg_failed")) + std::to_wstring(st.errorCode) + L")";
+        if (!st.conflict && !st.detail.empty()) msg += L" [" + st.detail + L"]";
         LogLine(msg, LogLevel::Warning);
         // P1: notify user explicitly when interactive registration/removal fails.
-        if (logSuccess && g_main && IsWindow(g_main))
+        if (interactive && g_main && IsWindow(g_main))
         {
             MessageBoxW(g_main, msg.c_str(), ss::i18n::T(L"app.title"), MB_OK | MB_ICONWARNING);
         }
     }
-    else if (logSuccess)
+    else if (interactive)
     {
-        const wchar_t* message = ss::i18n::T(enable ? L"log.shell_reg_ok" : L"log.shell_unreg_ok");
+        const wchar_t* message = ss::i18n::T(st.enabled ? L"log.shell_reg_ok" :
+            st.changed ? L"log.shell_unreg_ok" : L"log.shell_unreg_noop");
         LogLine(message);
-        if (!enable) ShowStatusNotice(message);
+        if (!st.enabled) ShowStatusNotice(message);
     }
 }
 
@@ -5432,19 +5440,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     (void)cmdLine;
     const auto command = ss::cli::ParseCommandLine();
     if (command.help) return ss::cli::Run(command);
-    g_cfg = AppConfig::Default();
-    std::wstring exeBuf(4096, L'\0');
-    DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf.data(), (DWORD)exeBuf.size());
-    std::wstring exeDir = (exeLen > 0 && exeLen < exeBuf.size()) ? exeBuf.substr(0, exeLen) : L"";
-    size_t slash = exeDir.find_last_of(L'\\');
-    if (slash != std::wstring::npos) exeDir = exeDir.substr(0, slash);
-    std::wstring newCfgPath = exeDir.empty() ? L"NeoSnifferConfig.xml" : (exeDir + L"\\NeoSnifferConfig.xml");
-    std::wstring legacyCfgPath = exeDir.empty() ? L"SpaceSnifferConfig.xml" : (exeDir + L"\\SpaceSnifferConfig.xml");
-    if (!g_cfg.Load(newCfgPath))
-    {
-        g_cfg.Load(legacyCfgPath);
-        g_cfg.path = newCfgPath;
-    }
+    g_cfg = AppConfig::LoadPortable();
     if (command.noGui) return ss::cli::Run(command, &g_cfg);
 
     bool oleInited = SUCCEEDED(OleInitialize(nullptr));
@@ -5465,7 +5461,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     }
     if (g_dpi <= 0) g_dpi = 96;
 
-    g_configFile = ReadConfigFileState(newCfgPath);
+    g_configFile = ReadConfigFileState(g_cfg.path);
     g_treemapDirect2D = g_cfg.treemapDirect2D;
     // first run (or migrated from legacy config): persist to NeoSnifferConfig.xml
     if (!g_configFile.exists) SaveGuiConfig();
@@ -5587,8 +5583,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     }
     if (g_cfg.shellIntegration)
     {
-        if (ss::ui::HasShellIntegrationEntries())
-            SyncShellIntegration(true, false);
+        if (ss::ui::GetShellRegistration() == ss::ui::ShellRegistration::Current)
+            SyncShellIntegration(ss::ui::ShellIntegrationAction::Refresh);
         else
             g_cfg.shellIntegration = false;
     }

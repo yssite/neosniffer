@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-11
+
+### Added
+
+- Create Start menu and desktop shortcuts for the current portable copy from Settings. Existing items with the same name are kept.
+
+### Changed
+
+- Align Explorer and shortcut actions with the controls in General settings.
+- Share portable configuration loading across the GUI, CLI, and MCP server.
+- Verify published assets, update local WinGet and Scoop manifests, and check the website release cache with one distribution command.
+
+### Fixed
+
+- Preserve another portable copy's Explorer menu entries during ordinary registration or removal.
+
 ## [1.4.0] - 2026-12-11
 
 ### Added

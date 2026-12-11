@@ -65,6 +65,7 @@ constexpr wchar_t kReleaseRoot[] = L"/yssite/neosniffer/releases";
 constexpr wchar_t kGitHub[] = L"https://github.com";
 constexpr UINT_PTR kUpdateTimer = 1;
 constexpr UINT_PTR kConfigTransferTimer = 2;
+constexpr UINT_PTR kShortcutTimer = 3;
 constexpr int kUpdateAction = 3;
 
 enum class UpdateStatus { Failed, Current, NoPackage, Available };
@@ -377,38 +378,6 @@ void SetClassColor(Item& item, COLORREF c) {
     WriteColor(item.color, c);
 }
 
-template <typename Cfg>
-std::wstring ResolveConfigPath(const Cfg& cfg) {
-    if constexpr (requires { cfg.path; }) {
-        auto s = ToWString(cfg.path);
-        if (!s.empty()) return s;
-    } else if constexpr (requires { cfg.configPath; }) {
-        auto s = ToWString(cfg.configPath);
-        if (!s.empty()) return s;
-    } else if constexpr (requires { cfg.iniPath; }) {
-        auto s = ToWString(cfg.iniPath);
-        if (!s.empty()) return s;
-    } else if constexpr (requires { cfg.filePath; }) {
-        auto s = ToWString(cfg.filePath);
-        if (!s.empty()) return s;
-    } else if constexpr (requires { cfg.xmlPath; }) {
-        auto s = ToWString(cfg.xmlPath);
-        if (!s.empty()) return s;
-    }
-
-    std::wstring buf(4096, L'\0');
-    DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
-    if (n > 0 && n < buf.size()) {
-        buf.resize(n);
-        auto slash = buf.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) {
-            buf.resize(slash + 1);
-            return buf + L"NeoSnifferConfig.xml";
-        }
-    }
-    return L"NeoSnifferConfig.xml";
-}
-
 }  // namespace cfg_detail
 
 // ============================================================================
@@ -615,6 +584,7 @@ enum class RowKind {
     ColorSwatch,
     Segmented,
     ShellCleanup,
+    Shortcuts,
     ConfigActions,
 };
 
@@ -623,6 +593,31 @@ enum class ConfigAction { Import, Export, RestoreDefaults };
 constexpr const wchar_t* kConfigActionKeys[] = {
     L"cfg.file.import", L"cfg.file.export", L"cfg.btn.restore_defaults",
 };
+
+constexpr const wchar_t* kShortcutActionKeys[] = {
+    L"cfg.shortcut_start", L"cfg.shortcut_desktop",
+};
+
+struct ShortcutTask {
+    ShortcutFolder folder;
+    ShortcutResult result;
+    std::atomic<bool> done{false};
+};
+
+DWORD WINAPI RunShortcutTask(void* argument) {
+    std::unique_ptr<std::shared_ptr<ShortcutTask>> holder(
+        static_cast<std::shared_ptr<ShortcutTask>*>(argument));
+    auto& task = **holder;
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (SUCCEEDED(hr)) {
+        task.result = CreatePortableShortcut(task.folder);
+        CoUninitialize();
+    } else {
+        task.result.error = hr;
+    }
+    task.done.store(true, std::memory_order_release);
+    return 0;
+}
 
 enum class ConfigTransferResult { Failed, Completed, IsActiveConfig };
 
@@ -744,6 +739,7 @@ enum class HitKind {
     BodyScrollTrack,
     AboutAction,
     ShellCleanup,
+    ShortcutAction,
     ConfigAction,
 };
 
@@ -770,6 +766,7 @@ std::vector<SettingRow> BuildRowsForTab(TabId tab) {
                 {RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.integration")},
                 {RowKind::Checkbox, FieldId::ShellIntegration, T(L"cfg.shell_integration")},
                 {RowKind::ShellCleanup, FieldId::None, T(L"cfg.shell_cleanup")},
+                {RowKind::Shortcuts, FieldId::None, T(L"cfg.shortcuts")},
                 {RowKind::GroupHeader, FieldId::None, T(L"about.config_path")},
                 {RowKind::ConfigActions},
             };
@@ -941,6 +938,7 @@ struct DialogState {
     int copiedAboutAction = -1;
     std::shared_ptr<UpdateCheck> updateCheck;
     std::shared_ptr<ConfigTransfer> configTransfer;
+    std::shared_ptr<ShortcutTask> shortcutTask;
 
     TabId activeTab = TabId::General;
     std::vector<SettingRow> rows;
@@ -960,7 +958,7 @@ struct DialogState {
     int bodyScrollDragOffsetY = 0;
 
     // Cached shell integration registry presence on dialog open
-    bool shellRegistered = false;
+    ShellRegistration shellRegistration = ShellRegistration::None;
     bool forceShellUnregister = false;
 
     // File classes table state
@@ -1208,6 +1206,10 @@ struct DialogState {
             const int ctrlH = m.CtrlH();
             const int padTop = m.PadTop();
             const int padBottom = m.S(14); // P1: clear margin so last row is never occluded by footer divider
+            const int shortcutBtnW = m.S(160);
+            const bool stackShortcuts = layout.bodyRect.right - layout.bodyRect.left -
+                2 * padX - labelW - gap - m.BodyScrollbarW() - m.S(2) <
+                2 * shortcutBtnW + m.FooterBtnGap();
 
             // First pass: measure total content height to decide scrollbar & clamp scroll offset
             int contentH = padTop;
@@ -1220,6 +1222,7 @@ struct DialogState {
                         contentH += m.GroupHeaderH() + m.GroupHeaderBottomGap();
                     } else {
                         contentH += row.kind == RowKind::Note ? m.S(38) : rowH;
+                        if (row.kind == RowKind::Shortcuts && stackShortcuts) contentH += rowH;
                     }
                 }
             }
@@ -1277,9 +1280,21 @@ struct DialogState {
                     const int ctrlTop = y + (rowH - ctrlH) / 2;
 
                     switch (row.kind) {
-                        case RowKind::ShellCleanup:
-                            g.controlRect = RECT{innerL, y + m.S(3), kMinInt(innerR, innerL + m.S(144)), y + rowH - m.S(3)};
+                        case RowKind::ShellCleanup: {
+                            const int top = y + (rowH - m.ToolBtnH()) / 2;
+                            g.controlRect = RECT{ctrlX, top, kMinInt(innerR, ctrlX + m.S(144)), top + m.ToolBtnH()};
                             break;
+                        }
+                        case RowKind::Shortcuts: {
+                            const int top = y + (rowH - m.ToolBtnH()) / 2;
+                            g.segCount = 2;
+                            g.segRects[0] = RECT{ctrlX, top, kMinInt(innerR, ctrlX + shortcutBtnW), top + m.ToolBtnH()};
+                            const int nextX = stackShortcuts ? ctrlX : g.segRects[0].right + m.FooterBtnGap();
+                            const int nextY = stackShortcuts ? top + rowH : top;
+                            g.segRects[1] = RECT{nextX, nextY, kMinInt(innerR, nextX + shortcutBtnW), nextY + m.ToolBtnH()};
+                            if (stackShortcuts) g.rowRect.bottom += rowH;
+                            break;
+                        }
                         case RowKind::ConfigActions: {
                             g.segCount = static_cast<int>(_countof(kConfigActionKeys));
                             const int buttonH = m.ToolBtnH();
@@ -1335,7 +1350,7 @@ struct DialogState {
                         case RowKind::Note:
                             break;
                     }
-                    y += rowH;
+                    y = g.rowRect.bottom;
                 }
                 rowGeoms.push_back(g);
             }
@@ -1434,8 +1449,8 @@ struct DialogState {
         POINT pt{x, y};
 
         // Footer buttons
-        if (!ImportInProgress() && PtInRect(&layout.okBtnRect, pt)) return {HitKind::FooterOk, 0, 0};
-        if (PtInRect(&layout.cancelBtnRect, pt)) return {HitKind::FooterCancel, 0, 0};
+        if (!shortcutTask && !ImportInProgress() && PtInRect(&layout.okBtnRect, pt)) return {HitKind::FooterOk, 0, 0};
+        if (!shortcutTask && PtInRect(&layout.cancelBtnRect, pt)) return {HitKind::FooterCancel, 0, 0};
 
         // Left navigation items
         if (PtInRect(&layout.navRect, pt)) {
@@ -1477,6 +1492,10 @@ struct DialogState {
 
                 if (row.kind == RowKind::ShellCleanup) {
                     if (!forceShellUnregister && PtInRect(&g.controlRect, pt)) return {HitKind::ShellCleanup, i, 0};
+                } else if (row.kind == RowKind::Shortcuts) {
+                    if (shortcutTask) continue;
+                    for (int button = 0; button < g.segCount; ++button)
+                        if (PtInRect(&g.segRects[button], pt)) return {HitKind::ShortcutAction, i, button};
                 } else if (row.kind == RowKind::Segmented || row.kind == RowKind::ConfigActions) {
                     if (row.kind == RowKind::ConfigActions && configTransfer) continue;
                     const HitKind hitKind = row.kind == RowKind::ConfigActions ? HitKind::ConfigAction : HitKind::RowSegButton;
@@ -1564,8 +1583,11 @@ void HandleConfigAction(DialogState& st, ConfigAction action) {
     using ss::i18n::T;
     if (action == ConfigAction::RestoreDefaults) {
         if (MessageBoxW(st.hwnd, T(L"cfg.file.restore_confirm"), T(L"about.config_path"),
-                        MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) == IDOK)
-            st.ReplaceDraft(ss::AppConfig::Default());
+                        MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2) == IDOK) {
+            auto defaults = ss::AppConfig::Default();
+            defaults.shellIntegration = st.draft.shellIntegration;
+            st.ReplaceDraft(std::move(defaults));
+        }
         return;
     }
 
@@ -1625,6 +1647,54 @@ void FinishConfigTransfer(DialogState& st) {
     const wchar_t* key = importing ? L"cfg.file.import_failed" :
         transfer->result == ConfigTransferResult::IsActiveConfig ? L"cfg.file.export_active" : L"cfg.file.export_failed";
     MessageBoxW(st.hwnd, T(key), T(L"about.config_path"), MB_OK | MB_ICONWARNING);
+}
+
+void StartShortcutTask(DialogState& st, ShortcutFolder folder) {
+    using ss::i18n::T;
+    auto job = std::make_shared<ShortcutTask>();
+    job->folder = folder;
+    auto* argument = new std::shared_ptr<ShortcutTask>(job);
+    HANDLE worker = nullptr;
+    if (SetTimer(st.hwnd, kShortcutTimer, 100, nullptr))
+        worker = CreateThread(nullptr, 0, RunShortcutTask, argument, 0, nullptr);
+    if (worker) {
+        CloseHandle(worker);
+        st.shortcutTask = std::move(job);
+        InvalidateRect(st.hwnd, nullptr, FALSE);
+        return;
+    }
+    const DWORD error = GetLastError();
+    delete argument;
+    KillTimer(st.hwnd, kShortcutTimer);
+    const auto message = std::wstring(T(L"cfg.shortcut_failed")) + L"\n" + std::to_wstring(error);
+    MessageBoxW(st.hwnd, message.c_str(), T(L"cfg.shortcuts"), MB_OK | MB_ICONWARNING);
+}
+
+void FinishShortcutTask(DialogState& st) {
+    using ss::i18n::T;
+    KillTimer(st.hwnd, kShortcutTimer);
+    auto job = std::move(st.shortcutTask);
+    InvalidateRect(st.hwnd, nullptr, FALSE);
+    const auto& result = job->result;
+    const wchar_t* key = L"cfg.shortcut_failed";
+    switch (result.outcome) {
+        case ShortcutOutcome::Created: key = L"cfg.shortcut_created"; break;
+        case ShortcutOutcome::AlreadyExists: key = L"cfg.shortcut_exists"; break;
+        case ShortcutOutcome::Failed: break;
+    }
+    std::wstring message = T(key);
+    if (!result.path.empty()) message += L"\n\n" + result.path;
+    if (FAILED(result.error) && result.outcome == ShortcutOutcome::Failed) {
+        wchar_t detail[256]{}, code[16]{};
+        FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
+            static_cast<DWORD>(result.error), 0, detail, _countof(detail), nullptr);
+        std::swprintf(code, _countof(code), L"0x%08lX", static_cast<unsigned long>(result.error));
+        message += L"\n\n";
+        message += detail;
+        message += code;
+    }
+    MessageBoxW(st.hwnd, message.c_str(), T(L"cfg.shortcuts"), MB_OK |
+        (result.outcome == ShortcutOutcome::Failed ? MB_ICONWARNING : MB_ICONINFORMATION));
 }
 
 // ============================================================================
@@ -1891,6 +1961,8 @@ void DrawSettingsBody(HDC hdc, const DialogState& st) {
             const wchar_t* label = st.forceShellUnregister ? ss::i18n::T(L"cfg.shell_cleanup_pending") : row.label;
             DrawButtonFlat(hdc, st, rg.controlRect, label, false, st.hover == action,
                            !st.forceShellUnregister, st.pressed == action);
+            DrawLine1px(hdc, rg.rowRect.left, rg.rowRect.bottom - 1,
+                        rg.rowRect.right, rg.rowRect.bottom - 1, pal.border);
             continue;
         }
 
@@ -1928,12 +2000,14 @@ void DrawSettingsBody(HDC hdc, const DialogState& st) {
                     std::wstring badge;
                     COLORREF badgeColor = pal.textMuted;
                     // P1: only display the failure badge while the checkbox matches the failed action.
-                    if (sh.applied && !sh.ok && (val == sh.enabled)) {
+                    if (!st.forceShellUnregister && st.shellRegistration == ShellRegistration::Other) {
+                        badge = ss::i18n::T(L"cfg.shell_other");
+                    } else if (sh.applied && !sh.ok && (val == sh.enabled)) {
                         badge = std::wstring(ss::i18n::T(L"cfg.shell_reg_failed_prefix")) +
                                 std::to_wstring(sh.errorCode) +
                                 ss::i18n::T(L"cfg.shell_reg_failed_suffix");
                         badgeColor = st.darkMode ? RGB(0xF8, 0x71, 0x71) : RGB(0xD1, 0x24, 0x2F);
-                    } else if (val && ((sh.applied && sh.enabled && sh.ok) || st.shellRegistered)) {
+                    } else if (val && st.shellRegistration == ShellRegistration::Current) {
                         badge = ss::i18n::T(L"cfg.shell_registered");
                         badgeColor = st.darkMode ? RGB(0x4A, 0xDE, 0x80) : RGB(0x1A, 0x7F, 0x37);
                     }
@@ -2036,6 +2110,15 @@ void DrawSettingsBody(HDC hdc, const DialogState& st) {
                 break;
             }
 
+            case RowKind::Shortcuts:
+                for (int button = 0; button < rg.segCount; ++button) {
+                    const HitTarget action{HitKind::ShortcutAction, i, button};
+                    const bool working = st.shortcutTask && static_cast<int>(st.shortcutTask->folder) == button;
+                    DrawButtonFlat(hdc, st, rg.segRects[button],
+                        ss::i18n::T(working ? L"cfg.shortcut_working" : kShortcutActionKeys[button]),
+                        false, st.hover == action, !st.shortcutTask, st.pressed == action);
+                }
+                break;
             case RowKind::GroupHeader:
             case RowKind::Note:
             case RowKind::ShellCleanup:
@@ -2257,10 +2340,10 @@ void DrawFooter(HDC hdc, const DialogState& st) {
     DrawLine1px(hdc, f.left, f.top - 1, f.right, f.top - 1, pal.border);
 
     DrawButtonFlat(hdc, st, st.layout.okBtnRect, ss::i18n::T(L"cfg.btn.ok"), true,
-                   st.hover.kind == HitKind::FooterOk, !st.ImportInProgress(),
+                   st.hover.kind == HitKind::FooterOk, !st.shortcutTask && !st.ImportInProgress(),
                    st.pressed.kind == HitKind::FooterOk && st.hover.kind == HitKind::FooterOk);
     DrawButtonFlat(hdc, st, st.layout.cancelBtnRect, ss::i18n::T(L"cfg.btn.cancel"), false,
-                   st.hover.kind == HitKind::FooterCancel, true,
+                   st.hover.kind == HitKind::FooterCancel, !st.shortcutTask,
                    st.pressed.kind == HitKind::FooterCancel && st.hover.kind == HitKind::FooterCancel);
 }
 
@@ -2393,6 +2476,7 @@ void HandleLButtonDown(DialogState& st, int x, int y) {
         case HitKind::FooterCancel:
         case HitKind::AboutAction:
         case HitKind::ShellCleanup:
+        case HitKind::ShortcutAction:
         case HitKind::TableAdd:
         case HitKind::TableDelete:
         case HitKind::TableRestoreDefaults:
@@ -2668,6 +2752,8 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     } else if (pressed.kind == HitKind::ShellCleanup) {
                         st->forceShellUnregister = true;
                         st->draft.shellIntegration = false;
+                    } else if (pressed.kind == HitKind::ShortcutAction) {
+                        StartShortcutTask(*st, static_cast<ShortcutFolder>(pressed.subIndex));
                     } else if (pressed.kind == HitKind::AboutAction) {
                         if (pressed.index == kUpdateAction) {
                             auto check = std::make_shared<UpdateCheck>();
@@ -2757,13 +2843,14 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
         case WM_COMMAND:
             if (LOWORD(wParam) == IDOK) {
-                if (st->ImportInProgress()) return 0;
+                if (st->shortcutTask || st->ImportInProgress()) return 0;
                 if (st->IsEditingCell()) st->CommitCellEdit();
                 st->accepted = true;
                 st->closed = true;
                 return 0;
             }
             if (LOWORD(wParam) == IDCANCEL) {
+                if (st->shortcutTask) return 0;
                 if (st->IsEditingCell()) {
                     st->CancelCellEdit();
                     InvalidateRect(hwnd, nullptr, FALSE);
@@ -2776,6 +2863,11 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             break;
 
         case WM_TIMER:
+            if (wParam == kShortcutTimer && st->shortcutTask &&
+                st->shortcutTask->done.load(std::memory_order_acquire) && IsWindowEnabled(hwnd)) {
+                FinishShortcutTask(*st);
+                return 0;
+            }
             if (wParam == kConfigTransferTimer && st->configTransfer &&
                 st->configTransfer->done.load(std::memory_order_acquire) && IsWindowEnabled(hwnd)) {
                 FinishConfigTransfer(*st);
@@ -2802,6 +2894,7 @@ LRESULT CALLBACK ConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
 
         case WM_CLOSE:
+            if (st->shortcutTask) return 0;
             st->accepted = false;
             st->closed = true;
             return 0;
@@ -3104,8 +3197,8 @@ bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode, bo
     state.pal = MakePalette(darkMode);
     state.fonts.Create(state.m.dpi);
     state.draft = cfg;
-    state.shellRegistered = IsShellIntegrationRegistered();
-    state.configPath = cfg_detail::ResolveConfigPath(cfg);
+    state.shellRegistration = GetShellRegistration();
+    state.configPath = cfg.path;
     state.mcpPath = ResolveMcpExePath(state.mcpPresent);
     state.customColors.fill(RGB(0x4C, 0x9A, 0xFF));
     state.rows = BuildRowsForTab(state.activeTab);
@@ -3171,6 +3264,7 @@ bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode, bo
                     continue;
                 }
                 if (msg.wParam == VK_ESCAPE) {
+                    if (state.shortcutTask) continue;
                     if (state.IsEditingCell()) {
                         state.CancelCellEdit();
                         InvalidateRect(hwnd, nullptr, FALSE);
@@ -3184,7 +3278,7 @@ bool ShowConfigDialog(HWND owner, ss::AppConfig& cfg, int dpi, bool darkMode, bo
                     if (state.IsEditingCell()) {
                         state.CommitCellEdit();
                         InvalidateRect(hwnd, nullptr, FALSE);
-                    } else if (!state.ImportInProgress()) {
+                    } else if (!state.shortcutTask && !state.ImportInProgress()) {
                         state.accepted = true;
                         state.closed = true;
                     }

@@ -284,6 +284,24 @@ AppConfig AppConfig::Default()
     return c;
 }
 
+AppConfig AppConfig::LoadPortable()
+{
+    auto config = Default();
+    std::wstring directory(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, directory.data(), static_cast<DWORD>(directory.size()));
+    directory.resize(length < directory.size() ? length : 0);
+    const auto slash = directory.find_last_of(L"\\/");
+    directory.resize(slash == std::wstring::npos ? 0 : slash + 1);
+
+    const auto primary = directory + L"NeoSnifferConfig.xml";
+    if (!config.Load(primary))
+    {
+        config.Load(directory + L"SpaceSnifferConfig.xml");
+        config.path = primary;
+    }
+    return config;
+}
+
 bool AppConfig::Load(const std::wstring& file, size_t maxBytes)
 {
     path = file;

@@ -875,18 +875,7 @@ int wmain(int argc, wchar_t** argv)
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     _setmode(_fileno(stdin), _O_BINARY);
-    g_cfg = AppConfig::Default();
-    // P0-5: use 4096-wchar buffer and check GetModuleFileNameW return value to avoid MAX_PATH truncation / UB.
-    std::wstring exe(4096, L'\0');
-    DWORD exeLen = GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size());
-    if (exeLen > 0 && exeLen < exe.size())
-    {
-        exe.resize(exeLen);
-        size_t sl = exe.find_last_of(L'\\');
-        std::wstring dirPrefix = (sl != std::wstring::npos) ? (exe.substr(0, sl) + L"\\") : L"";
-        if (!g_cfg.Load(dirPrefix + L"NeoSnifferConfig.xml"))
-            g_cfg.Load(dirPrefix + L"SpaceSnifferConfig.xml");
-    }
+    g_cfg = AppConfig::LoadPortable();
 
     std::string line;
     bool tooLarge = false;

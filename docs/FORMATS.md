@@ -110,11 +110,11 @@ A four-byte `SSZ1` signature is followed by blocks. Each block has a little-endi
 
 ## 4. Configuration XML (`AppConfig`)
 
-- **Location & fallback:** Both `NeoSniffer.exe` and `NeoSniffer.Mcp.exe` look for `NeoSnifferConfig.xml` beside the executable and fall back to reading `SpaceSnifferConfig.xml` if absent.
+- **Location & fallback:** GUI, `nogui` and MCP share `AppConfig::LoadPortable()`. It reads `NeoSnifferConfig.xml` beside the executable and tries `SpaceSnifferConfig.xml` in the same directory if the primary file cannot be loaded. The GUI saves to `NeoSnifferConfig.xml`. CLI and MCP read the configuration without writing it.
 - **Atomic save:** `AppConfig::Save()` writes UTF-8 XML to a unique `.tmp.<pid>.<tid>.<tick>` sibling, calls `FlushFileBuffers`, and swaps into place via `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`. If replacement fails (e.g., locked file), the previous file remains intact and Settings reports the failure.
 - **External edits:** The GUI checks whether the configuration changed on disk before saving. An edit made while the GUI is open is loaded at the next launch. `zoomTimeMs` defaults to 220 for new configurations, and a saved value takes precedence.
 - **Validation:** `AppConfig::Load()` checks for a top-level `<SpaceSnifferConfig>` with its closing tag before applying values. The Settings import picker accepts XML up to 16 MiB.
-- **Settings → General:** Import and Restore Defaults replace the dialog's draft. Press OK to apply it to the active portable configuration. Export writes the current draft to the selected XML file.
+- **Settings → General:** Import and Restore Defaults replace the dialog's draft. Restore Defaults preserves the Explorer context-menu selection. Press OK to apply the draft to the active portable configuration. Export writes the current draft to the selected XML file.
 - **Structure:** Root `<SpaceSnifferConfig>` with scalar settings, `<colors>` (`#AARRGGBB` hex colors plus `levelContrast`/`borderContrast`), and `<fileGroups><fileGroup><name/><extensions/><color/></fileGroup></fileGroups>`.
 - **Default file groups:** Pre-1.2.0 stock groups upgrade to the current defaults. Previous stock Video and Archive swatches and the stock ordinary file color upgrade by value. Custom swatches and file-type lists are preserved, and the default Video list includes MXF. An explicitly empty group list stays empty.
 - **Named NTFS streams:** Set `<scanADS>true</scanADS>` to include named file streams in allocated bytes in both scan modes. Logical file size remains the unnamed stream length. In directory mode this adds a metadata query per accessible non-reparse file, so the option is off by default.

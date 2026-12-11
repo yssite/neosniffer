@@ -260,6 +260,7 @@ struct AppConfig
     std::wstring path;
 
     static AppConfig Default();
+    static AppConfig LoadPortable();
     bool Load(const std::wstring& path, size_t maxBytes = 256u * 1024 * 1024);
     bool Save() const;
 };

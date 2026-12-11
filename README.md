@@ -43,6 +43,8 @@ Choose **x64** for most PCs, or **ARM64** for Windows on Arm devices such as tho
 
 Press `F1` to open the built-in help for detailed usage instructions.
 
+Use **Settings → General → Shortcuts** to create a Start menu or desktop shortcut for this copy. The shortcut takes effect immediately. If an item with the same name exists, move or rename it before creating a new shortcut.
+
 ## MCP integration for AI agents
 
 The release package includes `NeoSniffer.Mcp.exe`, an optional MCP server that runs independently of the GUI. Clients communicate with it over local stdio using JSON-RPC 2.0, with 11 read-only tools for inspecting directory trees, finding large files and retrieving reports.

@@ -1,9 +1,9 @@
-// Explorer context menu registration and file drops.
+// Explorer context menu registration, portable shortcuts and file drops.
 #include "ui_shell.h"
 #include "i18n.h"
 #include <shellapi.h>
 #include <shlobj.h>
-#include <vector>
+#include <wrl/client.h>
 
 namespace ss::ui {
 
@@ -33,6 +33,46 @@ static constexpr const wchar_t* kShellRegBases[] = {
 
 static ShellIntegrationStatus g_shellStatus{};
 
+static bool SamePath(const std::wstring& first, const std::wstring& second)
+{
+    return CompareStringOrdinal(first.c_str(), -1, second.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+static DWORD CurrentExecutable(std::wstring& exe)
+{
+    exe.resize(32768);
+    const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (!length) return GetLastError();
+    if (length >= exe.size()) return ERROR_INSUFFICIENT_BUFFER;
+    exe.resize(length);
+    return ERROR_SUCCESS;
+}
+
+// Serialize registry and shortcut changes made by NeoSniffer copies in this session.
+class ShellWriteLock
+{
+public:
+    explicit ShellWriteLock(const wchar_t* name) : handle(CreateMutexW(nullptr, FALSE, name))
+    {
+        if (!handle) {
+            error = GetLastError();
+            return;
+        }
+        const DWORD wait = WaitForSingleObject(handle, 0);
+        if (wait == WAIT_TIMEOUT) error = ERROR_BUSY;
+        if (wait == WAIT_FAILED) error = GetLastError();
+    }
+    ~ShellWriteLock()
+    {
+        if (!handle) return;
+        if (!error) ReleaseMutex(handle);
+        CloseHandle(handle);
+    }
+    DWORD error = ERROR_SUCCESS;
+private:
+    HANDLE handle;
+};
+
 static bool ReadRegStringValue(HKEY root, const wchar_t* subKey, const wchar_t* valName, std::wstring& out)
 {
     out.clear();
@@ -58,42 +98,48 @@ const ShellIntegrationStatus& GetShellIntegrationStatus()
     return g_shellStatus;
 }
 
-bool HasShellIntegrationEntries()
+enum class VerbOwner { Missing, Current, Other };
+
+static VerbOwner GetVerbOwner(const wchar_t* base, const std::wstring& command)
 {
-    for (const wchar_t* base : kShellRegBases)
-    {
-        HKEY key = nullptr;
-        const LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, base, 0, KEY_QUERY_VALUE, &key);
-        if (status == ERROR_SUCCESS) RegCloseKey(key);
-        if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) return true;
-    }
-    return false;
+    HKEY key = nullptr;
+    const LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, base, 0, KEY_QUERY_VALUE, &key);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return VerbOwner::Missing;
+    if (status != ERROR_SUCCESS) return VerbOwner::Other;
+    RegCloseKey(key);
+
+    std::wstring value;
+    const auto commandKey = std::wstring(base) + L"\\command";
+    if (!command.empty() && ReadRegStringValue(HKEY_CURRENT_USER, commandKey.c_str(), L"", value) &&
+        SamePath(value, command))
+        return VerbOwner::Current;
+    return VerbOwner::Other;
 }
 
-bool IsShellIntegrationRegistered()
+static std::wstring ScanCommand(const std::wstring& exe)
 {
-    // P1: verify all 3 registry keys exist and point to the current executable path.
-    std::wstring exe(4096, L'\0');
-    DWORD n = GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size());
-    if (n == 0 || n >= exe.size()) return false;
-    exe.resize(n);
-    std::wstring expectedPrefix = L"\"" + exe + L"\"";
-
-    for (const wchar_t* base : kShellRegBases)
-    {
-        std::wstring cmdPath = std::wstring(base) + L"\\command";
-        std::wstring val;
-        if (!ReadRegStringValue(HKEY_CURRENT_USER, cmdPath.c_str(), L"", val))
-            return false;
-        if (val.size() < expectedPrefix.size() ||
-            _wcsnicmp(val.c_str(), expectedPrefix.c_str(), expectedPrefix.size()) != 0)
-            return false;
-    }
-    return true;
+    return L"\"" + exe + L"\" scan \"%V\"";
 }
 
-ShellIntegrationStatus ApplyShellIntegration(bool enable)
+ShellRegistration GetShellRegistration()
 {
+    std::wstring exe;
+    const auto command = CurrentExecutable(exe) == ERROR_SUCCESS ? ScanCommand(exe) : L"";
+    size_t owned = 0;
+    for (const wchar_t* base : kShellRegBases) {
+        const auto owner = GetVerbOwner(base, command);
+        if (owner == VerbOwner::Other) return ShellRegistration::Other;
+        if (owner == VerbOwner::Current) ++owned;
+    }
+    if (owned == _countof(kShellRegBases)) return ShellRegistration::Current;
+    return owned ? ShellRegistration::Partial : ShellRegistration::None;
+}
+
+ShellIntegrationStatus ApplyShellIntegration(ShellIntegrationAction action)
+{
+    const bool refresh = action == ShellIntegrationAction::Refresh;
+    const bool enable = refresh || action == ShellIntegrationAction::Enable;
+    const bool force = action == ShellIntegrationAction::ForceUnregister;
     ShellIntegrationStatus res{};
     res.applied = true;
     res.enabled = enable;
@@ -110,54 +156,56 @@ ShellIntegrationStatus ApplyShellIntegration(bool enable)
         }
     };
 
+    const ShellWriteLock lock(L"Local\\NeoSniffer.ExplorerVerbs");
+    std::wstring exe;
+    const DWORD error = lock.error ? lock.error : (force ? ERROR_SUCCESS : CurrentExecutable(exe));
+    if (error)
+    {
+        recordErr(error, lock.error ? L"CreateMutexW/WaitForSingleObject" : L"GetModuleFileNameW", L"");
+        return g_shellStatus = res;
+    }
+    const auto cmd = force ? L"" : ScanCommand(exe);
+
     if (!enable)
     {
-        bool anyDeleted = false;
         for (const wchar_t* base : kShellRegBases)
         {
-            HKEY probe = nullptr;
-            LSTATUS openSt = RegOpenKeyExW(HKEY_CURRENT_USER, base, 0, KEY_QUERY_VALUE, &probe);
-            if (openSt == ERROR_FILE_NOT_FOUND || openSt == ERROR_PATH_NOT_FOUND)
-                continue;
-            if (openSt == ERROR_SUCCESS && probe)
-                RegCloseKey(probe);
+            const auto owner = GetVerbOwner(base, cmd);
+            if (owner == VerbOwner::Missing || (!force && owner != VerbOwner::Current)) continue;
             LSTATUS st = RegDeleteTreeW(HKEY_CURRENT_USER, base);
             if (st == ERROR_SUCCESS)
-                anyDeleted = true;
+                res.changed = true;
             else if (st != ERROR_FILE_NOT_FOUND && st != ERROR_PATH_NOT_FOUND)
                 recordErr(st, L"RegDeleteTreeW", base);
         }
         // P1: only notify Explorer when keys were actually removed (avoids desktop flicker on startup).
-        if (anyDeleted)
+        if (res.changed)
             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
         g_shellStatus = res;
         return res;
     }
 
-    std::wstring exe(4096, L'\0');
-    DWORD n = GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size());
-    if (n == 0 || n >= exe.size())
+    for (const wchar_t* base : kShellRegBases)
     {
-        DWORD err = GetLastError();
-        recordErr(err ? (LSTATUS)err : ERROR_GEN_FAILURE, L"GetModuleFileNameW", L"");
-        g_shellStatus = res;
-        return res;
+        const auto owner = GetVerbOwner(base, cmd);
+        if (refresh && owner != VerbOwner::Current) return g_shellStatus = res;
+        if (owner == VerbOwner::Other) {
+            res.conflict = true;
+            recordErr(ERROR_ALREADY_EXISTS, L"", base);
+            return g_shellStatus = res;
+        }
     }
-    exe.resize(n);
 
     const wchar_t* label = ss::i18n::T(L"shell.menu_label");
     std::wstring icon = L"\"" + exe + L"\",0";
-    std::wstring cmd = L"\"" + exe + L"\" scan \"%V\"";
 
     // P1: skip registry writes & SHChangeNotify if all keys already match desired values.
     bool alreadyExact = true;
     for (const wchar_t* base : kShellRegBases)
     {
-        std::wstring curLabel, curIcon, curCmd;
-        std::wstring cmdPath = std::wstring(base) + L"\\command";
+        std::wstring curLabel, curIcon;
         if (!ReadRegStringValue(HKEY_CURRENT_USER, base, L"", curLabel) || curLabel != label ||
-            !ReadRegStringValue(HKEY_CURRENT_USER, base, L"Icon", curIcon) || curIcon != icon ||
-            !ReadRegStringValue(HKEY_CURRENT_USER, cmdPath.c_str(), L"", curCmd) || curCmd != cmd)
+            !ReadRegStringValue(HKEY_CURRENT_USER, base, L"Icon", curIcon) || curIcon != icon)
         {
             alreadyExact = false;
             break;
@@ -169,18 +217,36 @@ ShellIntegrationStatus ApplyShellIntegration(bool enable)
         return res;
     }
 
-    std::vector<const wchar_t*> writtenBases;
+    const wchar_t* createdBases[_countof(kShellRegBases)]{};
+    size_t created = 0;
     for (const wchar_t* base : kShellRegBases)
     {
-        HKEY key = nullptr;
-        LSTATUS st = RegCreateKeyExW(HKEY_CURRENT_USER, base, 0, nullptr, REG_OPTION_NON_VOLATILE,
-                                     KEY_WRITE, nullptr, &key, nullptr);
-        if (st != ERROR_SUCCESS)
-        {
-            recordErr(st, L"RegCreateKeyExW", base);
+        const auto owner = GetVerbOwner(base, cmd);
+        if (owner == VerbOwner::Other || (refresh && owner == VerbOwner::Missing)) {
+            res.conflict = true;
+            recordErr(ERROR_ALREADY_EXISTS, L"", base);
             break;
         }
-        writtenBases.push_back(base);
+        HKEY key = nullptr;
+        DWORD disposition = 0;
+        const bool missing = owner == VerbOwner::Missing;
+        LSTATUS st = missing
+            ? RegCreateKeyExW(HKEY_CURRENT_USER, base, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                              KEY_WRITE, nullptr, &key, &disposition)
+            : RegOpenKeyExW(HKEY_CURRENT_USER, base, 0, KEY_SET_VALUE, &key);
+        if (st != ERROR_SUCCESS)
+        {
+            recordErr(st, missing ? L"RegCreateKeyExW" : L"RegOpenKeyExW", base);
+            break;
+        }
+        if (disposition == REG_CREATED_NEW_KEY)
+            createdBases[created++] = base;
+        else if (GetVerbOwner(base, cmd) != VerbOwner::Current) {
+            RegCloseKey(key);
+            res.conflict = true;
+            recordErr(ERROR_ALREADY_EXISTS, L"", base);
+            break;
+        }
 
         st = RegSetValueExW(key, L"", 0, REG_SZ,
                             reinterpret_cast<const BYTE*>(label),
@@ -197,7 +263,7 @@ ShellIntegrationStatus ApplyShellIntegration(bool enable)
                 recordErr(st, L"RegSetValueExW(Icon)", base);
         }
 
-        if (res.ok)
+        if (res.ok && disposition == REG_CREATED_NEW_KEY)
         {
             HKEY cmdKey = nullptr;
             std::wstring cmdKeyPath = std::wstring(base) + L"\\command";
@@ -224,16 +290,77 @@ ShellIntegrationStatus ApplyShellIntegration(bool enable)
 
     if (!res.ok)
     {
-        // P1: roll back partially written registry keys on failure so no half-registered state remains.
-        for (const wchar_t* base : writtenBases)
-            RegDeleteTreeW(HKEY_CURRENT_USER, base);
+        // Leave any registration that was already present intact.
+        for (size_t i = 0; i < created; ++i)
+            RegDeleteTreeW(HKEY_CURRENT_USER, createdBases[i]);
     }
     else
     {
+        res.changed = true;
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     }
     g_shellStatus = res;
     return res;
+}
+
+static ShortcutResult CreateShortcutAt(const std::wstring& path, const std::wstring& exe)
+{
+    using Microsoft::WRL::ComPtr;
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+        return {ShortcutOutcome::AlreadyExists, S_OK, path};
+    if (const DWORD error = GetLastError(); error != ERROR_FILE_NOT_FOUND)
+        return {ShortcutOutcome::Failed, HRESULT_FROM_WIN32(error), path};
+
+    ComPtr<IShellLinkW> link;
+    ComPtr<IPersistFile> file;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link));
+    if (SUCCEEDED(hr)) hr = link.As(&file);
+    if (SUCCEEDED(hr)) hr = link->SetPath(exe.c_str());
+    if (SUCCEEDED(hr))
+        hr = link->SetWorkingDirectory(exe.substr(0, exe.find_last_of(L"\\/") + 1).c_str());
+    GUID id{};
+    if (SUCCEEDED(hr)) hr = CoCreateGuid(&id);
+    if (FAILED(hr)) return {ShortcutOutcome::Failed, hr, path};
+
+    wchar_t suffix[39]{};
+    if (!StringFromGUID2(id, suffix, _countof(suffix)))
+        return {ShortcutOutcome::Failed, E_FAIL, path};
+    const auto staged = path + suffix + L".tmp";
+    hr = file->Save(staged.c_str(), FALSE);
+    file.Reset();
+    link.Reset();
+    if (SUCCEEDED(hr)) {
+        // No replacement flag: keep any item created after the initial existence check.
+        if (MoveFileExW(staged.c_str(), path.c_str(), 0)) {
+            SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, path.c_str(), nullptr);
+            return {ShortcutOutcome::Created, S_OK, path};
+        }
+        const DWORD error = GetLastError();
+        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS ||
+            GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileW(staged.c_str());
+            return {ShortcutOutcome::AlreadyExists, S_OK, path};
+        }
+        hr = HRESULT_FROM_WIN32(error);
+    }
+    DeleteFileW(staged.c_str());
+    return {ShortcutOutcome::Failed, hr, path};
+}
+
+ShortcutResult CreatePortableShortcut(ShortcutFolder folder)
+{
+    std::wstring exe;
+    if (const DWORD error = CurrentExecutable(exe))
+        return {ShortcutOutcome::Failed, HRESULT_FROM_WIN32(error)};
+
+    PWSTR directory = nullptr;
+    const auto& id = folder == ShortcutFolder::StartMenu ? FOLDERID_Programs : FOLDERID_Desktop;
+    const HRESULT hr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &directory);
+    std::wstring path;
+    if (SUCCEEDED(hr)) path = std::wstring(directory) + L"\\NeoSniffer (Portable).lnk";
+    CoTaskMemFree(directory);
+    if (FAILED(hr)) return {ShortcutOutcome::Failed, hr};
+    return CreateShortcutAt(path, exe);
 }
 
 } // namespace ss::ui
