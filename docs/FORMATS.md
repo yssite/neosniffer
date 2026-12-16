@@ -17,6 +17,7 @@ Filters are shared by the GUI filter bar (`Ctrl+F`), CLI `filter`, and MCP `sear
 | **Age** | `[prefix]<\|>N[unit]` | Default or `m*` compares modified time; `c*` created time; `a*` accessed time. Units: `s`/`sec`/`second(s)`, `min`/`minute(s)`, `h`/`hr`/`hour(s)`, `d`/`day(s)`, `w`/`week(s)`, `mo`/`month(s)` (30 d), `y`/`year(s)` (365 d). |
 | **Tag** | `:red`, `:tag:r+y`, `:tag:all` | Matches direct or inherited ancestor tag (`r`/`red`, `y`/`yellow`, `g`/`green`, `b`/`blue`, or `all`). Separators: `+`, `,`, space. |
 | **Attributes** | `:attr:a+h-s`, `:attr:a,h,-s` | Positive flags must all be set; `-`-prefixed flags must all be absent. Flags: `a`/`archive`, `s`/`system`, `r`/`readonly`, `h`/`hidden`, `c`/`compressed`, `e`/`encrypted`, `o`/`offline`, `t`/`temporary`, `ni`/`notindexed`, `sp`/`sparse`, `ads` (`0x80000000u`). |
+| **Unclassified** | `:unclassified` | Files whose extension matches no configured group, including files without an extension. |
 | **File class** | `:class:Audio/Music` | Case-insensitive match against configured `FileClasses` names (optional surrounding quotes). |
 
 Examples:
@@ -118,6 +119,7 @@ A four-byte `SSZ1` signature is followed by blocks. Each block has a little-endi
 - **Validation:** `AppConfig::Load()` checks for a top-level `<SpaceSnifferConfig>` with its closing tag before applying values. The Settings import picker accepts XML up to 16 MiB.
 - **Settings → General:** Import and Restore Defaults replace the dialog's draft. Restore Defaults preserves the Explorer context-menu selection. Press OK to apply the draft to the active portable configuration. Export writes the current draft to the selected XML file.
 - **Structure:** Root `<SpaceSnifferConfig>` with scalar settings, `<colors>` (`#AARRGGBB` hex colors plus `levelContrast`/`borderContrast`), and `<fileGroups><fileGroup><name/><extensions/><color/></fileGroup></fileGroups>`.
+- `showTypeHints` defaults to `true`. With `initialStyle` set to `File Classes`, it controls folder corners, type breakdowns and the interactive status legend together. The summaries are calculated for each displayed tree and are never serialized.
 - **Default file groups:** Pre-1.2.0 stock groups upgrade to the current defaults. Previous stock Video and Archive swatches and the stock ordinary file color upgrade by value. Custom swatches and file-type lists are preserved, and the default Video list includes MXF. An explicitly empty group list stays empty.
 - **Named NTFS streams:** Set `<scanADS>true</scanADS>` to include named file streams in allocated bytes in both scan modes. This also enables `:attr:ads` on files with detected named streams, including resident streams. With stream scanning off, absence of this flag does not establish that a file has no streams. Logical file size remains the unnamed stream length. In directory mode this adds a metadata query per accessible non-reparse file, so the option is off by default.
 - **Compatibility-only keys:** `refreshDelayMs`, `useRealZoom`, `mouseHover`, `logPopup`, `logIssue`, `logWarning` are preserved on load/save for SpaceSniffer XML compatibility even though they are not shown in Settings UI.

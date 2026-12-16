@@ -40,6 +40,14 @@ Each hard-link path contributes its logical size. The shared allocated bytes are
   - Regular file/folder: name (with tag dot if directly tagged), full path (path-ellipsized), `Disk <size> (<share % of current focus>) · Logical <size>` (+ direct child count for folders), and optional modified timestamp / relative age.
   - Virtual node (`Free Space` / `Unknown`): localized description instead of a fake filesystem path, `Space <size> (<share % of volumeTotal>)`, with no logical size, child count, or timestamps.
 
+### Folder type hints
+
+Type Colors and **Settings → Treemap → Type corners and legend** enable the feature. The upper-right corner uses the configured color of the largest recursive allocation in the displayed directory. A smaller fold marks a leader with at most half the bytes. Ties for first place and zero allocation have no fold. The fold remains on collapsed folders at least 20 × 14 logical pixels (35 × 14 with a tag). Text and tags yield space inside the box. Its hit target and layout stay unchanged.
+
+A folder tooltip shows up to three ranked types as space permits. Counts include all matching file paths, even zero-byte aliases. Percentages use the hovered folder's allocated bytes. Virtual space never contributes. The status bar shows positive allocations in the focused folder in descending order. The two status text areas take priority. A compact menu lists the types when only a subset fits.
+
+Hover temporarily highlights files and matching leading corners. Click to pin or unpin within that tab. Esc clears the highlight. Navigation or filtering clears a pin if that type no longer occupies space in the new focus. Ctrl+click adds a term to the existing filter draft for review. Enter applies it. Ambiguous or semicolon-containing names require renaming before insertion. Unclassified files use the ordinary file color.
+
 ### Filtering and Tagging Semantics
 
 - **Filter projection (`ProjectFilter`)** keeps an index of matching files and ancestor folders. Virtual space is excluded. Zero matches retain an empty root for reports and show a dedicated no-match state. Reports use the visible projection. Snapshot saves retain the whole scan.

@@ -687,6 +687,7 @@ enum class FieldId {
     ShowFreeSpace,
     ShowUnknownSpace,
     UseSorting,
+    ShowTypeHints,
     ShowTooltipDate,
     ShowTooltipAge,
     // Appearance & Colors
@@ -789,6 +790,7 @@ std::vector<SettingRow> BuildRowsForTab(TabId tab) {
                 {RowKind::Checkbox, FieldId::ShowUnknownSpace, T(L"cfg.show_unknown")},
                 {RowKind::Checkbox, FieldId::UseSorting, T(L"cfg.use_sorting")},
                 {RowKind::Segmented, FieldId::InitialStyle, T(L"cfg.init_style")},
+                {RowKind::Checkbox, FieldId::ShowTypeHints, T(L"cfg.type_hints")},
                 {RowKind::Checkbox, FieldId::ShowTooltipDate, T(L"cfg.tip_date")},
                 {RowKind::Checkbox, FieldId::ShowTooltipAge, T(L"cfg.tip_age")},
                 {RowKind::GroupHeader, FieldId::None, T(L"cfg.grp.layout")},
@@ -855,6 +857,7 @@ bool GetBoolField(const ss::AppConfig& c, FieldId id) {
         case FieldId::ShowFreeSpace: return static_cast<bool>(c.showFreeSpace);
         case FieldId::ShowUnknownSpace: return static_cast<bool>(c.showUnknownSpace);
         case FieldId::UseSorting: return static_cast<bool>(c.useSorting);
+        case FieldId::ShowTypeHints: return c.showTypeHints;
         case FieldId::ShowTooltipDate: return static_cast<bool>(c.showTooltipDate);
         case FieldId::ShowTooltipAge: return static_cast<bool>(c.showTooltipAge);
         default: return false;
@@ -871,6 +874,7 @@ void SetBoolField(ss::AppConfig& c, FieldId id, bool val) {
         case FieldId::ShowFreeSpace: c.showFreeSpace = static_cast<decltype(c.showFreeSpace)>(val); break;
         case FieldId::ShowUnknownSpace: c.showUnknownSpace = static_cast<decltype(c.showUnknownSpace)>(val); break;
         case FieldId::UseSorting: c.useSorting = static_cast<decltype(c.useSorting)>(val); break;
+        case FieldId::ShowTypeHints: c.showTypeHints = val; break;
         case FieldId::ShowTooltipDate: c.showTooltipDate = static_cast<decltype(c.showTooltipDate)>(val); break;
         case FieldId::ShowTooltipAge: c.showTooltipAge = static_cast<decltype(c.showTooltipAge)>(val); break;
         default: break;

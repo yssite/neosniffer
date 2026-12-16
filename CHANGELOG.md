@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.5.0] - Local preview
+
+### Added
+
+- Show a small corner for the largest file type by recursive disk allocation and up to three type totals in folder tooltips. Toggle these hints in Treemap settings.
+- Preview and pin type highlights from the status bar. Ctrl+click adds a condition to the filter editor. Use `:unclassified` for files outside configured groups.
+
+### Changed
+
+- Build sparse folder summaries in the background. Reuse assigned groups in GUI and MCP filters and keep immediate child counts available without walking sibling lists on hover.
+
 ## [1.4.2] - 2026-12-15
 
 ### Added

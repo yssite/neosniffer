@@ -120,6 +120,11 @@ FilterExpr FilterExpr::Parse(const std::wstring& text)
                 pos = end;
             }
         }
+        else if (lower == L":unclassified")
+        {
+            term.target = FilterTerm::FileClass;
+            term.unclassified = true;
+        }
         else if (lower.starts_with(L":class:"))
         {
             term.target = FilterTerm::FileClass;
@@ -257,10 +262,15 @@ bool FilterExpr::Matches(const Tree& t, uint32_t node, const FileClasses& fc) co
             }
             case FilterTerm::FileClass:
             {
-                size_t dot = name.find_last_of(L'.');
-                if (!n.IsFile() || dot == name.npos || dot == 0 || dot + 1 == name.size()) { hit = false; break; }
-                int ci = fc.IndexOf(name.substr(dot + 1));
-                hit = ci >= 0 && _wcsicmp(fc.items[ci].name.c_str(), term.className.c_str()) == 0;
+                if (!n.IsFile()) break;
+                int ci = n.group;
+                if (!useAssignedGroups)
+                {
+                    const auto dot = name.find_last_of(L'.');
+                    ci = dot == name.npos || !dot || dot + 1 == name.size() ? -1 : fc.IndexOf(name.substr(dot + 1));
+                }
+                hit = term.unclassified ? ci < 0 :
+                      size_t(ci) < fc.items.size() && _wcsicmp(fc.items[ci].name.c_str(), term.className.c_str()) == 0;
                 break;
             }
         }
@@ -366,6 +376,7 @@ bool ProjectFilter(const Tree& src, uint32_t node, const FilterExpr& fx, const F
             auto& folder = out.details.edit(out.rows[parent].detail);
             out.rows.edit(index).nextSibling = folder.firstChild;
             folder.firstChild = index;
+            ++folder.childCount;
             folder.size = AddBytes(folder.size, size);
             folder.disk = AddBytes(folder.disk, disk);
         }

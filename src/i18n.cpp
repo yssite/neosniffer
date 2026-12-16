@@ -249,6 +249,18 @@ constexpr Entry kTable[] = {
     { L"export.save",            L"导出",                          L"Export" },
     { L"export.open_folder_failed", L"无法打开导出目录: ",          L"Could not open export folder: " },
 
+    { L"cfg.type_hints", L"目录类型折角与图例", L"Type corners and legend" },
+    { L"type.other", L"未分类", L"Unclassified" },
+    { L"type.video", L"视频", L"Video" },
+    { L"type.audio", L"音频", L"Audio" },
+    { L"type.image", L"图片", L"Images" },
+    { L"type.docs", L"文档", L"Documents" },
+    { L"type.archive", L"压缩包与镜像", L"Archives & images" },
+    { L"type.apps", L"程序与系统", L"Apps & system" },
+    { L"type.more", L"更多类型", L"More types" },
+    { L"type.hint", L"单击锁定或取消高亮 · Esc 清除\nCtrl + 单击添加到过滤栏，按 Enter 应用", L"Click to pin or unpin · Esc to clear\nCtrl+click to add to the filter, Enter to apply" },
+    { L"type.ambiguous", L"请先为此分类设置唯一且不含分号的名称", L"Give this type a unique name without semicolons first" },
+
     // ---- treemap tooltip ----
     { L"tip.disk_size",          L"磁盘占用 ",                     L"Disk " },
     { L"tip.logical_size",       L" · 逻辑大小 ",                  L" · Logical " },

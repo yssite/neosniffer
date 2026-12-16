@@ -306,6 +306,7 @@ bool AppConfig::Load(const std::wstring& file, size_t maxBytes)
         std::wstring lang = Lowercase(Trim(XmlValue(xml, L"language")));
         if (lang == L"auto" || lang == L"zh" || lang == L"en") language = lang;
     }
+    showTypeHints = ToBool(XmlValue(xml, L"showTypeHints"), showTypeHints);
     showTooltipDate = ToBool(XmlValue(xml, L"showFileTooltipDateTime"), showTooltipDate);
     showTooltipAge = ToBool(XmlValue(xml, L"showFileTooltipAge"), showTooltipAge);
     mouseHover = ToBool(XmlValue(xml, L"mouseHover"), mouseHover);
@@ -399,6 +400,7 @@ bool AppConfig::Save() const
     flag(L"alwaysRunAsAdmin", alwaysRunAsAdmin);
     flag(L"shellIntegration", shellIntegration);
     x += L"  <language>" + XmlEscape(language) + L"</language>\r\n";
+    flag(L"showTypeHints", showTypeHints);
     flag(L"showFileTooltipDateTime", showTooltipDate);
     flag(L"showFileTooltipAge", showTooltipAge);
     flag(L"mouseHover", mouseHover);

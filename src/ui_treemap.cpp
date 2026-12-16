@@ -273,6 +273,8 @@ inline COLORREF ComputeBoxColor(const ss::Node& node, int depth, const TreemapSt
     }
 
     HslColor hsl = RgbToHsl(base);
+    const bool dim = node.IsFile() && style.highlight != NoType && node.group != style.highlight;
+    if (dim) hsl.s *= 0.16;
     if (style.dark) {
         if (isFolder || isDrive) {
             hsl.l = ClampVal(hsl.l * 0.62, 0.20, 0.34);
@@ -319,7 +321,8 @@ inline COLORREF ComputeBoxColor(const ss::Node& node, int depth, const TreemapSt
         hsl.l += strength * MaxVal(0.0, ceiling - hsl.l);
     }
 
-    return FitTileContrast(HslToRgb(hsl), style.dark);
+    const auto fill = FitTileContrast(HslToRgb(hsl), style.dark);
+    return dim ? BlendColor(fill, style.bg, style.dark ? 0.58 : 0.53) : fill;
 }
 
 // ============================================================================
@@ -1189,6 +1192,34 @@ struct TreemapPaint
         }
     }
 
+    // Keep both edges on whole pixels. Use stock GDI objects, and group
+    // D2D runs by color so each corner needs only two brush changes.
+    void Fold(const RECT& box, int side, COLORREF color, COLORREF crease)
+    {
+        const int x = box.right - 1, y = box.top + 1;
+        if (target) {
+            SetBrush(color);
+            for (int i = 0; i < side; ++i)
+                target->FillRectangle(FloatRect({x - side + i, y + i, x, y + i + 1}), brush);
+            SetBrush(crease);
+            target->DrawLine(D2D1::Point2F(x - side - 1.f, float(y)),
+                             D2D1::Point2F(x - 1.f, float(y + side)), brush);
+        } else {
+            auto oldBrush = SelectObject(dc, gdiBrush.brush);
+            auto oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+            SetDCBrushColor(dc, color);
+            gdiBrush.last = color;
+            POINT points[] = {{x - side, y}, {x, y}, {x, y + side}};
+            Polygon(dc, points, 3);
+            SelectObject(dc, GetStockObject(DC_PEN));
+            SetDCPenColor(dc, crease);
+            MoveToEx(dc, x - side - 1, y, nullptr);
+            LineTo(dc, x - 1, y + side);
+            SelectObject(dc, oldPen);
+            SelectObject(dc, oldBrush);
+        }
+    }
+
     void TooltipSurface(const RECT& r, int border, int shadow,
                         COLORREF background, COLORREF outline, COLORREF accentBar,
                         int accentW, bool dark)
@@ -1419,6 +1450,25 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::TreeView& tree
         int tag = static_cast<int>(n.tag);
 
         const auto nameSpan = tree.NameView(sb.node);
+        int fold = 0;
+        const bool tagged = tag >= 1 && tag <= 4;
+        if (style.types && style.classes && n.IsFolder() && n.disk > 0) {
+            const auto types = style.types->Find(sb.node);
+            const int leader = types.Leader();
+            if (leader != NoType) {
+                const bool hot = style.highlight == leader;
+                const bool dim = style.highlight != NoType && !hot;
+                const bool mixed = types.totals.front().disk <= n.disk / 2;
+                const auto surface = sb.hasDrawnChildren ? sb.headerBg : sb.fill;
+                fold = TypeFoldSide(w, h, sb.depth, dpi, tagged, mixed);
+                auto color = TypeColor(leader, *style.classes, style.fileColor);
+                if (dim) color = BlendColor(color, surface, 0.80);
+                if (hot) color = BlendColor(color, TileText(style.dark), 0.14);
+                const auto rim = hot ? TileText(style.dark) :
+                    BlendColor(surface, style.dark ? RGB(255,255,255) : RGB(0,0,0), dim ? 0.06 : 0.26);
+                if (fold) paint.Fold(sb.rc, fold, color, rim);
+            }
+        }
 
         if (sb.hasDrawnChildren) {
             // Container labels and the tag badge are confined to the header.
@@ -1430,9 +1480,11 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::TreeView& tree
             int hdrH = RectH(hdr);
             if (hdrW <= 0 || hdrH < 9) continue;
 
-            int rightEdge = hdr.right - hdrPadR;
+            // The size is vertically centered, so it can use the lower
+            // portion of the diagonal without touching the colored corner.
+            int rightEdge = hdr.right - hdrPadR - std::max(0, fold - ScalePx(2, dpi));
             if (tag >= 1 && tag <= 4 && hdrW >= dotDia + hdrPadR * 2 + 8 && hdrH >= dotDia + 2) {
-                int bx = hdr.right - hdrPadR - dotDia;
+                int bx = rightEdge - dotDia;
                 int by = hdr.top + (hdrH - dotDia) / 2;
                 paint.Tag(bx, by, dotDia, TagBadgeColor(tag), dotRim);
                 rightEdge = bx - hdrPadR;
@@ -1499,8 +1551,8 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::TreeView& tree
 
         // Leaves use a top-right badge and centered labels.
         bool drewLeafBadge = false;
-        if (tag >= 1 && tag <= 4 && w >= dotDia + dotMargin * 2 && h >= dotDia + dotMargin * 2) {
-            int bx = sb.rc.right - dotMargin - dotDia;
+        if (tagged && w >= dotDia + dotMargin * 2 + fold && h >= dotDia + dotMargin * 2) {
+            int bx = sb.rc.right - dotMargin - dotDia - fold;
             int by = sb.rc.top + dotMargin;
             paint.Tag(bx, by, dotDia, TagBadgeColor(tag), dotRim);
             drewLeafBadge = true;
@@ -1511,9 +1563,10 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::TreeView& tree
         int padY = (h >= 24) ? ScalePx(2, dpi) : 1;
         int innerL = sb.rc.left + padX;
         int innerR = sb.rc.right - padX;
-        if (drewLeafBadge && h < (dotDia + dotMargin) * 2 + cache.fontH[kFontTierCount - 1]) {
-            innerR -= (dotDia + dotMargin);
-        }
+        const int cornerH = std::max(fold, drewLeafBadge ? dotDia + dotMargin : 0);
+        if (cornerH && h < cornerH * 2 + cache.fontH[0] + cache.fontH[1] + ScalePx(2, dpi))
+            innerR -= std::max(0, fold - std::max(0, (h - cache.fontH[0] - cache.fontH[1]) / 2)) +
+                      (drewLeafBadge ? dotDia + dotMargin : 0);
         int innerT = sb.rc.top + padY;
         int innerB = sb.rc.bottom - padY;
         int availW = innerR - innerL;
@@ -1523,11 +1576,12 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::TreeView& tree
         }
 
         bool isFolderLeaf = n.IsFolder();
+        const bool muted = n.IsFile() && style.highlight != NoType && n.group != style.highlight;
         int nameTier = SelectLabelFontTier(cache, isFolderLeaf, nameSpan.data(), nameSpan.size(),
                                            availW, availH, 0);
         if (nameTier < 0) continue;
 
-        COLORREF primaryCol = TileText(style.dark);
+        COLORREF primaryCol = muted ? BlendColor(TileText(style.dark), sb.fill, 0.37) : TileText(style.dark);
         HFONT nameFont = isFolderLeaf ? cache.semiFont[nameTier] : cache.regFont[nameTier];
         int nameH = cache.fontH[nameTier];
 
@@ -1565,7 +1619,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::TreeView& tree
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
             RECT r2{ innerL, startY + nameH + lineGap, innerR, startY + totalH };
-            COLORREF secCol = TileSizeText(style.dark);
+            COLORREF secCol = muted ? primaryCol : TileSizeText(style.dark);
             paint.Font(cache.regFont[sizeTier]);
             paint.TextColor(secCol);
             paint.Text(szText.c_str(), static_cast<int>(szText.size()), r2,
@@ -1627,14 +1681,8 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::TreeVie
                        : isUnknown ? std::wstring(T(L"tip.unknown_desc"))
                                    : tree.Path(node);
 
-    uint32_t childCount = 0;
-    if (!isVirtual) {
-        uint32_t c = n.firstChild;
-        while (c != ss::Node::kNone && tree.Valid(c) && childCount < tree.nodes.size()) {
-            ++childCount;
-            c = tree.nodes[c].nextSibling;
-        }
-    }
+    const auto types = n.IsFolder() && style.types ? style.types->Find(node) : FolderTypes{};
+    const auto childCount = n.childCount;
 
     int64_t denom = isVirtual
         ? (tree.volumeTotal > 0 ? tree.volumeTotal : viewTotalDisk)
@@ -1651,7 +1699,7 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::TreeVie
         line3 = std::wstring(T(L"tip.disk_size")) + ss::FmtSize(n.disk) + pctPart +
                 T(L"tip.logical_size") + ss::FmtSize(n.size);
         if (n.IsFolder() || childCount > 0) {
-            line3 += L" · " + std::to_wstring(childCount) + T(L"tip.children_suffix");
+            line3 += L" · " + FmtCount(childCount) + T(L"tip.children_suffix");
         }
     }
 
@@ -1698,13 +1746,42 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::TreeVie
     int w3 = MeasureTextWidth(paint.dc, cache.fontTipBody,  line3);
     int w4 = MeasureTextWidth(paint.dc, cache.fontTipBody,  line4);
 
+    // At most three ranked rows. Measure each numeric column independently
+    // so a custom label truncates before the amounts or percentages do.
+    struct StatRow { std::wstring label, count, size, percent; COLORREF color; };
+    StatRow rows[3];
+    const int rowH = cache.hTipBody + ScalePx(3, dpi);
+    const int swatch = ScalePx(9, dpi), gap = ScalePx(12, dpi);
+    int rowCount = style.classes && n.disk > 0 ? std::min<size_t>(3, types.totals.size()) : 0;
+    int labelW = 0, countW = 0, sizeW = 0, percentW = 0;
+    for (int i = 0; i < rowCount; ++i) {
+        const auto& t = types.totals[i];
+        auto& row = rows[i];
+        row.label = TypeLabel(t.group, *style.classes);
+        row.count = FmtCount(t.files) + T(t.files == 1 ? L"view.status.file" : L"view.status.files");
+        row.size = FmtSize(t.disk);
+        row.percent = FmtPercent(t.disk, n.disk);
+        row.color = TypeColor(t.group, *style.classes, style.fileColor);
+        auto measure = [&](const auto& s) { return MeasureTextWidth(paint.dc, cache.fontTipBody, s); };
+        labelW = MaxVal(labelW, measure(row.label));
+        countW = MaxVal(countW, measure(row.count));
+        sizeW = MaxVal(sizeW, measure(row.size));
+        percentW = MaxVal(percentW, measure(row.percent));
+    }
+    const int columns = swatch + gap / 2 + countW + sizeW + percentW + 3 * gap;
     int contentW = MaxVal(MaxVal(w1, w2), MaxVal(w3, w4));
+    if (rowCount) contentW = MaxVal(contentW, columns + labelW + gap);
     int cardW = ClampVal(contentW + padX * 2 + accentBarW, MinVal(ScalePx(180, dpi), maxCardW), maxCardW);
 
     int cardH = padY * 2 + cache.hTipTitle;
     if (!line2.empty()) cardH += gap12 + cache.hTipBody;
     cardH += gap23 + cache.hTipBody;
     if (!line4.empty()) cardH += gap34 + cache.hTipBody;
+
+    if (cardW < columns + ScalePx(36, dpi) + 2 * padX + accentBarW) rowCount = 0;
+    const int sectionGap = ScalePx(7, dpi);
+    while (rowCount && cardH + 2 * sectionGap + rowH * rowCount > areaH - 2 * edgeMargin) --rowCount;
+    if (rowCount) cardH += sectionGap * 2 + rowCount * rowH;
 
     int x = mouseX + offX;
     int y = mouseY + offY;
@@ -1778,6 +1855,29 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::TreeVie
         paint.TextColor(dimCol);
         paint.Text(line4.c_str(), static_cast<int>(line4.size()), r4,
                   DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        curY += cache.hTipBody;
+    }
+    if (rowCount) {
+        curY += sectionGap;
+        paint.Fill({textL, curY, textR, curY + 1}, panelBorder);
+        curY += sectionGap;
+        const int pctL = textR - percentW - 1;
+        const int sizeL = pctL - gap - sizeW;
+        const int countL = sizeL - gap - countW;
+        for (int i = 0; i < rowCount; ++i, curY += rowH) {
+            const auto& row = rows[i];
+            const int top = curY + (rowH - swatch) / 2;
+            paint.Fill({textL, top, textL + swatch, top + swatch}, row.color);
+            auto column = [&](const std::wstring& s, int l, int r, COLORREF color, UINT align) {
+                paint.TextColor(color);
+                paint.Text(s.c_str(), int(s.size()), {l, curY, r, curY + rowH},
+                           align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            };
+            column(row.label, textL + swatch + gap / 2, countL - gap, titleCol, DT_LEFT);
+            column(row.count, countL - 2, sizeL - gap, dimCol, DT_RIGHT);
+            column(row.size, sizeL - 2, pctL - gap, titleCol, DT_RIGHT);
+            column(row.percent, pctL - 2, textR, dimCol, DT_RIGHT);
+        }
     }
 
 }

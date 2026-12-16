@@ -27,6 +27,14 @@ Tree& EditTree(std::shared_ptr<Tree>& tree)
     return *tree;
 }
 
+void ViewState::DropTypes()
+{
+    if (typeJob) typeJob->cancelled.store(true, std::memory_order_relaxed);
+    typeJob = nullptr;
+    types.reset();
+    legend.Reset();
+}
+
 void CancelFilter(ViewState* view)
 {
     if (!view->filterJob) return;
@@ -125,6 +133,7 @@ ViewState::LiveUpdate ViewState::ApplyRemovals(const DirectoryChanges& changes)
                                    FilterExpr::Parse(filterText).Uses(FilterTerm::Size));
 
     if (!visibleRemoved.files && !visibleRemoved.folders && (!volumeChanged || usingFiltered)) return update;
+    if (visibleRemoved.files || visibleRemoved.folders) DropTypes();
     update.layout = true;
     const auto active = ActiveTree();
     while (active.Valid(focus) && !active.Attached(focus))
@@ -186,6 +195,7 @@ bool ViewState::HasLiveTags() const
 
 void ViewState::SetProjection(std::shared_ptr<Projection> result)
 {
+    DropTypes();
     const auto trail = FolderTrail(ActiveTree(), focus);
     back.clear();
     forward.clear();

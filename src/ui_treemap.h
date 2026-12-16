@@ -2,7 +2,7 @@
 #include <windows.h>
 #include <vector>
 #include <string>
-#include "core.h"
+#include "ui_types.h"
 
 struct ID2D1HwndRenderTarget;
 struct ID2D1SolidColorBrush;
@@ -33,6 +33,8 @@ struct TreemapStyle
     int      fontSize      = 9;       // pt
     int      dpi           = 96;
     bool     showFileClassColors = true;
+    const TypeIndex* types = nullptr;
+    int highlight = NoType;
     const std::vector<ss::FileClass>* classes = nullptr;   // Indexed by node.group
 };
 

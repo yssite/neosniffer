@@ -10,7 +10,7 @@ This document covers the local build matrix, automated verification suites, GUI 
 
 ## Build Commands
 
-All builds are driven by [build.ps1](../build.ps1) with `-std=c++20 -municode -static -ffunction-sections -fdata-sections -fmerge-all-constants -fno-rtti -fno-exceptions -flto=thin -Wl,--gc-sections -Wl,--icf=all -Wl,--strip-all` (`-O2` for hot scanner/core/treemap units, `-Os` for UI/config/i18n units; pass `-Symbols` to keep debug symbols and disable LTO stripping):
+All builds are driven by [build.ps1](../build.ps1) with `-std=c++20 -municode -static -ffunction-sections -fdata-sections -fmerge-all-constants -fno-rtti -fno-exceptions -flto=thin -Wl,--gc-sections -Wl,--icf=all -Wl,--strip-all` (`-O2` for hot scanner/core/treemap units, `-Oz` for Settings and Help, `-Os` for the remaining units, pass `-Symbols` to keep debug symbols and disable LTO stripping):
 
 ```powershell
 # Build x64 GUI and MCP server
@@ -35,6 +35,7 @@ When `-Target arm64 -Test` is run on an x64 host, `out\arm64\mfttest.exe` is com
 Run via `powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Test`. Compiles the shared core, snapshot modules, treemap layout and `test/mfttest.cpp` with `-DSS_TEST_HOOKS` and executes `out\mfttest.exe` without requiring administrator privileges.
 
 Coverage:
+- **Folder types** cover parent winners absent from child winners, ties, sparse files, virtual space, hard links across types, filtered removals, new rules, cancellation, DPI thresholds and the portable option.
 - **Treemap accounting:** A sparse file with a large logical size and no allocation gets no area. Hit testing selects the allocated neighbor. An all-zero tree produces no tiles.
 - **Synthetic NTFS `$MFT` parsing:** regular file (`$STANDARD_INFORMATION`, `$FILE_NAME`, non-resident `$DATA`), directory, metadata (`$MFT`) and free record skipping, compressed file size handling, run-list decoding (including negative LCN deltas), cluster alignment, resident data, hard-link names versus DOS aliases, and separate named data streams.
 - **Tree accounting & filters:** volume totals excluding virtual `Free Space`, bare size/age expressions (`>1gb`, `>2weeks`), inherited parent tags (`:red`), compact and comma-separated negative attributes (`:attr:a+h-s`, `:attr:a,h,-s`), filtered node source-index mapping, and unmatched filters producing an empty projected root.
@@ -107,6 +108,7 @@ Explicitly report when changes affect these areas and real-hardware checks could
 - **Multi-monitor mixed DPI:** Dragging the main window, Settings, Log, and Help windows between 100% / 150% / 200% displays.
 - **OS integration & elevation:** UAC accept/decline on `Always run as administrator` and `Restart as Admin`, live Windows theme change (`WM_SETTINGCHANGE`), and Explorer right-click shell integration across folders, folder backgrounds, and drives.
 - **Explorer drag-and-drop:** From an ordinary File Explorer window, drag a test folder and a snapshot into the Start page while NeoSniffer runs as administrator. Verify that each opens the expected tab. Repeat with standard permissions.
+- **Type legend** — Compare Type Colors with hints on and off, including small collapsed folders, explicit tags and long names. Check hover preview, click to pin, moving across types, Esc, overflow, per-tab scope, Ctrl+click with a draft, Enter and filter clearing. Compare GDI and Direct2D in both themes. Confirm the setting survives restart and no scan or layout is needed to change the highlight.
 - **Drive list:** Connect and remove a USB drive with Start open. Check the type label and that selection on another drive survives the refresh. Verify the Network label on a mapped drive and compare visibility between standard and elevated sessions.
 - **Portable configuration and shortcuts:** Import a copy in General, then check both Cancel and OK. Export a draft, reopen it, and confirm File Types and theme survive. Check `Alt+←`, `Alt+→`, `Alt+↑`, tab switching, and the filter's `Ctrl+F` and Clear with the treemap and text field focused.
 - **Report dialog:** Export a filtered fixture as CSV, TXT and JSON. Check both hierarchy settings, depth `1` and `∞`, and modification times. Confirm successful exports open the chosen folder in Explorer and cancelling the dialog leaves it unopened. Check buttons and the depth slider with keyboard input in both themes.
@@ -115,7 +117,7 @@ Explicitly report when changes affect these areas and real-hardware checks could
 
 ### Windows on Arm and CrossOver
 
-- **Windows on Arm VM:** The maintainer reported that the v1.4.0 ARM64 build ran successfully in a Windows on Arm VM on a Mac. The report did not identify the Windows build or break down the test cases. v1.4.2 requires its own native runtime check on Windows on Arm.
+- **Windows on Arm VM:** The maintainer reported that the v1.4.0 ARM64 build ran successfully in a Windows on Arm VM on a Mac. The report did not identify the Windows build or break down the test cases. v1.5.0 requires its own native runtime check on Windows on Arm.
 - **CrossOver/Wine on macOS (experimental):** The app launched and the high-DPI interface rendered. Icon glyphs were missing with the installed fonts, scans were slower, and some directories could not be scanned. The renderer was not confirmed.
 
 ### Legacy Windows VM Checklist

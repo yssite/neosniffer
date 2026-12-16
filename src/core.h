@@ -46,6 +46,7 @@ struct Node
     int64_t  disk = 0;         // allocated bytes
     FILETIME created{}, modified{}, accessed{};
     DWORD    attrs = 0;
+    uint32_t childCount = 0;   // Immediate entries. Uses the existing tail padding.
 
     static constexpr uint32_t kNone = 0xFFFFFFFFu;
     bool IsFile() const { return kind == (uint8_t)Kind::File; }
@@ -117,6 +118,7 @@ public:
             Node& p = nodes.edit(parent);
             nodes.edit(idx).nextSibling = p.firstChild;
             p.firstChild = idx;
+            ++p.childCount;
         }
         return idx;
     }
@@ -267,6 +269,7 @@ struct AppConfig
     bool alwaysRunAsAdmin = false;
     bool shellIntegration = false;
     std::wstring language = L"auto";   // "auto" | "zh" | "en"
+    bool showTypeHints = true;
     bool showTooltipDate = true;
     bool showTooltipAge = true;
     bool mouseHover = true;
@@ -302,11 +305,15 @@ struct FilterTerm
     bool tagAny = false;
     DWORD attrMask = 0, attrNotMask = 0;
     std::wstring className;
+    bool unclassified = false;
 };
 
 struct FilterExpr
 {
     std::vector<FilterTerm> terms;
+    // Only for a tree classified with the same rules. Raw snapshots and
+    // callers that have not run ApplyGroups resolve extensions on demand.
+    bool useAssignedGroups = false;
     bool empty() const { return terms.empty(); }
     bool Uses(FilterTerm::Target target) const;
     static FilterExpr Parse(const std::wstring& text);
@@ -319,7 +326,7 @@ struct FilterExpr
 struct Projection
 {
     struct Row { uint32_t source, parent, nextSibling, detail; };
-    struct Detail { int64_t size, disk; uint32_t firstChild; };
+    struct Detail { int64_t size, disk; uint32_t firstChild, childCount; };
     TreePages<Row> rows;
     TreePages<Detail> details;
     std::vector<uint32_t> links;

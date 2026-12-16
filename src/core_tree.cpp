@@ -184,6 +184,7 @@ Node TreeView::Nodes::operator[](uint32_t i) const
         n.size = detail.size;
         n.disk = detail.disk;
         n.firstChild = detail.firstChild;
+        n.childCount = detail.childCount;
     }
     return n;
 }
@@ -280,14 +281,18 @@ static Tree::Removed PrunePaths(TreeView view, const std::vector<std::wstring>& 
                         count(child);
                         if (filter)
                         {
-                            if (previous == kNone) filter->details.edit(filter->rows[index].detail).firstChild = next;
+                            auto& parent = filter->details.edit(filter->rows[index].detail);
+                            --parent.childCount;
+                            if (previous == kNone) parent.firstChild = next;
                             else filter->rows.edit(previous).nextSibling = next;
                             auto& row = filter->rows.edit(child);
                             row.source = row.nextSibling = kNone;
                         }
                         else
                         {
-                            if (previous == kNone) raw->nodes.edit(index).firstChild = next;
+                            auto& parent = raw->nodes.edit(index);
+                            --parent.childCount;
+                            if (previous == kNone) parent.firstChild = next;
                             else raw->nodes.edit(previous).nextSibling = next;
                             auto& detached = raw->nodes.edit(child);
                             detached.kind = (uint8_t)Kind::Detached;

@@ -4,6 +4,8 @@
 // This verifies the algorithm without needing administrator rights or a raw volume read.
 #include "../src/core.h"
 #include "../src/ui_treemap.h"
+#include "../src/ui_legend.h"
+#include "../src/ui_treemap_geometry.h"
 #include <winioctl.h>
 #include <cstdio>
 #include <cstring>
@@ -124,6 +126,8 @@ static void CheckConfigSave(const std::wstring& prefix)
     auto config = ss::AppConfig::Default();
     Check(config.levelContrast == 25, "new configurations use level contrast 25");
     config.path = path;
+    Check(config.showTypeHints, "folder type hints default to enabled");
+    config.showTypeHints = false;
     config.fontSize = 13;
     config.levelContrast = 10;
     Check(config.Save(), "configuration saved by replacement");
@@ -133,6 +137,7 @@ static void CheckConfigSave(const std::wstring& prefix)
     if (locked != INVALID_HANDLE_VALUE) CloseHandle(locked);
     auto restored = ss::AppConfig::Default();
     Check(restored.Load(path) && restored.fontSize == 13, "failed replacement preserves the previous configuration");
+    Check(!restored.showTypeHints, "disabled folder type hints survive a config reload");
     Check(restored.levelContrast == 10, "existing configurations keep their saved level contrast");
     Check(!restored.Load(path, 16) && restored.fontSize == 13,
           "oversized configuration import is rejected before applying any settings");
@@ -381,8 +386,92 @@ static void Finalize(Builder& b, uint16_t flags, uint16_t usaOffset, uint16_t us
     }
 }
 
+static void CheckFolderTypes()
+{
+    using namespace ss;
+    using namespace ss::ui;
+    static_assert(sizeof(Node) == 72 && sizeof(Projection::Detail) == 24);
+    using geometry::TypeFoldSide;
+    Check(TypeFoldSide(200, 100, 1, 96, false, false) == 8 &&
+          TypeFoldSide(200, 100, 1, 192, false, false) == 17 &&
+          TypeFoldSide(20, 14, 4, 96, false, true) == 5 &&
+          !TypeFoldSide(19, 14, 2, 96, false, false) && !TypeFoldSide(34, 24, 1, 96, true, false) &&
+          !TypeFoldSide(50, 13, 1, 96, false, false), "corner DPI scaling, size floor and clipping thresholds");
+    auto classes = FileClasses::Default();
+    Tree tree;
+    tree.root = tree.AddNode(Node::kNone, L"X:\\", Kind::Drive);
+    auto a = tree.AddNode(0, L"A", Kind::Folder);
+    auto b = tree.AddNode(0, L"B", Kind::Folder);
+    auto add = [&](uint32_t parent, const wchar_t* name, int64_t disk) {
+        auto id = tree.AddNode(parent, name, Kind::File);
+        tree.nodes.edit(id).disk = disk;
+        tree.nodes.edit(id).size = 1000000 - disk;
+        return id;
+    };
+    add(a, L"one.mov", 60);
+    add(b, L"two.png", 60);
+    add(a, L"three.zip", 45);
+    add(b, L"four.zip", 45);
+    auto sparse = add(a, L".hidden", 0);
+    tree.nodes.edit(tree.AddNode(0, L"Free", Kind::FreeSpace)).disk = 100000;
+    tree.nodes.edit(tree.AddNode(0, L"Unknown", Kind::Unknown)).disk = 100000;
+    tree.Aggregate();
+    tree.ApplyGroups(classes);
+    std::atomic<bool> cancel{false};
+    TypeIndex index;
+    const int zip = classes.IndexOf(L"zip"), mov = classes.IndexOf(L"mov"), png = classes.IndexOf(L"png");
+    Check(index.Build(tree, cancel) && index.Find(a).Leader() == mov && index.Find(b).Leader() == png &&
+          index.Find(0).Leader() == zip, "child runners-up can be the largest type in the parent");
+    auto totals = index.Find(0).totals;
+    Check(totals.size() == 4 && totals.front().disk == 90 && totals.front().files == 2 &&
+          totals.back().disk == 0 && totals.back().files == 1 && tree.nodes[0].disk == 210,
+          "recursive totals exclude virtual space, count sparse files and use allocated bytes");
+    auto unclassified = FilterExpr::Parse(TypeFilterTerm(-1, classes));
+    Check(unclassified.Matches(tree, sparse, classes) &&
+          !unclassified.Matches(tree, tree.FindChild(a, L"one.mov"), classes),
+          "unclassified filter includes extensionless names only when no rule matches");
+    auto hidden = FilterExpr::Parse(L"|:class:\"Archives/Disk images\"");
+    auto assigned = hidden;
+    assigned.useAssignedGroups = true;
+    bool equivalent = true;
+    for (uint32_t i = 0; i < tree.nodes.size(); ++i)
+        equivalent &= hidden.Matches(tree, i, classes) == assigned.Matches(tree, i, classes);
+    Check(equivalent, "classified view and standalone filter agree on names, sparse files and virtual nodes");
+    Projection p;
+    Check(ProjectFilter(tree, 0, hidden, classes, p) && index.Build({tree, &p}, cancel) &&
+          index.Find(0).Leader() == NoType && index.Find(0).totals.size() == 3,
+          "ties have no colored corner in a filtered directory");
+    const auto alias = add(b, L"alias.png", 0), owner = add(a, L"owner.mov", 0);
+    for (auto id : {alias, owner}) tree.RegisterLink(id, {owner, 400});
+    tree.Aggregate();
+    tree.ApplyGroups(classes);
+    Check(index.Build(tree, cancel) && index.Find(0).Leader() == mov && index.Find(0).totals[0].disk == 460,
+          "the charged name sets the hard link type");
+    auto onlyB = FilterExpr::Parse(L"\\B");
+    Check(ProjectFilter(tree, 0, onlyB, classes, p) && index.Build({tree, &p}, cancel) &&
+          index.Find(0).Leader() == png && index.Find(0).totals[0].disk == 460,
+          "a filter transfers allocation to the visible alias type");
+    ProjectFilter(tree, 0, hidden, classes, p);
+    p.Prune(tree, {L"A\\owner.mov", L"A\\.hidden"});
+    tree.Prune({L"A\\owner.mov", L"A\\.hidden"});
+    TreeView view(tree, &p);
+    Check(index.Build(view, cancel) && index.Find(0).Leader() == png && index.Find(0).totals[0].disk == 460 &&
+          view.nodes[view.FindChild(0,L"A")].childCount == 1 && tree.nodes[a].childCount == 2,
+          "deleting a charged alias and a zero-byte file updates projected types and immediate child counts");
+    classes.items.insert(classes.items.begin(), {L"Custom & shots", {L"png"}, RGB(120, 3, 4)});
+    tree.ApplyGroups(classes);
+    Check(index.Build(view, cancel) && index.Find(0).Leader() == 0 &&
+          FilterExpr::Parse(TypeFilterTerm(0, classes)).Matches(tree, alias, classes) &&
+          TypeColor(0, classes.items, 0) == RGB(120,3,4), "reclassification, custom colors and filters agree");
+    classes.items.push_back(classes.items.front());
+    Check(TypeFilterTerm(0, classes).empty(), "ambiguous type names cannot silently broaden a draft filter");
+    cancel = true;
+    Check(!index.Build(view, cancel), "cancelled type summaries cannot publish");
+}
+
 int wmain()
 {
+    CheckFolderTypes();
     const int kCluster = 4096;
     const DWORD kRecSize = 1024;
 

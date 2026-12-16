@@ -2025,7 +2025,9 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
             Node& n = t.nodes.edit(nodeOf[i]);
             n.parent = parent;
             n.nextSibling = t.nodes[parent].firstChild;
-            t.nodes.edit(parent).firstChild = nodeOf[i];
+            auto& p = t.nodes.edit(parent);
+            p.firstChild = nodeOf[i];
+            ++p.childCount;
             n.attrs = e.attrs;
             n.created = e.created;
             n.modified = e.modified;

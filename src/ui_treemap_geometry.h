@@ -43,6 +43,18 @@ inline int ContainerRimPad(int depth, int dpi)
     return std::max(1, ScalePx(1, dpi));
 }
 
+// The fold is paint-only. Keep a legible minimum even when a folder has
+// collapsed to a single tile. A plurality gets a smaller mark than a majority.
+inline int TypeFoldSide(int w, int h, int depth, int dpi, bool tagged, bool mixed)
+{
+    if (w < ScalePx(tagged ? 35 : 20, dpi) || h < ScalePx(14, dpi)) return 0;
+    const bool compact = w < ScalePx(56, dpi) || h < ScalePx(20, dpi);
+    const double side = compact ? (mixed ? 4.5 : 6.3)
+                      : depth <= 2 ? (mixed ? 6.75 : 8.25)
+                                   : (mixed ? 5.25 : 6.75);
+    return std::min(h - 4, std::max(5, RoundInt(side * dpi / 96.0)));
+}
+
 inline RECT TreemapPixelRect(const TreemapBox& box)
 {
     return { RoundInt(box.x), RoundInt(box.y), RoundInt(box.x + box.w), RoundInt(box.y + box.h) };

@@ -539,6 +539,7 @@ static std::string ToolSearch(const json::Value& args)
     std::wstring err;
     if (!GetTree(path, t, err)) return ToolResult(json::W2U(err), true);
     FilterExpr fx = FilterExpr::Parse(expr);
+    fx.useAssignedGroups = true;
     if (fx.empty()) return ToolResult("filter is required", true);
 
     const auto hits = LargestNodes(*t, limit, true, &fx);

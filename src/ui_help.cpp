@@ -736,6 +736,10 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
             drawParagraph(en
                 ? L"Drop a folder onto the window to scan it, or drop a snapshot to open it."
                 : L"将文件夹拖入窗口即可扫描，拖入快照文件即可打开。", p.textMuted);
+            drawHeading(en ? L"Folder corners and file types" : L"目录折角与文件类型");
+            drawParagraph(en
+                ? L"A corner marks the type using the most disk space below a folder. Hover for the breakdown. In the status bar, hover to preview, click to pin, or press Esc to clear. Ctrl+click adds a filter. Press Enter to apply."
+                : L"折角标出目录及其子目录中占用磁盘空间最多的文件类型。悬停查看明细。悬停底部图例可预览，单击锁定，按 Esc 清除。Ctrl+单击可添加过滤条件，按 Enter 应用。", p.textMuted);
             drawHeading(en ? L"Space Accounting Semantics" : L"空间口径说明");
             drawKvRow(en ? L"Allocated (Disk)" : L"磁盘占用",
                       en ? L"Actual cluster/compressed bytes on disk — used for treemap area and sorting" : L"文件实际占用的簇/压缩字节数，决定树图面积与排序", false);
@@ -765,6 +769,7 @@ int RenderTabContent(HDC dc, HelpState& st, bool doDraw)
             drawKvRow(L":red  :tag:all",   en ? L"By color tag (:tag:red+yellow matches either)" : L"按颜色标签筛选（:tag:red+yellow 匹配任一）");
             drawKvRow(L":attr:a+h-s",      en ? L"By Win32 attributes (a s r h c e o t ni sp ads)" : L"按文件属性筛选（a 存档 / h 隐藏 / s 系统 / c 压缩等）");
             drawKvRow(L":class:Video/Movies", en ? L"By File Class name configured in Settings" : L"按设置中定义的文件类名称筛选");
+            drawKvRow(L":unclassified", en ? L"Files outside all configured types" : L"未匹配任何分类的文件");
             drawKvRow(L"\\temp  \\*cache*", en ? L"Match folder name along the path" : L"按路径中的文件夹名称匹配");
 
             drawHeading(en ? L"Quick Examples (Click to Copy)" : L"实用示例（点击复制）");

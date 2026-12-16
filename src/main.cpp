@@ -421,6 +421,10 @@ using ss::ui::ViewState;
 using ss::ui::EditTree;
 using ss::ui::FormatViewCounts;
 using ss::ui::kTreeJobReady;
+using ss::ui::NoType;
+using ss::ui::TypeLegend;
+static constexpr int kLegendTip = -1;
+static std::wstring g_legendTipText;
 
 static std::vector<std::unique_ptr<ViewState>> g_views;
 static std::vector<std::unique_ptr<ScanJob>> g_closedJobs;
@@ -468,6 +472,7 @@ static std::vector<int> g_overflowTools;
 enum class LogLevel { Info, Warning, Error };
 static void LogLine(const std::wstring& s, LogLevel level = LogLevel::Info);
 static void ShowStatusNotice(const std::wstring& s, uint64_t durationMs = 3500);
+static bool ClearHighlight(ViewState* v);
 static void ApplyFilter(ViewState* v);
 static void RebuildFilter(ViewState* v);
 static void ClearFilter(ViewState* v);
@@ -518,6 +523,55 @@ static void FinishTreeJobs()
     }
 }
 
+static bool TypeHintsEnabled()
+{
+    return g_cfg.showTypeHints && g_cfg.initialStyle == L"File Classes";
+}
+
+static void RefreshLegend(ViewState* v)
+{
+    if (v != CurrentView()) return;
+    if (g_main) InvalidateRect(g_main, &g_rcStatus, FALSE);
+    if (v->hwnd) InvalidateRect(v->canvas ? v->canvas : v->hwnd, nullptr, FALSE);
+}
+
+static void CheckPinnedType(ViewState* v)
+{
+    const auto totals = v->FocusTypes().totals;
+    if (v->legend.pinned != NoType && std::none_of(totals.begin(), totals.end(),
+        [v](const auto& t) { return t.group == v->legend.pinned && t.disk > 0; }))
+        v->legend.pinned = NoType;
+}
+
+// Index the displayed generation after publishing it, without delaying the first layout.
+// A hidden tab can wait until it is first shown. Existing indices survive navigation.
+static void EnsureTypes(ViewState* v)
+{
+    if (!TypeHintsEnabled() || v != CurrentView() || v->types || v->typeJob ||
+        v->filterJob || v->scanning || !v->tree->Valid(v->tree->root)) return;
+    auto job = std::make_unique<TreeJob>();
+    auto output = std::make_shared<ss::ui::TypeIndex>();
+    job->work = [tree = std::shared_ptr<const Tree>(v->tree),
+                 filter = std::shared_ptr<const Projection>(v->filtered), output](TreeJob& task)
+    {
+        if (!output->Build({*tree, filter.get()}, task.cancelled))
+            *output = {};
+    };
+    job->finish = [output](TreeJob& task)
+    {
+        for (auto& view : g_views)
+        {
+            if (view->typeJob != &task) continue;
+            view->typeJob = nullptr;
+            view->types = output;
+            CheckPinnedType(view.get());
+            RefreshLegend(view.get());
+            break;
+        }
+    };
+    v->typeJob = StartTreeJob(std::move(job));
+}
+
 static void ApplyEffectiveTheme()
 {
     InitTheme(EffectiveDarkMode());
@@ -534,6 +588,7 @@ static void ApplyEffectiveTheme()
 
 static void ShowConfigDlg(HWND owner)
 {
+    const bool previousHints = TypeHintsEnabled();
     const auto previousClasses = g_cfg.classes.items;
     const auto previousLanguage = g_cfg.language;
     bool prevShell = g_cfg.shellIntegration;
@@ -560,6 +615,11 @@ static void ShowConfigDlg(HWND owner)
         for (auto& vp : g_views)
         {
             if (!vp->hwnd) continue;
+            if (classesChanged || previousHints != TypeHintsEnabled())
+            {
+                vp->DropTypes();
+                vp->legend.pinned = NoType;
+            }
             if (!vp->scanning && vp->tree->Valid(vp->tree->root))
             {
                 if (classesChanged)
@@ -568,6 +628,7 @@ static void ShowConfigDlg(HWND owner)
                     if (vp->filterJob || FilterExpr::Parse(vp->filterText).Uses(FilterTerm::FileClass))
                         RebuildFilter(vp.get());
                 }
+                EnsureTypes(vp.get());
                 if (previousLanguage != g_cfg.language) FormatViewStatus(vp.get());
             }
             if (vp->editFilter) SendMessageW(vp->editFilter, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
@@ -757,6 +818,8 @@ static void NavigateFocus(ViewState* v, uint32_t newFocus)
     }
 
     v->focus = newFocus;
+    v->legend.Reset();
+    if (v->types) CheckPinnedType(v);
     v->selected = Node::kNone;
     v->hover = Node::kNone;
     v->crumbHoverIdx = -1;
@@ -779,7 +842,7 @@ static void NavigateFocus(ViewState* v, uint32_t newFocus)
     }
 }
 
-static ss::ui::TreemapStyle ViewTreemapStyle()
+static ss::ui::TreemapStyle ViewTreemapStyle(const ViewState* v)
 {
     ss::ui::TreemapStyle st;
     st.dark = g_pal.dark;
@@ -798,6 +861,8 @@ static ss::ui::TreemapStyle ViewTreemapStyle()
     st.dpi = g_dpi;
     st.showFileClassColors = (g_cfg.initialStyle == L"File Classes");
     st.classes = &g_cfg.classes.items;
+    st.types = v->types.get();
+    if (st.types) st.highlight = v->legend.Highlight();
     return st;
 }
 
@@ -1178,7 +1243,7 @@ static void DrawView(ViewState* v, HDC target, RECT rc, const RECT& paintRc)
     {
         const auto t = v->ActiveTree();
         ss::ui::DrawTreemapFrame(mem, v->hwnd, RECT{ 0, ViewCanvasTop(v), W, H },
-                                 t, v->boxes, ViewTreemapStyle(), ViewTreemapOverlay(v));
+                                 t, v->boxes, ViewTreemapStyle(v), ViewTreemapOverlay(v));
     }
 
     SetViewportOrgEx(mem, 0, 0, nullptr);
@@ -1209,6 +1274,7 @@ static void ReconcileLiveView(ViewState* v)
     if (!update.changed) return;
     if (v == CurrentView()) InvalidateRect(g_main, &g_rcStatus, FALSE);
     if (update.refilter) RebuildFilter(v);
+    else EnsureTypes(v);
     if (!update.layout) return;
     RelayoutView(v);
     InvalidateRect(v->hwnd, nullptr, FALSE);
@@ -1221,6 +1287,8 @@ static void StartScan(ViewState* v, const std::wstring& path, bool snapshot = fa
     using ss::i18n::T;
 
     v->RememberFocus();
+    v->DropTypes();
+    v->legend.pinned = NoType;
     v->incompleteDirectories = 0;
     v->mayHaveTags = false;
     StopLiveWatch(v);
@@ -1341,6 +1409,7 @@ static void FinishScan(ViewState* v)
             RebuildFilter(v);
             return;
         }
+        EnsureTypes(v);
     }
     else
     {
@@ -1362,6 +1431,7 @@ static void FinishScan(ViewState* v)
 
 static void RetireScanJob(ViewState* v)
 {
+    v->DropTypes();
     CancelFilter(v);
     if (!v->scanJob) return;
     v->scanJob->progress.RequestCancel();
@@ -1426,7 +1496,7 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 int top = ViewCanvasTop(v);
                 RECT area{ 0, top, rc.right, top + rc.bottom };
                 const auto tree = v->ActiveTree();
-                auto style = ViewTreemapStyle();
+                auto style = ViewTreemapStyle(v);
                 auto overlay = ViewTreemapOverlay(v);
                 present = g_treemapDirect2D
                     ? v->renderer.Draw(hwnd, dc, v->hwnd, area, tree, v->boxes, style, overlay)
@@ -1467,6 +1537,7 @@ static LRESULT CALLBACK FilterEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, L
             }
             if (wp == VK_ESCAPE && v)
             {
+                if (ClearHighlight(v)) return 0;
                 if (v->filterText.empty() && GetWindowTextLengthW(hwnd) == 0)
                 {
                     v->filterVisible = false;
@@ -2973,7 +3044,8 @@ static LRESULT CALLBACK ToolbarTipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     const wchar_t* key = g_toolTipId == CMD_CONFIG ? L"tb.config.tip" : nullptr;
     for (const auto& hit : g_toolHits)
         if (hit.id == g_toolTipId) key = hit.tipKey;
-    if (key) TextAt(dc, ss::i18n::T(key), r, g_pal.text, g_fontUI, DT_WORDBREAK | DT_NOPREFIX);
+    if (key || g_toolTipId == kLegendTip)
+        TextAt(dc, key ? ss::i18n::T(key) : g_legendTipText, r, g_pal.text, g_fontUI, DT_WORDBREAK | DT_NOPREFIX);
     EndPaint(hwnd, &ps);
     return 0;
 }
@@ -2987,7 +3059,20 @@ static void ShowToolbarTip(HWND owner)
     const HWND hovered = WindowFromPoint(cursor);
     RECT anchor{};
     const wchar_t* key = nullptr;
-    if (g_toolTipId == CMD_CONFIG && g_settingsButton)
+    if (g_toolTipId == kLegendTip)
+    {
+        const auto* v = CurrentView();
+        if (!v || !v->types || hovered != owner) return;
+        POINT local = cursor;
+        ScreenToClient(owner, &local);
+        if (v->legend.hover == NoType || v->legend.HitTest(local) != v->legend.hover) return;
+        for (const auto& hit : v->legend.hits)
+            if (hit.group == v->legend.hover) anchor = hit.rect;
+        MapWindowPoints(owner, nullptr, reinterpret_cast<POINT*>(&anchor), 2);
+        g_legendTipText = v->legend.Tip(v->FocusTypes(), v->ActiveTree().Disk(v->focus), g_cfg.classes);
+        if (g_legendTipText.empty()) return;
+    }
+    else if (g_toolTipId == CMD_CONFIG && g_settingsButton)
     {
         GetWindowRect(g_settingsButton, &anchor);
         if (hovered == g_settingsButton ||
@@ -3007,14 +3092,14 @@ static void ShowToolbarTip(HWND owner)
             break;
         }
     }
-    if (!key) return;
+    if (!key && g_toolTipId != kLegendTip) return;
     MONITORINFO monitor{ sizeof(monitor) };
     if (!GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &monitor)) return;
     HDC dc = GetDC(owner);
     if (!dc) return;
     HGDIOBJ previous = SelectObject(dc, g_fontUI);
     RECT text{ 0, 0, std::max(1L, std::min((LONG)S(315), monitor.rcWork.right - monitor.rcWork.left - S(20))), 0 };
-    DrawTextW(dc, ss::i18n::T(key), -1, &text, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    DrawTextW(dc, key ? ss::i18n::T(key) : g_legendTipText.c_str(), -1, &text, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
     SelectObject(dc, previous);
     ReleaseDC(owner, dc);
 
@@ -3027,7 +3112,7 @@ static void ShowToolbarTip(HWND owner)
     const int x = std::clamp<int>(anchor.left + (anchor.right - anchor.left - w) / 2, monitor.rcWork.left,
                                   std::max<int>(monitor.rcWork.left, monitor.rcWork.right - w));
     const int below = anchor.bottom + S(5);
-    const int y = below + h <= monitor.rcWork.bottom ? below : std::max<int>(monitor.rcWork.top, anchor.top - h - S(5));
+    const int y = g_toolTipId != kLegendTip && below + h <= monitor.rcWork.bottom ? below : std::max<int>(monitor.rcWork.top, anchor.top - h - S(5));
     SetWindowPos(g_toolbarTip, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_toolbarTip, nullptr, FALSE);
 }
@@ -3062,6 +3147,7 @@ static LRESULT CALLBACK SettingsButtonProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
         case WM_KEYDOWN:
             if (wp == VK_ESCAPE)
             {
+                if (ClearHighlight(CurrentView())) return 0;
                 const ViewState* view = g_showStart ? nullptr : CurrentView();
                 SetFocus(view ? view->hwnd : (g_start ? g_start : owner));
                 return 0;
@@ -3200,6 +3286,81 @@ static void DrawTabs(HDC dc)
     Frame(dc, RECT{ 0, g_rcTabs.bottom - 1, g_rcTabs.right, g_rcTabs.bottom }, g_pal.border);
 }
 
+static int LegendHit(POINT point)
+{
+    auto* v = CurrentView();
+    return v && v->types && PtInRect(&g_rcStatus, point) ? v->legend.HitTest(point) : NoType;
+}
+
+static void HoverLegend(int group)
+{
+    auto* v = CurrentView();
+    if (!v || v->legend.hover == group) return;
+    v->legend.Leave();
+    v->legend.hover = group;
+    if (group != NoType) ArmToolbarTip(g_main, kLegendTip);
+    else if (g_toolTipId == kLegendTip) HideToolbarTip(g_main);
+    RefreshLegend(v);
+}
+
+static bool ClearHighlight(ViewState* v)
+{
+    if (!v || (v->legend.pinned == NoType && v->legend.Highlight() == NoType)) return false;
+    v->legend.pinned = NoType;
+    v->legend.suppressPreview = true;
+    HideToolbarTip(g_main);
+    RefreshLegend(v);
+    return true;
+}
+
+static void ActivateLegend(ViewState* v, int group, bool filter)
+{
+    if (group == TypeLegend::More)
+    {
+        // The native menu runs a nested loop. Discard the choice on a view change.
+        const auto index = v->types;
+        const auto focus = v->focus;
+        group = v->legend.Choose(g_main, v->FocusTypes(), g_cfg.classes);
+        if (group == NoType || v != CurrentView() || v->types != index || v->focus != focus) return;
+    }
+    if (!filter)
+    {
+        SetFocus(v->hwnd);
+        if (v->legend.pinned == group) ClearHighlight(v);
+        else
+        {
+            v->legend.suppressPreview = false;
+            v->legend.pinned = group;
+            RefreshLegend(v);
+        }
+        return;
+    }
+    // Keep drafts and existing predicates intact. Only Enter/Apply commits a filter.
+    const auto term = ss::ui::TypeFilterTerm(group, g_cfg.classes);
+    if (term.empty()) { ShowStatusNotice(ss::i18n::T(L"type.ambiguous")); return; }
+    DoCommand(CMD_FOCUS_FILTER);
+    auto edit = v->editFilter;
+    const auto length = GetWindowTextLengthW(edit);
+    std::wstring draft(length + 1, L'\0');
+    draft.resize(GetWindowTextW(edit, draft.data(), length + 1));
+    const auto trimmed = Trim(draft);
+    for (const auto& predicate : FilterExpr::Parse(trimmed).terms)
+    {
+        if (predicate.target == FilterTerm::FileClass && !predicate.negate &&
+            (group < 0 ? predicate.unclassified :
+             _wcsicmp(predicate.className.c_str(), g_cfg.classes.items[group].name.c_str()) == 0))
+        {
+            ClearHighlight(v);
+            return;
+        }
+    }
+    const auto token = (trimmed.empty() || trimmed.back() == L';' ? L"" : L"; ") + term;
+    SendMessageW(edit, EM_SETSEL, length, length);
+    SendMessageW(edit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(token.c_str()));
+    SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+    ClearHighlight(v);
+}
+
 static void DrawStatus(HDC dc)
 {
     using ss::i18n::T;
@@ -3271,6 +3432,16 @@ static void DrawStatus(HDC dc)
     const int rightW = right.empty() ? 0 : std::min(maxRightW, MeasureStrW(dc, g_fontSmall, right) + S(2));
     const int rightEdge = g_rcStatus.right - S(12);
     const int leftEdge = rightEdge - rightW;
+    if (g_toolTipId == kLegendTip && (!v || !v->types || v->legend.hover == NoType))
+        HideToolbarTip(g_main);
+    if (v && v->types)
+    {
+        RECT space{ S(24) + MeasureStrW(dc, g_fontSmall, left), g_rcStatus.top, leftEdge - S(14), g_rcStatus.bottom };
+        v->legend.Draw(dc, space, {g_fontSmall, g_dpi, g_pal.text, g_pal.textDim, g_pal.hoverBg,
+                        g_pal.accentTint, g_pal.accent, g_pal.borderStrong}, g_cfg, v->FocusTypes());
+        if (v->legend.hover != NoType && std::none_of(v->legend.hits.begin(), v->legend.hits.end(),
+            [v](const auto& hit) { return hit.group == v->legend.hover; })) HoverLegend(NoType);
+    }
     g_statusLogLink.right = std::min<LONG>(g_statusLogLink.right, leftEdge - S(10));
     TextAt(dc, left, RECT{ S(10), g_rcStatus.top, std::max(S(10), leftEdge - (rightW ? S(10) : 0)), g_rcStatus.bottom },
            IsRectEmpty(&g_statusLogLink) ? g_pal.textDim : g_pal.accent, g_fontSmall,
@@ -4095,11 +4266,13 @@ static void ShowView(int index)
 {
     if (index < 0 && !g_showStart && !g_driveRefresh && GetTickCount64() - g_lastDriveRefresh >= 3000)
         QueueDriveRefresh(g_main, 0x03FFFFFFu, USER_TIMER_MINIMUM);
+    for (auto& view : g_views) view->legend.Reset();
     g_showStart = index < 0;
     if (g_start) ShowWindow(g_start, g_showStart ? SW_SHOW : SW_HIDE);
     for (int i = 0; i < (int)g_views.size(); ++i)
         if (g_views[i]->hwnd) ShowWindow(g_views[i]->hwnd, (!g_showStart && i == index) ? SW_SHOW : SW_HIDE);
     g_activeView = index;
+    if (auto* active = CurrentView()) EnsureTypes(active);
     LayoutMain(g_main);
     if (index >= 0 && index < (int)g_views.size() && g_views[index]->layoutRevision != g_layoutRevision)
     {
@@ -4160,6 +4333,7 @@ static void ClearFilter(ViewState* v)
     v->filterText.clear();
     CancelFilter(v);
     v->SetProjection(nullptr);
+    EnsureTypes(v);
     RelayoutView(v);
     RefreshMain();
 }
@@ -4178,6 +4352,7 @@ static void ApplyFilter(ViewState* v)
 static void PublishFilter(ViewState* v, std::shared_ptr<Projection> result)
 {
     v->SetProjection(std::move(result));
+    EnsureTypes(v);
     RelayoutView(v);
     RefreshMain();
 }
@@ -4186,6 +4361,7 @@ static void RebuildFilter(ViewState* v)
 {
     CancelFilter(v);
     auto fx = FilterExpr::Parse(v->filterText);
+    fx.useAssignedGroups = true;
     if (fx.empty())
     {
         PublishFilter(v, nullptr);
@@ -4462,6 +4638,12 @@ static void DoCommand(int cmd)
             break;
         case CMD_STYLE:
             g_cfg.initialStyle = (g_cfg.initialStyle == L"File Classes") ? L"Flat Colors" : L"File Classes";
+            for (auto& view : g_views)
+            {
+                view->DropTypes();
+                view->legend.pinned = NoType;
+                EnsureTypes(view.get());
+            }
             if (v) RelayoutView(v);
             RefreshMain();
             LogLine(std::wstring(ss::i18n::T(L"log.style")) + g_cfg.initialStyle);
@@ -4515,6 +4697,7 @@ static void DoCommand(int cmd)
 
 static bool HandleWorkspaceKey(UINT msg, WPARAM key, LPARAM state, bool editing)
 {
+    if (key == VK_ESCAPE && ClearHighlight(CurrentView())) return true;
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0 ||
         (msg == WM_SYSKEYDOWN && (state & (1L << 29)));
@@ -4571,7 +4754,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             HideToolbarTip(hwnd);
             break;
         case WM_ACTIVATEAPP:
-            if (!wp) HideToolbarTip(hwnd);
+            if (!wp) { HoverLegend(NoType); HideToolbarTip(hwnd); }
             break;
         case WM_SIZE:
             LayoutMain(hwnd);
@@ -4663,7 +4846,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 POINT point{};
                 GetCursorPos(&point);
                 ScreenToClient(hwnd, &point);
-                if (PtInRect(&g_statusLogLink, point) || PtInRect(&g_tabListButton, point))
+                if (PtInRect(&g_statusLogLink, point) || PtInRect(&g_tabListButton, point) || LegendHit(point) != NoType)
                 {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
                     return TRUE;
@@ -4719,6 +4902,12 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
             }
+            if (const int group = LegendHit(p); group != NoType)
+            {
+                CurrentView()->legend.pressed = group;
+                SetCapture(hwnd);
+                return 0;
+            }
             if (PtInRect(&g_statusLogLink, p))
             {
                 ShowLogWindow(hwnd);
@@ -4762,6 +4951,15 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_LBUTTONUP:
         {
             POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            if (auto* v = CurrentView(); v && v->legend.pressed != NoType)
+            {
+                const auto pressed = v->legend.pressed;
+                v->legend.pressed = NoType;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                if (LegendHit(p) == pressed) ActivateLegend(v, pressed, (wp & MK_CONTROL) != 0);
+                return 0;
+            }
+            if (GetCapture() == hwnd && !g_toolPressId && g_tabPressIdx < 0) ReleaseCapture();
             if (g_toolPressId != 0)
             {
                 int pressed = g_toolPressId;
@@ -4818,6 +5016,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         case WM_CAPTURECHANGED:
+            if (auto* v = CurrentView()) v->legend.pressed = NoType;
             if (g_toolPressId != 0 || g_tabPressIdx >= 0)
             {
                 g_toolPressId = 0;
@@ -4864,6 +5063,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 ArmToolbarTip(hwnd, nextHover);
                 InvalidateRect(hwnd, &g_rcToolbar, FALSE);
             }
+            HoverLegend(LegendHit(p));
             if (nextTabHover != g_tabHoverIdx || nextTabClose != g_tabHoverClose)
             {
                 g_tabHoverIdx = nextTabHover;
@@ -4874,6 +5074,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         case WM_MOUSELEAVE:
+            HoverLegend(NoType);
             g_mainTrackMouse = false;
             if (g_toolHoverId != CMD_CONFIG || !g_settingsButton)
             {

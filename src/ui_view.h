@@ -1,5 +1,6 @@
 #pragma once
 #include "ui_live.h"
+#include "ui_legend.h"
 #include "ui_treemap.h"
 
 namespace ss::ui {
@@ -92,6 +93,11 @@ struct ViewState
     std::shared_ptr<Tree> tree = std::make_shared<Tree>();
     std::shared_ptr<Projection> filtered;
     TreeJob* filterJob = nullptr;
+    TreeJob* typeJob = nullptr;
+    std::shared_ptr<const TypeIndex> types;
+    TypeLegend legend;
+    void DropTypes();
+    FolderTypes FocusTypes() const { return types ? types->Find(focus) : FolderTypes{}; }
     bool usingFiltered = false;
     bool isSnapshot = false;
     bool scanCancelled = false;

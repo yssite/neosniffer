@@ -83,11 +83,14 @@ function Build-Binary {
     New-Item -ItemType Directory -Force -Path $objDir | Out-Null
     $objs = @()
     $i = 0
-    $hotNames = @("core_scan", "core_tree", "core_filter", "core_export", "core_snapshot", "ui_treemap", "ui_treemap_layout")
+    $hotNames = @("core_scan", "core_tree", "core_filter", "core_export", "core_snapshot", "ui_treemap", "ui_treemap_layout", "ui_types")
     foreach ($s in $Sources) {
         if (-not (Test-Path $s)) { throw "missing source file: $s" }
         $baseName = [IO.Path]::GetFileNameWithoutExtension($s)
-        $optFlag = if ($hotNames -contains $baseName) { "-O2" } else { "-Os" }
+        # The infrequently opened dialogs account for a sizable part of the single-file GUI.
+        $optFlag = if ($hotNames -contains $baseName) { "-O2" }
+                   elseif ($baseName -in "ui_help", "ui_config") { "-Oz" }
+                   else { "-Os" }
         $obj = Join-Path $objDir ("{0:D3}_{1}.o" -f $i, $baseName)
         $i++
         & $clang @common $optFlag @ExtraFlags -I $srcDir -c $s -o $obj
@@ -126,6 +129,8 @@ $guiSources = $coreSources + $snapshotSources + @(
     (Join-Path $srcDir "ui_treemap_layout.cpp"),
     (Join-Path $srcDir "ui_live.cpp"),
     (Join-Path $srcDir "ui_view.cpp"),
+    (Join-Path $srcDir "ui_types.cpp"),
+    (Join-Path $srcDir "ui_legend.cpp"),
     (Join-Path $srcDir "ui_drives.cpp"),
     (Join-Path $srcDir "ui_config.cpp"),
     (Join-Path $srcDir "ui_help.cpp"),
@@ -173,8 +178,14 @@ if ($Test) {
     $mftTestSrc = Join-Path $testDir "mfttest.cpp"
     if (-not (Test-Path $mftTestSrc)) { throw "missing test file: $mftTestSrc" }
     Write-Host "Building unit tests ($Target)..."
-    $testSources = $coreSources + $snapshotSources + @((Join-Path $srcDir "ui_treemap_layout.cpp"), $mftTestSrc)
-    $testExe = Build-Binary -Name "mfttest" -Subsystem "console" -Sources $testSources -Libs ($consoleLibs + "-luser32") -ExtraFlags @("-DSS_TEST_HOOKS")
+    $testSources = $coreSources + $snapshotSources + @(
+        (Join-Path $srcDir "ui_treemap_layout.cpp"),
+        (Join-Path $srcDir "ui_types.cpp"),
+        (Join-Path $srcDir "ui_legend.cpp"),
+        (Join-Path $srcDir "i18n.cpp"),
+        $mftTestSrc
+    )
+    $testExe = Build-Binary -Name "mfttest" -Subsystem "console" -Sources $testSources -Libs ($consoleLibs + "-luser32" + "-lgdi32") -ExtraFlags @("-DSS_TEST_HOOKS")
     if ($Target -eq "x64" -or $env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
         Write-Host "Running mfttest..."
         & $testExe
