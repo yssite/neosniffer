@@ -32,11 +32,13 @@ When `-Target arm64 -Test` is run on an x64 host, `out\arm64\mfttest.exe` is com
 
 ### 1. Core Unit & Regression Tests (`test/mfttest.cpp`)
 
-Run via `powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Test`. Compiles `src/core_scan.cpp`, `src/core_features.cpp`, and `test/mfttest.cpp` with `-DSS_TEST_HOOKS` and executes `out\mfttest.exe` without requiring administrator privileges.
+Run via `powershell -ExecutionPolicy Bypass -File build.ps1 -Target x64 -Test`. Compiles the shared core, snapshot modules, treemap layout and `test/mfttest.cpp` with `-DSS_TEST_HOOKS` and executes `out\mfttest.exe` without requiring administrator privileges.
 
 Coverage:
+- **Treemap accounting:** A sparse file with a large logical size and no allocation gets no area. Hit testing selects the allocated neighbor. An all-zero tree produces no tiles.
 - **Synthetic NTFS `$MFT` parsing:** regular file (`$STANDARD_INFORMATION`, `$FILE_NAME`, non-resident `$DATA`), directory, metadata (`$MFT`) and free record skipping, compressed file size handling, run-list decoding (including negative LCN deltas), cluster alignment, resident data, hard-link names versus DOS aliases, and separate named data streams.
 - **Tree accounting & filters:** volume totals excluding virtual `Free Space`, bare size/age expressions (`>1gb`, `>2weeks`), inherited parent tags (`:red`), compact and comma-separated negative attributes (`:attr:a+h-s`, `:attr:a,h,-s`), filtered node source-index mapping, and unmatched filters producing an empty projected root.
+- **Shared storage and live views:** page boundaries, append isolation, retained reader generations, direct and inherited tag changes, wildcard suffixes, cancellation and independent allocation transfer across three hard-link names. Refiltering must exclude descendants of pruned directories.
 - **Export templates:** conditional evaluation in built-in `Simple file list`, `File report`, and `First level` templates.
 - **Snapshot round-trip and malformed input:** Uncompressed `SSX1`, multi-block compressed `SSZ1`, and `.du` round-trips. Fixed legacy `.sns`, `SSX1`, and `.du` wire fixtures, and rejection of truncated records and blocks.
 - **Atomic configuration save:** atomic replacement, locked-file failure reporting without corrupting the previous file, and rejection of incomplete XML.
@@ -76,7 +78,7 @@ Coverage:
 - `initialize` handshake preserving surrogate-pair Unicode request IDs and `notifications/initialized`.
 - `tools/list` returning 11 tools on a single JSON-RPC line.
 - Error recovery: malformed JSON (`-32700`), oversized >4 MiB line (`Request too large`), and unknown method (`-32601`) without breaking subsequent requests.
-- `scan` on a Unicode path, cache hit on `tree` after filesystem mutation, cache refresh on explicit `scan`, and read-only enforcement on `export_report` rejecting the `output` parameter without creating files.
+- `scan` on a Unicode path, cache hit on `tree` after filesystem mutation, global top match selection across 32 files, scan diagnostics, cache refresh on explicit `scan`, and read-only enforcement on `export_report` rejecting the `output` parameter without creating files.
 
 ## Continuous Integration
 
@@ -95,7 +97,7 @@ Note: CI currently runs x64 build + `mfttest.exe`. ARM64 cross-compilation, `tes
 - **UI responsiveness:** Verify non-blocking scan stop, tab close, and large-snapshot loading keep message dispatch responsive (< 500 ms probe in `-Lifecycle`). When testing snapshot saves, switch tabs during a large write, then reopen the completed file and confirm it contains the unfiltered tree.
 - **Safe test data:** Always test scans, exports, and snapshots on isolated temporary fixtures — never run destructive operations against real user directories.
 
-Run `.\test\cli_smoke.ps1` after building x64 to check redirected English help, UTF-8 logs, filtered export with Unicode filenames, queued snapshot export, and failure exit codes. Run `.\NeoSniffer.exe help | Out-Host` in PowerShell or `NeoSniffer.exe help | more` in Command Prompt, and confirm the next prompt appears below the completed help text.
+Run `.\test\cli_smoke.ps1 -IncludeGui` after building x64 to check redirected English help, UTF-8 logs, filtered export with Unicode filenames, queued snapshot export, zero-match replacement, and failure exit codes. The optional `-IncludeGui` switch exercises the hidden GUI autoclose path with both a prior report and a locked destination. Run `.\NeoSniffer.exe help | Out-Host` in PowerShell or `NeoSniffer.exe help | more` in Command Prompt, and confirm the next prompt appears below the completed help text.
 
 ## Manual Verification Matrix (Not Covered by Automated Tests)
 
@@ -113,7 +115,7 @@ Explicitly report when changes affect these areas and real-hardware checks could
 
 ### Windows on Arm and CrossOver
 
-- **Windows on Arm VM:** The maintainer reported that the v1.4.0 ARM64 build ran successfully in a Windows on Arm VM on a Mac. The report did not identify the Windows build or break down the test cases. v1.4.1 requires its own native runtime check on Windows on Arm.
+- **Windows on Arm VM:** The maintainer reported that the v1.4.0 ARM64 build ran successfully in a Windows on Arm VM on a Mac. The report did not identify the Windows build or break down the test cases. v1.4.2 requires its own native runtime check on Windows on Arm.
 - **CrossOver/Wine on macOS (experimental):** The app launched and the high-DPI interface rendered. Icon glyphs were missing with the installed fonts, scans were slower, and some directories could not be scanned. The renderer was not confirmed.
 
 ### Legacy Windows VM Checklist

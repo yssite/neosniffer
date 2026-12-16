@@ -10,7 +10,15 @@ NeoSniffer/
 │   ├── main.cpp                # Win32 window shell, tabs, toolbar, menus, CLI, shell integration, About/Log/Help
 │   ├── core.h                  # Shared node tree, scanner, filter, export, snapshot, config types
 │   ├── core_scan.cpp           # Parallel FindFirstFileExW + direct NTFS $MFT reader
-│   ├── core_features.cpp       # Config XML, filter DSL, export templates, snapshots (.ssx/.sns/.du)
+│   ├── core_tree.cpp           # Allocation accounting and pruning
+│   ├── core_filter.cpp         # Filter DSL and projection
+│   ├── core_config.cpp         # Portable XML and defaults
+│   ├── core_export.cpp         # Export templates
+│   ├── core_output.cpp         # Atomic UTF-8 output
+│   ├── core_snapshot.cpp       # Snapshot formats (.ssx/.sns/.du)
+│   ├── ui_view.cpp             # Per-tab state and projection changes
+│   ├── ui_drives.cpp           # Drive discovery
+│   ├── ui_treemap_layout.cpp   # Layout and hit testing
 │   ├── ui_treemap.h/.cpp       # Treemap layout, Direct2D/DirectWrite + GDI fallback, zoom animation, tooltips
 │   ├── ui_live.h/.cpp          # Live directory notification and verification worker for GUI scans
 │   ├── ui_config.h/.cpp        # Custom Settings dialog (pure GDI + msimg32, zero GDI+) and shell integration interface

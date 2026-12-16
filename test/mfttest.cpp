@@ -3,6 +3,7 @@
 // that name / parent reference / sizes / attributes / data-run decoding are correct.
 // This verifies the algorithm without needing administrator rights or a raw volume read.
 #include "../src/core.h"
+#include "../src/ui_treemap.h"
 #include <winioctl.h>
 #include <cstdio>
 #include <cstring>
@@ -98,9 +99,9 @@ static void CheckSnapshotFixtures(const std::wstring& prefix)
         constexpr int fileCount = 8000;
         for (int i = 0; i < fileCount; ++i) {
             auto child = source.AddNode(source.root, L"repeated-filename-\u6587-" + std::to_wstring(i), ss::Kind::File);
-            source.nodes[child].disk = 4096;
-            source.nodes[child].size = 130;
-            source.nodes[child].modified.dwLowDateTime = 42;
+            source.nodes.edit(child).disk = 4096;
+            source.nodes.edit(child).size = 130;
+            source.nodes.edit(child).modified.dwLowDateTime = 42;
         }
         source.Aggregate();
         const auto path = prefix + L"compressed.ssx";
@@ -264,15 +265,19 @@ static void CheckNtfsAccounting(const std::wstring& directory)
                   tree.nodes[first].disk + tree.nodes[second].disk == 3 * bytes &&
                   tree.nodes[tree.root].disk == 3 * bytes,
                   "both non-resident named streams are counted once and the resident stream adds no clusters");
-            ss::Tree projection;
+            const auto ads = ss::FilterExpr::Parse(L":attr:ads");
+            Check(ads.Matches(tree, first, {}) && ads.Matches(tree, second, {}) &&
+                  !ads.Matches(tree, tree.FindChild(tree.root, L"tiny.txt"), {}),
+                  "ADS filtering finds both hard-link names and excludes plain files");
+            ss::Projection index;
             Check(ss::ProjectFilter(tree, tree.root, ss::FilterExpr::Parse(L"alias.bin"),
-                      ss::FileClasses::Default(), projection) && projection.nodes[projection.root].disk == 3 * bytes,
+                      ss::FileClasses::Default(), index) && ss::TreeView(tree, &index).Disk(0) == 3 * bytes,
                   "filtering to one hard link retains its allocation");
             if (tree.Valid(first) && tree.Valid(second))
             {
                 const bool firstOwnsAllocation = tree.nodes[first].disk > 0;
-                tree.Prune({firstOwnsAllocation ? L"payload.bin" : L"secondary\\alias.bin"});
-                Check(tree.nodes[firstOwnsAllocation ? second : first].disk == 3 * bytes,
+                auto removal = tree.Prune({firstOwnsAllocation ? L"payload.bin" : L"secondary\\alias.bin"});
+                Check(removal.chargedLinkRemoved && tree.nodes[firstOwnsAllocation ? second : first].disk == 3 * bytes,
                       "pruning the charged hard link transfers its allocation to a surviving path");
             }
             Check(ss::ScanPath(sub, opt, tree, nullptr, nullptr) && tree.nodes[tree.root].disk == 3 * bytes,
@@ -460,6 +465,7 @@ int wmain()
         b.AddNonResidentData(2 * kCluster, 2 * kCluster, 0, 0, {0x11, 2, 0x30, 0}, 5, L"two");
         W32(&b.buf[b.m_end], 0xFFFFFFFF);
         Finalize(b, 0x0001, 0x30, 0x03);
+        unsigned streamAttrs = 0;
         auto noAds = b.buf;
         long long size = 0, disk = 0;
         size_t names = 0;
@@ -467,7 +473,8 @@ int wmain()
                   &size, &disk, nullptr, nullptr, false, &names) && size == 3 && disk == 0 && names == 2,
               "MFT preserves both real names, omits the DOS alias and charges zero clusters for resident data");
         Check(ss::test::MftParseRecordForTest(b.buf.data(), kRecSize, kCluster, nullptr, 0, nullptr,
-                  &size, &disk, nullptr, nullptr, true) && size == 3 && disk == 3 * kCluster,
+                  &size, &disk, nullptr, &streamAttrs, true) && size == 3 && disk == 3 * kCluster &&
+                  (streamAttrs & ss::kHasNamedStream),
               "MFT sums the separate allocated sizes of named streams when enabled");
     }
 
@@ -597,7 +604,7 @@ int wmain()
     // Live removal preserves surviving identities and independently accounts
     // for the visible projection and unfiltered tree.
     {
-        ss::Tree tree, projection;
+        ss::Tree tree;
         const auto root = tree.root = tree.AddNode(ss::Node::kNone, L"X:\\", ss::Kind::Drive);
         const auto docs = tree.AddNode(root, L"Docs", ss::Kind::Folder);
         const auto gone = tree.AddNode(docs, L"gone.txt", ss::Kind::File);
@@ -605,27 +612,28 @@ int wmain()
         const auto bin = tree.AddNode(root, L"keep.bin", ss::Kind::File);
         const auto empty = tree.AddNode(root, L"Empty", ss::Kind::Folder);
         const auto freeNode = tree.AddNode(root, L"Free Space", ss::Kind::FreeSpace);
-        tree.nodes[gone].disk = 4096;
-        tree.nodes[locked].disk = 8192;
-        tree.nodes[locked].tag = 2;
-        tree.nodes[bin].disk = 16384;
-        tree.nodes[freeNode].disk = 65536;
+        tree.nodes.edit(gone).disk = 4096;
+        tree.nodes.edit(locked).disk = 8192;
+        tree.nodes.edit(locked).tag = 2;
+        tree.nodes.edit(bin).disk = 16384;
+        tree.nodes.edit(freeNode).disk = 65536;
         tree.Aggregate();
-        std::vector<uint32_t> sources;
-        ss::ProjectFilter(tree, root, ss::FilterExpr::Parse(L"*.txt"), {}, projection, &sources);
+        ss::Projection index;
+        ss::ProjectFilter(tree, root, ss::FilterExpr::Parse(L"*.txt"), {}, index);
+        const ss::TreeView projection(tree, &index);
         const auto projectedDocs = projection.FindChild(projection.root, L"Docs");
         const auto projectedLocked = projection.FindChild(projectedDocs, L"locked.txt");
         const std::vector<std::wstring> partial{L"Docs\\gone.txt", L"Docs\\gone.txt", L"never existed"};
+        index.Prune(tree, partial);
         const auto removed = tree.Prune(partial);
-        projection.Prune(partial, true);
         Check(removed.files == 1 && !removed.folders && !tree.Attached(gone) && tree.Attached(locked) &&
-              tree.nodes[locked].tag == 2 && sources[projectedLocked] == locked,
+              tree.nodes[locked].tag == 2 && projection.nodes.Source(projectedLocked) == locked,
               "partial removal leaves other entries, tags, and projected identities intact");
         Check(tree.nodes[root].disk == 24576 && projection.nodes[projection.root].disk == 8192 &&
               tree.nodes[freeNode].disk == 65536,
               "raw and filtered usage update without counting virtual free space");
 
-        const auto filteredLast = projection.Prune({L"Docs\\locked.txt"}, true);
+        const auto filteredLast = index.Prune(tree, {L"Docs\\locked.txt"});
         const auto realLast = tree.Prune({L"Docs\\locked.txt"});
         Check(filteredLast.files == 1 && filteredLast.folders == 1 &&
               !projection.Attached(projectedDocs) && projection.nodes[projection.root].firstChild == ss::Node::kNone &&
@@ -637,28 +645,122 @@ int wmain()
               "overlapping parent and child removals update the tree only once");
     }
 
+    // The filtered owner can differ from the scan owner. Retained readers
+    // must see both old assignments while a deletion and tag edit take place.
+    {
+        ss::Tree tree;
+        const auto root = tree.root = tree.AddNode(ss::Node::kNone, L"X:\\", ss::Kind::Drive);
+        const auto a = tree.AddNode(root, L"a.bin", ss::Kind::File);
+        const auto dir = tree.AddNode(root, L"b", ss::Kind::Folder);
+        const auto b = tree.AddNode(dir, L"alias.txt", ss::Kind::File);
+        const auto c = tree.AddNode(root, L"c.txt", ss::Kind::File);
+        tree.nodes.edit(dir).tag = 1;
+        for (const auto i : {a, b, c})
+        {
+            tree.nodes.edit(i).size = 2020;
+            tree.RegisterLink(i, {a, 4096});
+        }
+        tree.Aggregate();
+        ss::Projection index;
+        const auto filter = ss::FilterExpr::Parse(L"*.txt");
+        const bool ok = ss::ProjectFilter(tree, root, filter, {}, index);
+        ss::TreeView view(tree, &index);
+        const auto folder = view.FindChild(view.root, L"b");
+        const auto alias = view.FindChild(folder, L"alias.txt");
+        const auto last = view.FindChild(view.root, L"c.txt");
+        Check(ok && view.Valid(alias) && view.Valid(last) && view.Disk(alias) == 4096 && view.Disk(last) == 0 &&
+              view.nodes[view.root].size == 4040 && tree.nodes[a].disk == 4096 &&
+              view.NameView(alias).data() == tree.NameView(b).data(),
+              "filtered aliases share names and charge the first visible path exactly once");
+        const ss::Tree saved = tree;
+        const ss::Projection savedIndex = index;
+        const ss::TreeView old(saved, &savedIndex);
+        tree.nodes.edit(dir).tag = 2;
+        const auto tag = ss::FilterExpr::Parse(L":red");
+        Check(tag.Matches(saved, b, {}) && !tag.Matches(tree, b, {}) && view.nodes[folder].tag == 2 &&
+              old.nodes[folder].tag == 1, "tag inheritance changes only in the edited generation");
+        const auto removed = index.Prune(tree, {L"b"});
+        tree.Prune({L"b"});
+        Check(removed.chargedLinkRemoved && !view.Attached(alias) && view.Disk(last) == 4096 &&
+              view.Disk(view.root) == 4096 && tree.nodes[a].disk == 4096 && tree.nodes[c].disk == 0 &&
+              old.Disk(alias) == 4096 && old.Disk(last) == 0 && old.Attached(alias),
+              "removing a filtered owner transfers its charge independently of raw and background views");
+        tree.Prune({L"a.bin"});
+        Check(tree.nodes[c].disk == 4096 && tree.nodes[root].disk == 4096 && view.Disk(last) == 4096 &&
+              tree.files == 1 && tree.folders == 1 && index.files == 1 && index.folders == 1,
+              "raw owner removal, counts and projected allocation remain consistent");
+        ss::Projection fresh;
+        Check(ss::ProjectFilter(tree, root, filter, {}, fresh) && fresh.rows.size() == 2 &&
+              ss::TreeView(tree, &fresh).Disk(0) == 4096, "detached descendants never reappear on refilter");
+        const std::atomic<bool> cancel{true};
+        Check(!ss::ProjectFilter(tree, root, filter, {}, fresh, &cancel), "cancelled filter is not published");
+        Check(ss::WildcardMatch(L"long.Mixed.TXT", L"*.t?t") && ss::WildcardMatch(L"a.bb.cc", L"*.*.c?") &&
+              !ss::WildcardMatch(L"a", L"*??") && ss::WildcardMatch(L"", L"*"), "fixed and variable wildcard suffixes");
+    }
+
+    {
+        ss::Tree tree;
+        tree.root = tree.AddNode(ss::Node::kNone, L"X:\\", ss::Kind::Drive);
+        const std::wstring name(202, L'\u754c');
+        for (int i = 0; i < 3100; ++i) tree.AddNode(tree.root, name, ss::Kind::File);
+        const ss::Tree held = tree;
+        tree.nodes.edit(2048).tag = 3;
+        const auto next = tree.AddNode(tree.root, L"Free Space", ss::Kind::FreeSpace);
+        Check(tree.Name(325) == name && tree.Name(3100) == name && tree.Name(next) == L"Free Space" &&
+              held.nodes[2048].tag == 0 && &held.nodes[2048] != &tree.nodes[2048] &&
+              &held.nodes[1024] == &tree.nodes[1024] && held.NameView(3100).data() == tree.NameView(3100).data() &&
+              !held.Valid(next), "page boundaries and appends preserve shared names and untouched node pages");
+    }
+
+    // Logical bytes must not displace allocated bytes, even for a huge sparse file.
+    {
+        ss::Tree tree;
+        tree.root = tree.AddNode(ss::Node::kNone, L"X:\\", ss::Kind::Drive);
+        auto sparse = tree.AddNode(tree.root, L"virtual.bin", ss::Kind::File);
+        auto real = tree.AddNode(tree.root, L"real.bin", ss::Kind::File);
+        tree.nodes.edit(sparse).size = 1LL << 30;
+        tree.nodes.edit(real).size = tree.nodes.edit(real).disk = 4 << 20;
+        tree.Aggregate();
+        std::vector<ss::ui::TreemapBox> boxes;
+        ss::ui::LayoutTreemap(tree, tree.root, 0, 0, 800, 400, {}, boxes);
+        Check(boxes.size() == 1 && boxes.front().node == real &&
+              ss::ui::HitTestTreemap(boxes, {799, 399}) == real,
+              "layout and hit test give all space to the allocated file");
+        auto logical = ss::FilterExpr::Parse(L"s>1mb");
+        auto disk = ss::FilterExpr::Parse(L"|<1mb");
+        Check(logical.Matches(tree, sparse, {}) && !logical.Uses(ss::FilterTerm::Size) &&
+              !disk.Matches(tree, sparse, {}) && disk.Uses(ss::FilterTerm::Size),
+              "only allocation filters depend on hard-link owner changes");
+        tree.nodes.edit(real).disk = 0;
+        tree.Aggregate();
+        ss::ui::LayoutTreemap(tree, tree.root, 0, 0, 800, 400, {}, boxes);
+        Check(boxes.empty(), "all-zero allocations do not create phantom tiles");
+    }
+
     // Folder totals and filters share the same tree model as the UI and MCP.
     {
-        ss::Tree tree, projected;
+        ss::Tree tree;
         ss::FileClasses classes;
         tree.root = tree.AddNode(ss::Node::kNone, L"X:\\", ss::Kind::Drive);
         auto folder = tree.AddNode(tree.root, L"Tagged", ss::Kind::Folder);
-        tree.nodes[folder].tag = 1;
+        tree.nodes.edit(folder).tag = 1;
         auto file = tree.AddNode(folder, L"disk.iso", ss::Kind::File);
-        tree.nodes[file].size = tree.nodes[file].disk = 2LL * 1024 * 1024 * 1024;
-        tree.nodes[file].modified = FILETIME{0x34130000, 0x01d4f511};
-        tree.nodes[file].attrs = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN;
+        tree.nodes.edit(file).size = tree.nodes.edit(file).disk = 2LL * 1024 * 1024 * 1024;
+        tree.nodes.edit(file).modified = FILETIME{0x34130000, 0x01d4f511};
+        tree.nodes.edit(file).attrs = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN;
         auto freeSpace = tree.AddNode(tree.root, L"Free Space", ss::Kind::FreeSpace);
-        tree.nodes[freeSpace].disk = 1024;
+        tree.nodes.edit(freeSpace).disk = 1024;
         tree.AddNode(tree.root, L"Empty", ss::Kind::Folder);
         tree.Aggregate();
         Check(tree.nodes[tree.root].disk == tree.nodes[file].disk, "volume totals exclude virtual space");
         auto filter = ss::FilterExpr::Parse(L"*.iso;>1gb;>2weeks;:red;:attr:a+h-s");
         Check(filter.Matches(tree, file, classes), "bare size and age filters and inherited tags");
-        std::vector<uint32_t> sourceNodes;
-        Check(ss::ProjectFilter(tree, tree.root, filter, classes, projected, &sourceNodes) && projected.nodes.size() == 3,
+        ss::Projection index;
+        Check(ss::ProjectFilter(tree, tree.root, filter, classes, index) && index.rows.size() == 3,
               "filter retains only matching files and ancestor folders");
-        Check(sourceNodes == std::vector<uint32_t>{ tree.root, folder, file },
+        const ss::TreeView projected(tree, &index);
+        Check(index.rows.size() == 3 && projected.nodes.Source(0) == tree.root &&
+              projected.nodes.Source(1) == folder && projected.nodes.Source(2) == file,
               "filter maps retained nodes to their source after dropping folders and virtual nodes");
         auto config = ss::AppConfig::Default();
         for (const auto& item : config.exports)
@@ -679,15 +781,16 @@ int wmain()
                       report.find(L"disk.iso") == std::wstring::npos,
                       "first level export excludes deeper nodes");
         }
-        tree.nodes[file].attrs |= FILE_ATTRIBUTE_SYSTEM;
+        tree.nodes.edit(file).attrs |= FILE_ATTRIBUTE_SYSTEM;
         Check(!filter.Matches(tree, file, classes), "compact negative attribute excludes system files");
         Check(!ss::FilterExpr::Parse(L":attr:a,h,-s").Matches(tree, file, classes),
               "comma-separated negative attribute excludes system files");
 
         // Unmatched filter yields empty projected root (no silent fallback to unmatched files).
-        ss::Tree emptyProj;
+        ss::Projection emptyIndex;
         auto miss = ss::FilterExpr::Parse(L"*.does_not_exist");
-        bool projOk = ss::ProjectFilter(tree, tree.root, miss, classes, emptyProj);
+        bool projOk = ss::ProjectFilter(tree, tree.root, miss, classes, emptyIndex);
+        const ss::TreeView emptyProj(tree, &emptyIndex);
         Check(projOk && emptyProj.Valid(emptyProj.root) && emptyProj.nodes[emptyProj.root].firstChild == ss::Node::kNone,
               "unmatched filter produces root with zero children");
 

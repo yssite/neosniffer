@@ -7,10 +7,10 @@
 #include "ui_config.h"
 #include "ui_shell.h"
 #include "ui_help.h"
-#include "ui_live.h"
+#include "ui_view.h"
 #include "i18n.h"
 #include <windowsx.h>
-#include <winioctl.h>
+#include "ui_drives.h"
 #include <commctrl.h>
 #include <dbt.h>
 #include <dwmapi.h>
@@ -415,157 +415,12 @@ static void TextAt(HDC dc, const std::wstring& s, RECT r, COLORREF c, HFONT f, U
 }
 
 
-// ---------------------------------------------------------------- treemap layout (implemented in ui_treemap.cpp)
-struct ScanJob
-{
-    Tree tree;
-    ScanProgress progress;
-    std::wstring error;
-    std::wstring path;
-    ScanOptions opt{};
-    bool snapshot = false;
-    FileClasses classes;
-    bool usedMft = false;
-    unsigned classesRevision = 0;
-    std::atomic<bool> done{ false };
-    bool succeeded = false;
-    HANDLE thread = nullptr;
-
-    ~ScanJob()
-    {
-        if (thread)
-        {
-            progress.RequestCancel();
-            WaitForSingleObject(thread, INFINITE);
-            CloseHandle(thread);
-            thread = nullptr;
-        }
-    }
-
-    bool Ready() const { return done.load(std::memory_order_acquire); }
-
-    void Join()
-    {
-        if (thread)
-        {
-            WaitForSingleObject(thread, INFINITE);
-            CloseHandle(thread);
-            thread = nullptr;
-        }
-    }
-
-    static DWORD WINAPI WorkerProc(LPVOID param)
-    {
-        auto* job = static_cast<ScanJob*>(param);
-        bool ok = !job->progress.CancellationRequested() && (job->snapshot
-            ? LoadSnapshot(job->path, job->tree, job->error)
-            : ScanPath(job->path, job->opt, job->tree, &job->progress, &job->usedMft));
-        if (ok && !job->progress.CancellationRequested())
-        {
-            job->progress.SetStage(ScanProgress::Stage::PreparingResults);
-            job->tree.ApplyGroups(job->classes);
-        }
-        job->succeeded = ok;
-        job->done.store(true, std::memory_order_release);
-        return 0;
-    }
-};
-
-static constexpr UINT kTreeJobReady = WM_APP + 1;
-
-struct TreeJob
-{
-    HWND notify = nullptr;
-    HANDLE thread = nullptr;
-    std::atomic<bool> cancelled{false};
-    std::atomic<bool> ready{false};
-    std::function<void(TreeJob&)> work;
-    std::function<void(TreeJob&)> finish;
-
-    ~TreeJob()
-    {
-        if (thread)
-        {
-            WaitForSingleObject(thread, INFINITE);
-            CloseHandle(thread);
-        }
-    }
-
-    static DWORD WINAPI Run(void* param)
-    {
-        auto& job = *static_cast<TreeJob*>(param);
-        job.work(job);
-        job.ready.store(true, std::memory_order_release);
-        PostMessageW(job.notify, kTreeJobReady, 0, 0);
-        return 0;
-    }
-};
-
-struct CrumbHit
-{
-    uint32_t node = Node::kNone;
-    RECT rect{};
-    std::wstring text;
-    bool clickable = false;
-};
-
-struct ViewState
-{
-    HWND hwnd = nullptr;
-    HWND canvas = nullptr;
-    bool canvasTimer = false;
-    ss::ui::TreemapRenderer renderer;
-    HWND editFilter = nullptr;
-    std::wstring path;
-    std::wstring title;
-    std::wstring status;
-    Tree::Removed counts;
-    std::shared_ptr<Tree> tree = std::make_shared<Tree>();
-    std::shared_ptr<Tree> filtered = std::make_shared<Tree>();
-    TreeJob* filterJob = nullptr;
-    std::vector<uint32_t> filterSources;
-    bool usingFiltered = false;
-    bool isSnapshot = false;
-    bool scanCancelled = false;
-    bool scanFailed = false;
-    std::wstring scanError;
-    uint32_t focus = 0;
-    uint32_t selected = Node::kNone;
-    uint32_t hover = Node::kNone;
-    std::vector<uint32_t> back, forward;
-    std::vector<ss::ui::TreemapBox> boxes;
-    int mouseX = -1, mouseY = -1;
-    bool trackingMouse = false;
-    bool scanning = false;
-    bool usedMft = false;
-    std::unique_ptr<ScanJob> scanJob;
-    std::shared_ptr<ss::ui::DirectoryWatch> watch;
-    bool liveStale = false;
-    unsigned layoutRevision = 0;
-    std::wstring scanStats;
-    int mftPercent = -1;
-    double scanStartMs = 0.0;
-    double lastStatsUpdateMs = 0.0;
-    RECT rcProgressBar{};
-    RECT rcScanStats{};
-    int lastW = -1, lastH = -1;
-    bool filterVisible = false;
-    bool filterFocused = false;
-    std::wstring filterText;
-    RECT rcFilterLabel{};
-    RECT rcFilterEditBox{};
-    RECT rcFilterApply{};
-    RECT rcFilterClear{};
-    RECT rcFilterPillClear{};
-    int filterHoverBtn = 0;      // 1=apply, 2=clear, 3=pillClear
-    int filterPressBtn = 0;
-    std::vector<CrumbHit> crumbHits;
-    int crumbHoverIdx = -1;
-    RECT rcStateAction{};
-    bool stateActionHover = false;
-    bool stateActionPressed = false;
-
-};
+using ss::ui::ScanJob;
+using ss::ui::TreeJob;
+using ss::ui::ViewState;
+using ss::ui::EditTree;
+using ss::ui::FormatViewCounts;
+using ss::ui::kTreeJobReady;
 
 static std::vector<std::unique_ptr<ViewState>> g_views;
 static std::vector<std::unique_ptr<ScanJob>> g_closedJobs;
@@ -603,6 +458,8 @@ static int g_lastClientW = -1, g_lastClientH = -1;
 
 struct TabHit { int index; bool close; RECT rect; };
 static std::vector<TabHit> g_tabHits;
+static RECT g_tabListButton{}, g_statusLogLink{};
+static int g_firstTab = 1;
 
 struct ToolHit { int id; RECT rect; const wchar_t* tipKey; bool enabled; };
 static std::vector<ToolHit> g_toolHits;
@@ -615,7 +472,7 @@ static void ApplyFilter(ViewState* v);
 static void RebuildFilter(ViewState* v);
 static void ClearFilter(ViewState* v);
 static void RelayoutView(ViewState* v);
-static void UpdateViewStatus(ViewState* v);
+static ViewState* CurrentView();
 static void RefreshMain();
 static void LayoutMain(HWND hwnd);
 static void DoCommand(int cmd);
@@ -633,19 +490,6 @@ static void SyncShellIntegration(ss::ui::ShellIntegrationAction action);
 static void ApplyThemeToEditWindow(HWND hwnd, HWND edit);
 static void RefreshAuxWindows(bool updateText);
 static void ApplyEffectiveTheme();
-static Tree& EditTree(std::shared_ptr<Tree>& tree)
-{
-    if (tree.use_count() > 1) tree = std::make_shared<Tree>(*tree);
-    return *tree;
-}
-
-static void CancelFilter(ViewState* view)
-{
-    if (!view->filterJob) return;
-    view->filterJob->cancelled.store(true, std::memory_order_relaxed);
-    view->filterJob = nullptr;
-}
-
 static TreeJob* StartTreeJob(std::unique_ptr<TreeJob> job)
 {
     auto* pending = job.get();
@@ -669,6 +513,7 @@ static void FinishTreeJobs()
         if (it == g_treeJobs.end()) return;
         auto job = std::move(*it);
         g_treeJobs.erase(it);
+        job->work = {}; // Release reader snapshots before a completion opens a modal dialog.
         if (!job->cancelled.load(std::memory_order_relaxed)) job->finish(*job);
     }
 }
@@ -689,11 +534,15 @@ static void ApplyEffectiveTheme()
 
 static void ShowConfigDlg(HWND owner)
 {
+    const auto previousClasses = g_cfg.classes.items;
+    const auto previousLanguage = g_cfg.language;
     bool prevShell = g_cfg.shellIntegration;
     bool forceShellUnregister = false;
     if (ss::ui::ShowConfigDialog(owner, g_cfg, g_dpi, g_pal.dark, forceShellUnregister))
     {
-        ++g_classesRevision;
+        const bool classesChanged = previousClasses != g_cfg.classes.items;
+        if (classesChanged) ++g_classesRevision;
+        ++g_layoutRevision;
         // A stale copy of the configuration must not recreate removed Explorer verbs.
         const bool requestedShell = g_cfg.shellIntegration;
         if (prevShell && requestedShell && ss::ui::GetShellRegistration() != ss::ui::ShellRegistration::Current)
@@ -711,16 +560,18 @@ static void ShowConfigDlg(HWND owner)
         for (auto& vp : g_views)
         {
             if (!vp->hwnd) continue;
-            if (!vp->scanning)
+            if (!vp->scanning && vp->tree->Valid(vp->tree->root))
             {
-                if (vp->tree->Valid(vp->tree->root)) EditTree(vp->tree).ApplyGroups(g_cfg.classes);
-                if (vp->usingFiltered && vp->filtered->Valid(vp->filtered->root))
-                    EditTree(vp->filtered).ApplyGroups(g_cfg.classes);
-                if (vp->filterJob) RebuildFilter(vp.get());
-                UpdateViewStatus(vp.get());
+                if (classesChanged)
+                {
+                    EditTree(vp->tree).ApplyGroups(g_cfg.classes);
+                    if (vp->filterJob || FilterExpr::Parse(vp->filterText).Uses(FilterTerm::FileClass))
+                        RebuildFilter(vp.get());
+                }
+                if (previousLanguage != g_cfg.language) FormatViewStatus(vp.get());
             }
             if (vp->editFilter) SendMessageW(vp->editFilter, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
-            RelayoutView(vp.get());
+            if (vp.get() == CurrentView()) RelayoutView(vp.get());
             InvalidateRect(vp->hwnd, nullptr, TRUE);
         }
         ResetStartAdminHintState();
@@ -766,7 +617,6 @@ static ViewState* CurrentView()
     return g_views[g_activeView].get();
 }
 
-static Tree& ActiveTree(ViewState* v) { return *(v->usingFiltered ? v->filtered : v->tree); }
 
 static bool CanStopScan(const ViewState* v)
 {
@@ -869,7 +719,7 @@ static void RelayoutView(ViewState* v)
     double h = lay.bottom - lay.top;
     if (w > 0 && h > 0 && !v->scanning && !v->scanFailed && !v->scanCancelled)
     {
-        Tree& t = ActiveTree(v);
+        const auto t = v->ActiveTree();
         if (t.Valid(v->focus))
         {
             ss::ui::TreemapLayoutOptions opt;
@@ -893,7 +743,7 @@ static void RelayoutView(ViewState* v)
 static void NavigateFocus(ViewState* v, uint32_t newFocus)
 {
     if (!v || v->scanning) return;
-    Tree& t = ActiveTree(v);
+    const auto t = v->ActiveTree();
     if (!t.Attached(newFocus)) return;
 
     uint32_t oldFocus = v->focus;
@@ -956,7 +806,7 @@ static ss::ui::TreemapOverlay ViewTreemapOverlay(const ViewState* v)
     int64_t totalDisk = 0;
     if (v && !v->scanning)
     {
-        const Tree& t = *(v->usingFiltered ? v->filtered : v->tree);
+        const auto t = v->ActiveTree();
         if (t.Valid(v->focus)) totalDisk = t.nodes[v->focus].disk;
     }
     const bool allowHover = !v->filterFocused;
@@ -1108,7 +958,7 @@ static void DrawView(ViewState* v, HDC target, RECT rc, const RECT& paintRc)
 
     if (!v->scanning)
     {
-        Tree& t = ActiveTree(v);
+        const auto t = v->ActiveTree();
         // Right side: clear labeled disk/logical size of current focus
         if (t.Valid(v->focus))
         {
@@ -1128,7 +978,7 @@ static void DrawView(ViewState* v, HDC target, RECT rc, const RECT& paintRc)
         // Optional active filter pill when filter is active (gives clear visual cue even when bar is hidden)
         if (v->usingFiltered && !v->filterText.empty())
         {
-            std::wstring expr = v->filterText;
+            std::wstring expr = v->displayedFilter;
             if (expr.size() > 26) expr = expr.substr(0, 25) + L"…";
             std::wstring pillTxt = std::wstring(T(L"view.filter_active_prefix")) + expr;
             int pillTextW = MeasureStrW(mem, g_fontSmall, pillTxt);
@@ -1297,11 +1147,11 @@ static void DrawView(ViewState* v, HDC target, RECT rc, const RECT& paintRc)
                                    v->stateActionHover, v->stateActionPressed);
                 }
             }
-            else if (v->usingFiltered && !ActiveTree(v).Valid(v->focus))
+            else if (v->usingFiltered && v->counts.files == 0)
             {
                 TextAt(mem, T(L"view.no_match_title"), RECT{ bx, cy - S(58), bx + boxW, cy - S(28) },
                        g_pal.text, g_fontTitle, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                std::wstring expr = std::wstring(T(L"view.filter_active_prefix")) + v->filterText;
+                std::wstring expr = std::wstring(T(L"view.filter_active_prefix")) + v->displayedFilter;
                 int chipW = std::min(boxW, MeasureStrW(mem, g_fontMono, expr) + S(20));
                 RECT chipRc{ cx - chipW / 2, cy - S(22), cx + chipW / 2, cy + S(4) };
                 FillFrame(mem, chipRc, g_pal.panelAlt, g_pal.border, true);
@@ -1314,10 +1164,11 @@ static void DrawView(ViewState* v, HDC target, RECT rc, const RECT& paintRc)
             }
             else
             {
-                Tree& tree = ActiveTree(v);
-                const bool tooSmall = tree.Valid(v->focus) && tree.nodes[v->focus].firstChild != Node::kNone &&
-                                      tree.nodes[v->focus].disk > 0;
-                TextAt(mem, T(tooSmall ? L"view.tiles_too_small" : L"view.empty_folder"),
+                const auto tree = v->ActiveTree();
+                const auto folder = tree.Valid(v->focus) ? tree.nodes[v->focus] : Node{};
+                const wchar_t* message = folder.firstChild == Node::kNone ? L"view.empty_folder"
+                    : folder.disk == 0 ? L"view.zero_allocated" : L"view.tiles_too_small";
+                TextAt(mem, T(message),
                        RECT{ bx, cy - S(16), bx + boxW, cy + S(16) },
                        g_pal.textDim, g_fontBody, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
@@ -1325,7 +1176,7 @@ static void DrawView(ViewState* v, HDC target, RECT rc, const RECT& paintRc)
     }
     else if (!v->canvas)
     {
-        Tree& t = ActiveTree(v);
+        const auto t = v->ActiveTree();
         ss::ui::DrawTreemapFrame(mem, v->hwnd, RECT{ 0, ViewCanvasTop(v), W, H },
                                  t, v->boxes, ViewTreemapStyle(), ViewTreemapOverlay(v));
     }
@@ -1343,89 +1194,6 @@ static uint32_t HitTest(ViewState* v, int x, int y)
     return ss::ui::HitTestTreemap(current ? *current : v->boxes, POINT{ x, y });
 }
 
-static std::wstring FormatViewCounts(int64_t files, int64_t folders)
-{
-    using ss::i18n::T;
-    return FmtCount(files) + T(files == 1 ? L"view.status.file" : L"view.status.files") + L" · " +
-           FmtCount(folders) + T(folders == 1 ? L"view.status.dir" : L"view.status.dirs");
-}
-
-static void FormatViewStatus(ViewState* v)
-{
-    using ss::i18n::T;
-    Tree& t = ActiveTree(v);
-    if (!t.Valid(t.root))
-    {
-        if (v->usingFiltered && !v->filterText.empty())
-            v->status = std::wstring(T(L"status.filtered_prefix")) + FormatViewCounts(0, 0);
-        else
-            v->status = L"";
-        return;
-    }
-    std::wstring mode = v->isSnapshot ? T(L"view.mode.snap")
-                      : (v->usedMft ? T(L"view.mode.mft") : T(L"view.mode.enum"));
-    std::wstring prefix = (v->usingFiltered && !v->filterText.empty()) ? T(L"status.filtered_prefix") : L"";
-    v->status = prefix + FormatViewCounts(v->counts.files, v->counts.folders) + L" · " + mode;
-}
-
-static void UpdateViewStatus(ViewState* v)
-{
-    const Tree& t = ActiveTree(v);
-    v->counts = {};
-    for (uint32_t n = t.root; t.Valid(n); )
-    {
-        if (t.nodes[n].IsFile()) v->counts.files++;
-        else if (t.nodes[n].IsFolder()) v->counts.folders++;
-        if (t.Valid(t.nodes[n].firstChild)) {
-            n = t.nodes[n].firstChild;
-            continue;
-        }
-        while (n != t.root && !t.Valid(t.nodes[n].nextSibling))
-            n = t.nodes[n].parent;
-        if (n == t.root) break;
-        n = t.nodes[n].nextSibling;
-    }
-    FormatViewStatus(v);
-}
-
-static void StopLiveWatch(ViewState* v)
-{
-    if (!v->watch) return;
-    v->watch->Stop();
-    v->watch.reset();
-}
-
-static bool RefreshVolumeSpace(Tree& tree, const ss::ui::DirectoryChanges& changes)
-{
-    if (!changes.volumeTotal || !tree.Valid(tree.root)) return false;
-    bool changed = tree.volumeTotal != changes.volumeTotal || tree.volumeFree != changes.volumeFree;
-    tree.volumeTotal = changes.volumeTotal;
-    tree.volumeFree = changes.volumeFree;
-    const int64_t unknown = changes.volumeTotal - changes.volumeFree - tree.nodes[tree.root].disk;
-    uint32_t freeNode = Node::kNone;
-    uint32_t unknownNode = Node::kNone;
-    for (uint32_t i = tree.nodes[tree.root].firstChild; tree.Valid(i); i = tree.nodes[i].nextSibling)
-    {
-        if (tree.nodes[i].kind == (uint8_t)Kind::FreeSpace) freeNode = i;
-        else if (tree.nodes[i].kind == (uint8_t)Kind::Unknown) unknownNode = i;
-    }
-    if (!tree.Valid(freeNode))
-    {
-        freeNode = tree.AddNode(tree.root, L"Free Space", Kind::FreeSpace);
-        changed = true;
-    }
-    tree.nodes[freeNode].size = tree.nodes[freeNode].disk = changes.volumeFree;
-    if (unknown > 1024 * 1024 && !tree.Valid(unknownNode))
-        unknownNode = tree.AddNode(tree.root, L"Unknown (not yet scanned) Space", Kind::Unknown);
-    if (tree.Valid(unknownNode))
-    {
-        const int64_t bytes = unknown > 1024 * 1024 ? unknown : 0;
-        changed |= tree.nodes[unknownNode].disk != bytes;
-        tree.nodes[unknownNode].size = tree.nodes[unknownNode].disk = bytes;
-    }
-    return changed;
-}
-
 static void ReconcileLiveView(ViewState* v)
 {
     if (!v->watch || v->scanning || !v->tree->Valid(v->tree->root)) return;
@@ -1437,57 +1205,31 @@ static void ReconcileLiveView(ViewState* v)
     }
     if (changes.removed.empty()) return;
 
-    Tree& raw = EditTree(v->tree);
-    const auto removed = raw.Prune(changes.removed);
-    const bool volumeChanged = RefreshVolumeSpace(raw, changes);
-    if (!removed.files && !removed.folders && !volumeChanged) return;
+    const auto update = v->ApplyRemovals(changes);
+    if (!update.changed) return;
     if (v == CurrentView()) InvalidateRect(g_main, &g_rcStatus, FALSE);
-
-    if (v->filterJob) RebuildFilter(v);
-
-    // A filter matches files and their ancestors. Removing entries can only
-    // remove matches, so the projection can retain its existing node IDs.
-    const auto visibleRemoved = v->usingFiltered ? EditTree(v->filtered).Prune(changes.removed, true) : removed;
-    if (!visibleRemoved.files && !visibleRemoved.folders && (!volumeChanged || v->usingFiltered)) return;
-    v->counts.files -= visibleRemoved.files;
-    v->counts.folders -= visibleRemoved.folders;
-    Tree& active = ActiveTree(v);
-    if (v->usingFiltered && active.Valid(active.root) && active.nodes[active.root].firstChild == Node::kNone)
-    {
-        active.Clear();
-        v->filterSources.clear();
-        v->counts = {};
-    }
-    while (active.Valid(v->focus) && !active.Attached(v->focus))
-        v->focus = active.nodes[v->focus].parent;
-    if (!active.Valid(v->focus)) v->focus = active.root;
-    if (!active.Attached(v->selected)) v->selected = Node::kNone;
-    std::erase_if(v->back, [&](uint32_t i) { return !active.Attached(i); });
-    std::erase_if(v->forward, [&](uint32_t i) { return !active.Attached(i); });
-    v->hover = Node::kNone;
-    v->mouseX = -1;
-    v->crumbHits.clear();
-    v->crumbHoverIdx = -1;
-    FormatViewStatus(v);
+    if (update.refilter) RebuildFilter(v);
+    if (!update.layout) return;
     RelayoutView(v);
     InvalidateRect(v->hwnd, nullptr, FALSE);
 }
 
 // ---------------------------------------------------------------- scanning thread
-// The future publishes the whole result after background I/O and classification.
 static void StartScan(ViewState* v, const std::wstring& path, bool snapshot = false)
 {
     if (!v || v->scanning) return;
     using ss::i18n::T;
 
+    v->RememberFocus();
+    v->incompleteDirectories = 0;
+    v->mayHaveTags = false;
     StopLiveWatch(v);
     v->liveStale = false;
     v->path = path;
     LogLine(std::wstring(T(snapshot ? L"log.snap_start" : L"log.scan_start")) + path);
     CancelFilter(v);
     v->tree = std::make_shared<Tree>();
-    v->filtered = std::make_shared<Tree>();
-    v->filterSources.clear();
+    v->filtered.reset();
     v->usingFiltered = false;
     v->isSnapshot = snapshot;
     v->scanCancelled = false;
@@ -1588,14 +1330,15 @@ static void FinishScan(ViewState* v)
         v->tree = std::make_shared<Tree>(std::move(job->tree));
         v->usedMft = job->usedMft;
         if (job->classesRevision != g_classesRevision) v->tree->ApplyGroups(g_cfg.classes);
-        v->focus = v->tree->root;
+        v->incompleteDirectories = job->progress.incompleteDirectories;
+        v->RestoreFocus();
         v->title = v->tree->Path(v->tree->root);
         UpdateViewStatus(v);
         if (v->isSnapshot) LogLine(std::wstring(T(L"log.snap_loaded")) + v->path);
         else LogLine(std::wstring(T(L"log.scan_done")) + v->title + L"  (" + v->status + L")");
         if (!v->filterText.empty())
         {
-            ApplyFilter(v);
+            RebuildFilter(v);
             return;
         }
     }
@@ -1626,7 +1369,7 @@ static void RetireScanJob(ViewState* v)
     v->scanning = false;
 }
 
-static void DrawCanvasGdi(HDC dc, ViewState* v, const RECT& area, const Tree& tree,
+static void DrawCanvasGdi(HDC dc, ViewState* v, const RECT& area, const TreeView& tree,
                           const ss::ui::TreemapStyle& style, const ss::ui::TreemapOverlay& overlay)
 {
     int width = area.right;
@@ -1682,7 +1425,7 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     v->hover = HitTest(v, v->mouseX, v->mouseY);
                 int top = ViewCanvasTop(v);
                 RECT area{ 0, top, rc.right, top + rc.bottom };
-                const Tree& tree = ActiveTree(v);
+                const auto tree = v->ActiveTree();
                 auto style = ViewTreemapStyle();
                 auto overlay = ViewTreemapOverlay(v);
                 present = g_treemapDirect2D
@@ -1987,7 +1730,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             {
                 if (c.clickable && PtInRect(&c.rect, pt))
                 {
-                    Tree& t = ActiveTree(v);
+                    const auto t = v->ActiveTree();
                     if (t.Valid(c.node) && c.node != v->focus)
                     {
                         v->back.push_back(v->focus);
@@ -2061,7 +1804,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             if (y < ViewCanvasTop(v)) return 0;
             uint32_t hit = HitTest(v, x, y);
-            Tree& t = ActiveTree(v);
+            const auto t = v->ActiveTree();
             if (!t.Valid(hit)) return 0;
             if (t.nodes[hit].IsFolder())
             {
@@ -2085,7 +1828,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             if (!v || v->scanning) return 0;
             POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            Tree& t = ActiveTree(v);
+            const auto t = v->ActiveTree();
             if (pt.y < ViewCanvasTop(v))
             {
                 if (v->isSnapshot) return 0;
@@ -2212,111 +1955,18 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 // ---------------------------------------------------------------- start page
-struct DriveRow
-{
-    std::wstring root, label, fs, freeTotal;
-    int64_t totalBytes = 0;
-    int64_t freeBytes = 0;
-    int64_t usedBytes = 0;
-    bool ready = false;
-    bool usb = false;
-    bool remote = false;
-    RECT rect{};
-};
-
+using ss::ui::DriveRefresh;
+using ss::ui::DriveRow;
 static std::vector<DriveRow> g_driveRows;
 static int g_startHover = -1;
 static int g_startSelected = 0;
 static int g_startScrollY = 0;
 static int g_startContentH = 0;
 
-static bool IsUsbDrive(const wchar_t* root)
-{
-    // Query the storage bus even for removable media to distinguish USB from SD.
-    wchar_t path[] = L"\\\\.\\X:";
-    path[4] = root[0];
-    HANDLE device = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                OPEN_EXISTING, 0, nullptr);
-    if (device == INVALID_HANDLE_VALUE) return false;
-    STORAGE_PROPERTY_QUERY query{ StorageDeviceProperty, PropertyStandardQuery, {} };
-    alignas(STORAGE_DEVICE_DESCRIPTOR) BYTE descriptor[1024]{};
-    DWORD returned = 0;
-    const bool ok = DeviceIoControl(device, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
-                                    descriptor, sizeof(descriptor), &returned, nullptr) != FALSE;
-    CloseHandle(device);
-    STORAGE_BUS_TYPE bus{};
-    const auto offset = offsetof(STORAGE_DEVICE_DESCRIPTOR, BusType);
-    if (!ok || returned < offset + sizeof(bus)) return false;
-    memcpy(&bus, descriptor + offset, sizeof(bus));
-    return bus == BusTypeUsb;
-}
-
-static std::vector<DriveRow> ReadDriveRows(const std::vector<DriveRow>& previous, DWORD refreshMask)
-{
-    const DWORD mask = GetLogicalDrives();
-    if (!mask) return previous;
-    std::vector<DriveRow> rows;
-    for (int i = 0; i < 26; ++i)
-    {
-        if (!(mask & (1u << i))) continue;
-        wchar_t root[4] = { (wchar_t)(L'A' + i), L':', L'\\', 0 };
-        if (!(refreshMask & (1u << i)))
-        {
-            const auto cached = std::find_if(previous.begin(), previous.end(),
-                [&](const DriveRow& row) { return row.root == root; });
-            if (cached != previous.end())
-            {
-                rows.push_back(*cached);
-                continue;
-            }
-        }
-        UINT type = GetDriveTypeW(root);
-        if (type == DRIVE_NO_ROOT_DIR || type == DRIVE_UNKNOWN) continue;
-        wchar_t label[MAX_PATH] = {}, fs[MAX_PATH] = {};
-        GetVolumeInformationW(root, label, MAX_PATH, nullptr, nullptr, nullptr, fs, MAX_PATH);
-        ULARGE_INTEGER avail{}, total{}, freeAll{};
-        BOOL gotSpace = GetDiskFreeSpaceExW(root, &avail, &total, &freeAll);
-        DriveRow r;
-        r.root = root;
-        r.label = label;
-        r.fs = fs;
-        r.remote = type == DRIVE_REMOTE;
-        r.usb = (type == DRIVE_FIXED || type == DRIVE_REMOVABLE) && IsUsbDrive(root);
-        if (gotSpace && total.QuadPart > 0)
-        {
-            r.ready = true;
-            r.totalBytes = (int64_t)total.QuadPart;
-            r.freeBytes = (int64_t)freeAll.QuadPart;
-            r.usedBytes = std::max<int64_t>(0, r.totalBytes - r.freeBytes);
-            r.freeTotal = FmtSize(r.freeBytes) + L" / " + FmtSize(r.totalBytes);
-        }
-        rows.push_back(std::move(r));
-    }
-    return rows;
-}
-
 static constexpr UINT_PTR kDriveRefreshTimer = 11;
-struct DriveRefresh
-{
-    DWORD mask;
-    std::vector<DriveRow> rows;
-    std::atomic<bool> ready{false};
-
-    static void CALLBACK Run(PTP_CALLBACK_INSTANCE, void* context)
-    {
-        // The callback retains its own reference if the window closes during I/O.
-        std::unique_ptr<std::shared_ptr<DriveRefresh>> ref(static_cast<std::shared_ptr<DriveRefresh>*>(context));
-        auto& job = **ref;
-        DWORD previousMode = 0;
-        const BOOL modeChanged = SetThreadErrorMode(SEM_FAILCRITICALERRORS, &previousMode);
-        job.rows = ReadDriveRows(job.rows, job.mask);
-        if (modeChanged) SetThreadErrorMode(previousMode, nullptr);
-        job.ready.store(true, std::memory_order_release);
-    }
-};
-
 static std::shared_ptr<DriveRefresh> g_driveRefresh;
 static DWORD g_pendingDriveMask = 0;
+static ULONGLONG g_lastDriveRefresh = 0;
 
 static void QueueDriveRefresh(HWND hwnd, DWORD mask, UINT delay)
 {
@@ -2331,6 +1981,7 @@ static void UpdateDriveRows(HWND hwnd)
         if (!g_driveRefresh->ready.load(std::memory_order_acquire)) return;
         const wchar_t selected = g_startSelected >= 0 && g_startSelected < (int)g_driveRows.size()
             ? g_driveRows[g_startSelected].root.front() : 0;
+        if (g_driveRefresh->mask == 0x03FFFFFFu) g_lastDriveRefresh = GetTickCount64();
         g_driveRows = std::move(g_driveRefresh->rows);
         g_driveRefresh.reset();
         const auto row = std::find_if(g_driveRows.begin(), g_driveRows.end(),
@@ -2487,6 +2138,8 @@ static void StartBrowseForFolder(HWND owner)
     dlg->Release();
 }
 
+static int StartListTop() { return S(112); }
+
 static void DrawStart(HDC target, const RECT& rc)
 {
     using ss::i18n::T;
@@ -2502,7 +2155,7 @@ static void DrawStart(HDC target, const RECT& rc)
     HGDIOBJ oldBmp = SelectObject(dc, bmp);
 
     int rowH = S(34);
-    int totalH = S(82) + S(26) + (int)g_driveRows.size() * (rowH + 1) + S(14) + S(28) + S(20);
+    int totalH = StartListTop() + S(26) + (int)g_driveRows.size() * (rowH + 1) + S(20);
     const bool drawAdmin = !g_isElevated && !g_cfg.hideAdminHint && rc.right > S(272);
     int adminTextH = 0;
     if (drawAdmin)
@@ -2530,7 +2183,7 @@ static void DrawStart(HDC target, const RECT& rc)
            RECT{ S(20), S(44) - g_startScrollY, rightEdge, S(64) - g_startScrollY },
            g_pal.textDim, g_fontBody);
 
-    int listTop = S(76) - g_startScrollY;
+    int listTop = StartListTop() - g_startScrollY;
     RECT hdr{ S(20), listTop, rightEdge, listTop + S(26) };
     Fill(dc, hdr, g_pal.panelAlt);
     Frame(dc, RECT{ hdr.left, hdr.bottom - 1, hdr.right, hdr.bottom }, g_pal.border);
@@ -2615,12 +2268,12 @@ static void DrawStart(HDC target, const RECT& rc)
         y = r.bottom + 1;
     }
 
-    // Action buttons under the drive list: Browse Folder... + Open Snapshot...
+    // Keep both entry points above the volume list.
     const wchar_t* browseLabel = T(L"start.browse");
     const wchar_t* snapLabel   = T(L"start.open_snap");
     int browseW = std::max(S(112), MeasureStrW(dc, g_fontUI, browseLabel) + S(28));
     int snapW   = std::max(S(112), MeasureStrW(dc, g_fontUI, snapLabel) + S(28));
-    int btnTop = y + S(14);
+    int btnTop = S(72) - g_startScrollY;
     int btnH = S(28);
     g_browseRect   = RECT{ S(20), btnTop, S(20) + browseW, btnTop + btnH };
     g_openSnapRect = RECT{ g_browseRect.right + S(8), btnTop, g_browseRect.right + S(8) + snapW, btnTop + btnH };
@@ -2634,7 +2287,7 @@ static void DrawStart(HDC target, const RECT& rc)
     g_adminDismissRect = { 0, 0, 0, 0 };
     if (drawAdmin)
     {
-        int cardTop = g_browseRect.bottom + S(16);
+        int cardTop = y + S(16);
         int cardH = S(58) + adminTextH;
         RECT card{ S(20), cardTop, rightEdge, cardTop + cardH };
         if (card.right - card.left > S(220))
@@ -2913,15 +2566,15 @@ static LRESULT CALLBACK StartProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         case WM_KEYDOWN:
         {
-            if (wp == VK_UP && !g_driveRows.empty())
+            if ((wp == VK_UP || wp == VK_DOWN) && !g_driveRows.empty())
             {
-                g_startSelected = (g_startSelected <= 0) ? 0 : (g_startSelected - 1);
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            if (wp == VK_DOWN && !g_driveRows.empty())
-            {
-                g_startSelected = std::min((int)g_driveRows.size() - 1, g_startSelected + 1);
+                g_startSelected = std::clamp(g_startSelected + (wp == VK_UP ? -1 : 1), 0, (int)g_driveRows.size() - 1);
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                const int top = StartListTop() + S(26) + g_startSelected * (S(34) + 1);
+                const int height = std::max(S(34), (int)rc.bottom);
+                g_startScrollY = std::clamp(g_startScrollY, std::max(0, top + S(34) - height), top);
+                if (!g_startSelected) g_startScrollY = 0;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -3039,7 +2692,7 @@ static bool IsToolEnabled(int id)
     bool notAtRoot = false;
     if (v && !v->scanning && !v->scanFailed && !v->scanCancelled)
     {
-        Tree& t = ActiveTree(v);
+        const auto t = v->ActiveTree();
         hasActiveFocus = t.Valid(v->focus);
         hasParent = hasActiveFocus && t.Valid(t.nodes[v->focus].parent);
         notAtRoot = hasActiveFocus && t.Valid(t.root) && v->focus != t.root;
@@ -3058,7 +2711,7 @@ static bool IsToolEnabled(int id)
         case CMD_FWD:          return v != nullptr && !v->scanning && !v->forward.empty();
         case CMD_UP:           return hasParent;
         case CMD_HOME:         return notAtRoot;
-        case CMD_REFRESH:      return v != nullptr && !v->scanning && !v->isSnapshot;
+        case CMD_REFRESH:      return g_showStart || (v && !v->scanning && !v->isSnapshot);
         case CMD_STOP:         return CanStopScan(v);
         case CMD_FILTERBAR:    return v != nullptr && !v->scanning && v->tree->Valid(v->tree->root);
         case CMD_DETAIL_MINUS: return hasActiveFocus && g_cfg.initialDetailLevel > 1;
@@ -3076,8 +2729,11 @@ static bool IsToolActive(int id)
     {
         case CMD_FILTERBAR: return v != nullptr && (v->filterVisible || (!v->filterText.empty() && v->usingFiltered));
         case CMD_STYLE:     return g_cfg.initialStyle == L"File Classes";
-        case CMD_FREE:      return g_cfg.showFreeSpace;
-        case CMD_UNKNOWN:   return g_cfg.showUnknownSpace;
+        case CMD_FREE:
+        case CMD_UNKNOWN:
+            return v && !v->usingFiltered && v->tree->Valid(v->tree->root) &&
+                v->tree->nodes[v->tree->root].kind == (uint8_t)Kind::Drive &&
+                (id == CMD_FREE ? g_cfg.showFreeSpace : g_cfg.showUnknownSpace);
         default:            return false;
     }
 }
@@ -3465,17 +3121,29 @@ static void DrawTabs(HDC dc)
     int count = 1 + (int)g_views.size();
     int totalAvail = std::max(S(120), (int)(g_rcTabs.right - g_rcTabs.left));
     int startTitleW = MeasureStrW(dc, g_fontUI, TabTitle(0)) + S(28);
-    int maxViewTabW = (count > 1) ? std::clamp((totalAvail - startTitleW) / (count - 1), S(96), S(240)) : S(240);
-
-    for (int i = 0; i < count; ++i)
+    const int room = totalAvail - startTitleW;
+    const bool overflow = count - 1 > room / S(96);
+    const int available = room - (overflow ? S(36) : 0);
+    const int visible = std::max(1, std::min(count - 1, available / S(96)));
+    const int maxViewTabW = std::min(S(240), available / visible);
+    // Keep the visible range stable when switching between adjacent tabs.
+    if (!g_showStart)
+        g_firstTab = std::clamp(g_firstTab, g_activeView + 2 - visible, g_activeView + 1);
+    g_firstTab = std::clamp(g_firstTab, 1, std::max(1, count - visible));
+    g_tabListButton = {};
+    if (overflow)
     {
+        g_tabListButton = { g_rcTabs.right - S(36), g_rcTabs.top, g_rcTabs.right, g_rcTabs.bottom };
+        TextAt(dc, L"⋯", g_tabListButton, g_pal.accent, g_fontUIBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    for (int slot = 0; slot <= visible && slot < count; ++slot)
+    {
+        const int i = slot ? g_firstTab + slot - 1 : 0;
         bool closable = (i != 0);
         std::wstring title = TabTitle(i);
         int textW = MeasureStrW(dc, g_fontUIBold, title);
         int w = closable ? std::min(maxViewTabW, std::max(S(96), textW + S(46))) : startTitleW;
-        if (x + w > g_rcTabs.right && i > 0) w = std::max(0, (int)g_rcTabs.right - x);
-        if (w <= S(16)) break;
-
         RECT r{ x, g_rcTabs.top, x + w, g_rcTabs.bottom };
         bool active = (i == 0 && g_showStart) || (i > 0 && !g_showStart && g_activeView == i - 1);
         bool hovered = (!active && g_tabHoverIdx == i);
@@ -3539,6 +3207,7 @@ static void DrawStatus(HDC dc)
     Frame(dc, RECT{ 0, g_rcStatus.top, g_rcStatus.right, g_rcStatus.top + 1 }, g_pal.border);
 
     ViewState* v = g_showStart ? nullptr : CurrentView();
+    g_statusLogLink = {};
     std::wstring left;
     if (v && (v->scanning || v->scanFailed || v->scanCancelled))
     {
@@ -3564,7 +3233,14 @@ static void DrawStatus(HDC dc)
     if (left.empty())
     {
         if (g_showStart) left = T(L"status.ready");
-        else if (v) left = v->liveStale ? T(L"status.live_stale") : v->status;
+        else if (v && v->liveStale) left = T(L"status.live_stale");
+        else if (v && v->incompleteDirectories)
+        {
+            left = std::wstring(T(L"status.incomplete")) + FmtCount(v->incompleteDirectories) + T(L"status.see_log");
+            g_statusLogLink = g_rcStatus;
+            g_statusLogLink.right = S(10) + MeasureStrW(dc, g_fontSmall, left);
+        }
+        else if (v) left = v->status;
     }
 
     std::wstring right;
@@ -3577,7 +3253,7 @@ static void DrawStatus(HDC dc)
                 FmtSize(root.disk);
         if (v->usingFiltered && !v->filterText.empty())
         {
-            const Tree& filtered = ActiveTree(v);
+            const auto filtered = v->ActiveTree();
             const int64_t matchedDisk = filtered.Valid(filtered.root) ? filtered.nodes[filtered.root].disk : 0;
             right += L" · ";
             right += T(L"status.matched_allocated") + FmtSize(matchedDisk);
@@ -3595,8 +3271,10 @@ static void DrawStatus(HDC dc)
     const int rightW = right.empty() ? 0 : std::min(maxRightW, MeasureStrW(dc, g_fontSmall, right) + S(2));
     const int rightEdge = g_rcStatus.right - S(12);
     const int leftEdge = rightEdge - rightW;
+    g_statusLogLink.right = std::min<LONG>(g_statusLogLink.right, leftEdge - S(10));
     TextAt(dc, left, RECT{ S(10), g_rcStatus.top, std::max(S(10), leftEdge - (rightW ? S(10) : 0)), g_rcStatus.bottom },
-           g_pal.textDim, g_fontSmall, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+           IsRectEmpty(&g_statusLogLink) ? g_pal.textDim : g_pal.accent, g_fontSmall,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     if (rightW > 0)
     {
         TextAt(dc, right, RECT{ leftEdge, g_rcStatus.top, rightEdge, g_rcStatus.bottom },
@@ -4415,6 +4093,8 @@ static ViewState* NewViewObject()
 
 static void ShowView(int index)
 {
+    if (index < 0 && !g_showStart && !g_driveRefresh && GetTickCount64() - g_lastDriveRefresh >= 3000)
+        QueueDriveRefresh(g_main, 0x03FFFFFFu, USER_TIMER_MINIMUM);
     g_showStart = index < 0;
     if (g_start) ShowWindow(g_start, g_showStart ? SW_SHOW : SW_HIDE);
     for (int i = 0; i < (int)g_views.size(); ++i)
@@ -4479,16 +4159,7 @@ static void ClearFilter(ViewState* v)
     if (v->editFilter) SetWindowTextW(v->editFilter, L"");
     v->filterText.clear();
     CancelFilter(v);
-    v->usingFiltered = false;
-    v->filtered = std::make_shared<Tree>();
-    v->filterSources.clear();
-    v->back.clear();
-    v->forward.clear();
-    v->selected = Node::kNone;
-    v->hover = Node::kNone;
-    v->mouseX = -1;
-    v->focus = v->tree->Valid(v->tree->root) ? v->tree->root : 0;
-    UpdateViewStatus(v);
+    v->SetProjection(nullptr);
     RelayoutView(v);
     RefreshMain();
 }
@@ -4496,25 +4167,17 @@ static void ClearFilter(ViewState* v)
 static void ApplyFilter(ViewState* v)
 {
     if (!v || v->scanning) return;
-    wchar_t buf[1024] = {};
-    if (v->editFilter) GetWindowTextW(v->editFilter, buf, _countof(buf));
-    v->filterText = Trim(buf);
+    const int length = GetWindowTextLengthW(v->editFilter);
+    std::wstring draft(length + 1, L'\0');
+    draft.resize(GetWindowTextW(v->editFilter, draft.data(), length + 1));
+    v->filterText = Trim(draft);
     LogLine(std::wstring(ss::i18n::T(L"log.filter_applied")) + v->filterText);
     RebuildFilter(v);
 }
 
-static void PublishFilter(ViewState* v, std::shared_ptr<Tree> result, std::vector<uint32_t> sources)
+static void PublishFilter(ViewState* v, std::shared_ptr<Projection> result)
 {
-    v->back.clear();
-    v->forward.clear();
-    v->selected = Node::kNone;
-    v->hover = Node::kNone;
-    v->mouseX = -1;
-    v->usingFiltered = (bool)result;
-    v->filtered = result ? std::move(result) : std::make_shared<Tree>();
-    v->filterSources = std::move(sources);
-    v->focus = ActiveTree(v).root;
-    UpdateViewStatus(v);
+    v->SetProjection(std::move(result));
     RelayoutView(v);
     RefreshMain();
 }
@@ -4525,30 +4188,25 @@ static void RebuildFilter(ViewState* v)
     auto fx = FilterExpr::Parse(v->filterText);
     if (fx.empty())
     {
-        PublishFilter(v, nullptr, {});
+        PublishFilter(v, nullptr);
         return;
     }
 
     auto job = std::make_unique<TreeJob>();
-    auto output = std::make_shared<Tree>();
-    auto sources = std::make_shared<std::vector<uint32_t>>();
-    job->work = [input = std::shared_ptr<const Tree>(v->tree), output, sources,
+    auto output = std::make_shared<Projection>();
+    job->work = [input = std::shared_ptr<const Tree>(v->tree), output,
                  fx = std::move(fx), classes = g_cfg.classes](TreeJob& task)
     {
-        if (!ProjectFilter(*input, input->root, fx, classes, *output, sources.get(), &task.cancelled) ||
-            output->nodes[output->root].firstChild == Node::kNone)
-        {
-            output->Clear();
-            sources->clear();
-        }
+        // An empty projection still has a valid root for reports.
+        ProjectFilter(*input, input->root, fx, classes, *output, &task.cancelled);
     };
-    job->finish = [output, sources](TreeJob& task)
+    job->finish = [output](TreeJob& task)
     {
         for (const auto& view : g_views)
         {
             if (view->filterJob != &task) continue;
             view->filterJob = nullptr;
-            PublishFilter(view.get(), output, std::move(*sources));
+            PublishFilter(view.get(), output);
             break;
         }
     };
@@ -4560,14 +4218,6 @@ static void RebuildFilter(ViewState* v)
         ShowStatusNotice(ss::i18n::T(L"log.filter_start_failed"));
     }
     RefreshMain();
-}
-
-static bool UsesTagFilter(const ViewState* v)
-{
-    if (!v->usingFiltered) return false;
-    auto filter = FilterExpr::Parse(v->filterText);
-    return std::any_of(filter.terms.begin(), filter.terms.end(),
-        [](const FilterTerm& term) { return term.target == FilterTerm::Tag; });
 }
 
 static void CopyTextToClipboard(HWND owner, const std::wstring& text)
@@ -4662,7 +4312,7 @@ static void DoCommand(int cmd)
         case CMD_COPY_PATH:
             if (v && !v->scanning)
             {
-                Tree& t = ActiveTree(v);
+                const auto t = v->ActiveTree();
                 uint32_t target = (t.Valid(v->selected) && !t.nodes[v->selected].IsVirtual())
                                 ? v->selected
                                 : (t.Valid(v->focus) ? v->focus : Node::kNone);
@@ -4690,7 +4340,7 @@ static void DoCommand(int cmd)
         case CMD_BACK:
             if (v && !v->scanning && !v->back.empty())
             {
-                Tree& t = ActiveTree(v);
+                const auto t = v->ActiveTree();
                 uint32_t target = v->back.back();
                 v->back.pop_back();
                 if (t.Valid(target))
@@ -4704,7 +4354,7 @@ static void DoCommand(int cmd)
         case CMD_FWD:
             if (v && !v->scanning && !v->forward.empty())
             {
-                Tree& t = ActiveTree(v);
+                const auto t = v->ActiveTree();
                 uint32_t target = v->forward.back();
                 v->forward.pop_back();
                 if (t.Valid(target))
@@ -4718,7 +4368,7 @@ static void DoCommand(int cmd)
         case CMD_UP:
             if (v && !v->scanning)
             {
-                Tree& t = ActiveTree(v);
+                const auto t = v->ActiveTree();
                 if (t.Valid(v->focus) && t.Valid(t.nodes[v->focus].parent))
                 {
                     v->back.push_back(v->focus);
@@ -4731,7 +4381,7 @@ static void DoCommand(int cmd)
         case CMD_HOME:
             if (v && !v->scanning)
             {
-                Tree& t = ActiveTree(v);
+                const auto t = v->ActiveTree();
                 if (t.Valid(t.root) && v->focus != t.root)
                 {
                     v->back.push_back(v->focus);
@@ -4742,7 +4392,19 @@ static void DoCommand(int cmd)
             }
             break;
         case CMD_REFRESH:
-            if (v && !v->scanning && !v->isSnapshot) { StartScan(v, v->path); }
+            if (g_showStart)
+            {
+                if (!g_driveRefresh || g_driveRefresh->mask != 0x03FFFFFFu)
+                    QueueDriveRefresh(g_main, 0x03FFFFFFu, USER_TIMER_MINIMUM);
+                break;
+            }
+            if (v && !v->scanning && !v->isSnapshot)
+            {
+                if (v->HasLiveTags() &&
+                    MessageBoxW(g_main, ss::i18n::T(L"view.refresh_tags"), AppTitle().c_str(),
+                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) break;
+                StartScan(v, v->path);
+            }
             break;
         case CMD_FILTERBAR:
         case CMD_FOCUS_FILTER:
@@ -4825,14 +4487,14 @@ static void DoCommand(int cmd)
         case CMD_TAG1: case CMD_TAG2: case CMD_TAG3: case CMD_TAG4:
             if (v && !v->scanning)
             {
-                Tree& t = EditTree(v->usingFiltered ? v->filtered : v->tree);
-                if (t.Valid(v->selected))
+                if (v->ActiveTree().Attached(v->selected))
                 {
                     uint8_t tag = (uint8_t)(cmd - CMD_TAG1 + 1);
-                    auto& selected = t.nodes[v->selected];
+                    const auto id = v->ActiveTree().nodes.Source(v->selected);
+                    auto& selected = EditTree(v->tree).nodes.edit(id);
                     selected.tag = (selected.tag == tag) ? 0 : tag;
-                    if (v->usingFiltered) EditTree(v->tree).nodes[v->filterSources[v->selected]].tag = selected.tag;
-                    if (v->filterJob || UsesTagFilter(v)) RebuildFilter(v);
+                    if (selected.tag) v->mayHaveTags = true;
+                    if (v->filterJob || (v->usingFiltered && FilterExpr::Parse(v->filterText).Uses(FilterTerm::Tag))) RebuildFilter(v);
                     else RefreshMain();
                 }
             }
@@ -4840,13 +4502,12 @@ static void DoCommand(int cmd)
         case CMD_TAG0:
             if (v && !v->scanning)
             {
-                for (auto& n : EditTree(v->tree).nodes) n.tag = 0;
-                if (v->filterJob || UsesTagFilter(v)) RebuildFilter(v);
-                else
-                {
-                    for (auto& n : EditTree(v->filtered).nodes) n.tag = 0;
-                    RefreshMain();
-                }
+                v->mayHaveTags = false;
+                auto& nodes = EditTree(v->tree).nodes;
+                for (size_t i = 0; i < nodes.size(); ++i)
+                    if (nodes[i].tag) nodes.edit(i).tag = 0;
+                if (v->filterJob || (v->usingFiltered && FilterExpr::Parse(v->filterText).Uses(FilterTerm::Tag))) RebuildFilter(v);
+                else RefreshMain();
             }
             break;
     }
@@ -4996,6 +4657,19 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (sysDark != g_pal.dark) ApplyEffectiveTheme();
             }
             break;
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT)
+            {
+                POINT point{};
+                GetCursorPos(&point);
+                ScreenToClient(hwnd, &point);
+                if (PtInRect(&g_statusLogLink, point) || PtInRect(&g_tabListButton, point))
+                {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+            }
+            break;
         case WM_DROPFILES:
         {
             HDROP hDrop = (HDROP)wp;
@@ -5044,6 +4718,30 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     InvalidateRect(hwnd, &g_rcToolbar, FALSE);
                     return 0;
                 }
+            }
+            if (PtInRect(&g_statusLogLink, p))
+            {
+                ShowLogWindow(hwnd);
+                return 0;
+            }
+            if (PtInRect(&g_tabListButton, p))
+            {
+                HMENU menu = CreatePopupMenu();
+                if (!menu) return 0;
+                for (int i = 1; i <= (int)g_views.size(); ++i)
+                {
+                    auto label = TabFullPath(i);
+                    for (size_t pos = 0; (pos = label.find(L'&', pos)) != label.npos; pos += 2)
+                        label.insert(pos, 1, L'&');
+                    AppendMenuW(menu, MF_STRING | (g_activeView == i - 1 ? MF_CHECKED : 0), i, label.c_str());
+                }
+                POINT anchor{ g_tabListButton.right, g_tabListButton.bottom };
+                ClientToScreen(hwnd, &anchor);
+                const int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_NONOTIFY,
+                                                  anchor.x, anchor.y, 0, hwnd, nullptr);
+                DestroyMenu(menu);
+                if (chosen > 0 && chosen <= (int)g_views.size()) ShowView(chosen - 1);
+                return 0;
             }
             for (const auto& t : g_tabHits)
             {
@@ -5219,7 +4917,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             {
                 if (ViewState* v = g_showStart ? nullptr : CurrentView(); v && ViewHasTreemapContent(v))
                 {
-                    Tree& t = ActiveTree(v);
+                    const auto t = v->ActiveTree();
                     if (t.Valid(v->selected) && t.nodes[v->selected].IsFolder())
                     {
                         v->back.push_back(v->focus);
@@ -5287,15 +4985,17 @@ static void RefreshAuxWindows(bool updateText)
     }
 }
 
-static void StartExport(std::shared_ptr<const Tree> tree, const std::wstring& path, bool automatic,
-                        std::function<bool(const Tree&, const std::wstring&)> write)
+// The caller can read the result after the output job finishes on the UI thread.
+static std::shared_ptr<const bool> StartExport(std::shared_ptr<const Tree> tree,
+    std::shared_ptr<const Projection> filter, const std::wstring& path,
+    bool automatic, std::function<bool(const TreeView&, const std::wstring&)> write)
 {
-    if (g_outputJob || !tree->Valid(tree->root)) return;
+    if (g_outputJob || !tree->Valid(tree->root)) return {};
     auto job = std::make_unique<TreeJob>();
     auto saved = std::make_shared<bool>(false);
-    job->work = [tree = std::move(tree), saved, path, write = std::move(write)](TreeJob&)
+    job->work = [tree = std::move(tree), filter = std::move(filter), saved, path, write = std::move(write)](TreeJob&)
     {
-        *saved = write(*tree, path);
+        *saved = write({*tree, filter.get()}, path);
     };
     job->finish = [saved, path, automatic](TreeJob&)
     {
@@ -5326,6 +5026,7 @@ static void StartExport(std::shared_ptr<const Tree> tree, const std::wstring& pa
         ShowStatusNotice(ss::i18n::T(L"log.output_start_failed"));
     }
     RefreshMain();
+    return saved;
 }
 
 static void ShowSnapshotDlg(HWND owner)
@@ -5391,7 +5092,8 @@ static void ShowExportDlg(HWND owner)
         return;
     }
     if (v->filterJob || g_outputJob) return;
-    auto tree = v->usingFiltered ? v->filtered : v->tree;
+    auto tree = v->tree;
+    auto filterIndex = v->filtered;
 
     ReportOptions options;
     if (!ss::ui::ShowExportOptions(owner, options, g_dpi, g_pal.dark)) return;
@@ -5412,27 +5114,27 @@ static void ShowExportDlg(HWND owner)
     ofn.lpstrDefExt = extension;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return;
-    StartExport(std::move(tree), fileBuf.data(), false, [options](const Tree& input, const std::wstring& path) {
+    StartExport(std::move(tree), std::move(filterIndex), fileBuf.data(), false, [options](const TreeView& input, const std::wstring& path) {
         return WriteReport(input, options, path);
     });
 }
 
 // ---------------------------------------------------------------- startup / command line
-static void DoAutoExport(ViewState* v, const std::wstring& name, const std::wstring& path)
+static std::shared_ptr<const bool> DoAutoExport(ViewState* v, const ss::cli::Request& request, bool autoClose)
 {
     using ss::i18n::T;
-    for (auto& e : g_cfg.exports)
+    for (const auto& report : g_cfg.exports)
     {
-        if (_wcsicmp(e.name.c_str(), name.c_str()) != 0) continue;
-        auto tree = v->usingFiltered ? v->filtered : v->tree;
-        StartExport(std::move(tree), path, true, [report = e, classes = g_cfg.classes](const Tree& input,
-                                                                                      const std::wstring& output) {
-            return ExportRun(input, input.root, report, classes, output, nullptr).ok;
-        });
-        return;
+        if (_wcsicmp(report.name.c_str(), request.exportName.c_str()) != 0) continue;
+        return StartExport(v->tree, v->filtered, request.exportPath, true,
+            [report, classes = g_cfg.classes](const TreeView& input, const std::wstring& output) {
+                return ExportRun(input, input.root, report, classes, output, nullptr).ok;
+            });
     }
-    std::wstring warn = std::wstring(T(L"export.cfg_not_found")) + name;
-    MessageBoxW(g_main, warn.c_str(), T(L"export.title"), MB_OK | MB_ICONWARNING);
+    std::wstring warn = std::wstring(T(L"export.cfg_not_found")) + request.exportName;
+    LogLine(warn, LogLevel::Error);
+    if (!autoClose) MessageBoxW(g_main, warn.c_str(), T(L"export.title"), MB_OK | MB_ICONWARNING);
+    return {};
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
@@ -5442,6 +5144,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     if (command.help) return ss::cli::Run(command);
     g_cfg = AppConfig::LoadPortable();
     if (command.noGui) return ss::cli::Run(command, &g_cfg);
+    if (command.autoClose && (!command.error.empty() || command.requests.empty())) return 2;
 
     bool oleInited = SUCCEEDED(OleInitialize(nullptr));
     {
@@ -5590,24 +5293,36 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     }
 
     bool quitting = false;
+    bool requestFailed = false;
     for (const auto& r : command.requests)
     {
         ViewState* opened = OpenScanView(r.target, r.filter, r.load);
+        if (!opened) requestFailed = true;
         if (opened && (command.autoClose || !r.exportName.empty()))
         {
             HWND viewWindow = opened->hwnd;
-            bool exportStarted = false;
+            std::shared_ptr<const bool> exportResult;
             while (g_main)
             {
                 auto view = std::find_if(g_views.begin(), g_views.end(),
                     [viewWindow](const auto& v) { return v->hwnd == viewWindow; });
-                if (view == g_views.end()) break;
+                if (view == g_views.end()) { requestFailed = true; break; }
                 if (!g_outputJob && !(*view)->scanning && !(*view)->filterJob)
                 {
-                    if (exportStarted || r.exportName.empty()) break;
-                    DoAutoExport(view->get(), r.exportName, r.exportPath);
-                    if (!g_outputJob) break;
-                    exportStarted = true;
+                    if (exportResult)
+                    {
+                        if (!*exportResult) requestFailed = true;
+                        break;
+                    }
+                    if (!(*view)->tree->Valid((*view)->tree->root) ||
+                        (!r.filter.empty() && !(*view)->usingFiltered))
+                    {
+                        requestFailed = true;
+                        break;
+                    }
+                    if (r.exportName.empty()) break;
+                    exportResult = DoAutoExport(view->get(), r, command.autoClose);
+                    if (!g_outputJob) { requestFailed = true; break; }
                 }
                 MsgWaitForMultipleObjects(0, nullptr, FALSE, INFINITE, QS_ALLINPUT);
                 MSG m;
@@ -5646,5 +5361,5 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show)
     // Windows have closed. Let any remaining synchronous filesystem calls unwind.
     g_closedJobs.clear();
     g_treeJobs.clear();
-    return 0;
+    return command.autoClose && (requestFailed || quitting) ? 1 : 0;
 }

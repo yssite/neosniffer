@@ -1,6 +1,6 @@
 # NeoSniffer MCP Server Protocol (`NeoSniffer.Mcp.exe`)
 
-`NeoSniffer.Mcp.exe` is a standalone, strictly read-only Model Context Protocol (MCP) server speaking JSON-RPC 2.0 over local `stdin`/`stdout`. It shares the core scanning and feature engine with the GUI (`src/core_scan.cpp`, `src/core_features.cpp`) without linking GUI libraries or opening network sockets.
+`NeoSniffer.Mcp.exe` is a standalone, strictly read-only Model Context Protocol (MCP) server speaking JSON-RPC 2.0 over local `stdin`/`stdout`. It shares the core scanning and feature engine with the GUI (`src/core_scan.cpp`, `src/core_tree.cpp`, `src/core_filter.cpp`, `src/core_export.cpp`) without linking GUI libraries or opening network sockets.
 
 ## Transport, Framing, and Limits
 
@@ -40,14 +40,14 @@ All numeric `limit` / `top` counts are clamped to `[0, 1000]` unless noted other
 
 | Tool | Required Args | Optional Args (Default / Bounds) | Returns & Behavior |
 |---|---|---|---|
-| `scan` | `path` | — | Forces a fresh scan and caches it. Returns JSON with `root`, `files`, `folders`, `total_size`, `total_disk_size`, `total_human`, `volume` (`fs`, `cluster`, `total`, `free`, `used`), and `top_children` (up to 10). |
+| `scan` | `path` | — | Forces a fresh scan and caches it. Returns JSON with `root`, `scan_mode` (`mft` or `fast`), `incomplete_directories` (directory enumeration failures), `files`, `folders`, `total_size`, `total_disk_size`, `total_human`, `volume` (`fs`, `cluster`, `total`, `free`, `used`), and `top_children` (up to 10). |
 | `list_children` | `path` | `limit` (`100`, `0..1000`) | Direct children of `path` sorted by `disk_size` descending. |
 | `largest_files` | `path` | `limit` (`50`, `0..1000`) | Largest files under `path` sorted by `disk_size` descending. |
 | `largest_folders` | `path` | `limit` (`50`, `0..1000`) | Largest non-root folders under `path` sorted by `disk_size` descending. |
-| `search` | `path`, `filter` | `limit` (`100`, `0..1000`) | Evaluates [Filter DSL](FORMATS.md#1-filter-dsl-filterexpr) on files under `path` (stops scanning after `limit * 20` matches before sorting by `disk_size` desc and slicing to `limit`). |
+| `search` | `path`, `filter` | `limit` (`100`, `0..1000`) | Evaluates [Filter DSL](FORMATS.md#1-filter-dsl-filterexpr) on files under `path` and returns the largest `limit` matches across the entire tree by `disk_size`. `count` and `total_disk_size` cover returned items only. |
 | `tree` | `path` | `depth` (`2`, `0..64`), `max_nodes` (`500`, `0..10000`) | Plain-text indented tree sorted by `disk_size` descending. |
 | `file_types` | `path` | `top` (`20`, `0..1000`) | Aggregates file count and `disk_size` by lowercase extension (`(none)` for extensionless files). |
-| `duplicates` | `path` | `min_size_mb` (`1`), `limit` (`30`, `0..1000`) | Groups files with identical lowercase filename and logical `size >= min_size_mb * 1 MiB`, sorted by potential `wasted_bytes`. **Does not compare file contents** — verify manually. |
+| `duplicates` | `path` | `min_size_mb` (`1`), `limit` (`30`, `0..1000`) | Groups files with identical lowercase filename and logical `size >= min_size_mb * 1 MiB`, sorted by potential `wasted_bytes`. Known hard-link aliases count once. The estimate uses logical bytes. **Does not compare file contents** — verify manually. |
 | `cleanup_candidates` | `path` | `limit` (`100`, `0..1000`) | Heuristic match (capped internally at 20,000 hits before sorting) for temp/backup extensions (`*.tmp`, `*.temp`, `~$*`, `*.bak`, `*.dmp`, `*.crdownload`, `*.part`), files inside `\windows\temp\` or `\appdata\local\temp\`, or >100 MiB `.iso`/`.msi`/`.exe`/`.zip` unmodified for >365 days. Every item carries `"risk": "unverified"`. |
 | `volume_info` | — | `path` (`C:\`) | Queries filesystem, label, NTFS status, `cluster_bytes`, `total`, `free`, `mft_readable`, and predicted `scan_mode` (`"mft"` or `"fast"`). |
 | `export_report` | `path` | `config` (`"Summary"`), `max_nodes` (`500`, `0..1000`) | Renders a built-in export template (`Summary`, `Simple file list`, `File report`, `First level`, `CSV`) capped at `max_nodes` and `256 KiB` characters; returns `{"report": "...", "truncated": bool}`. Rejects `output` argument. |

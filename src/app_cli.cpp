@@ -87,6 +87,7 @@ bool RunRequest(const Request& request, const AppConfig& config, const Console& 
         console.Write(usedMft ? L"[INFO] Scan mode: MFT direct" : L"[INFO] Scan mode: directory enumeration");
     }
 
+    Projection filtered;
     if (!request.filter.empty()) {
         console.Write(L"[INFO] Applying filter: " + request.filter);
         auto filter = FilterExpr::Parse(request.filter);
@@ -94,16 +95,15 @@ bool RunRequest(const Request& request, const AppConfig& config, const Console& 
             console.Write(L"[ERROR] No valid filter conditions.", true);
             return false;
         }
-        Tree filtered;
         if (!ProjectFilter(tree, tree.root, filter, config.classes, filtered)) {
             console.Write(L"[ERROR] Filter could not be applied.", true);
             return false;
         }
-        tree = std::move(filtered);
     }
 
-    const auto& root = tree.nodes[tree.root];
-    console.Write(L"[INFO] Results: " + std::to_wstring(tree.nodes.size() - !root.IsFile()) +
+    const TreeView view(tree, request.filter.empty() ? nullptr : &filtered);
+    const auto& root = view.nodes[view.root];
+    console.Write(L"[INFO] Results: " + std::to_wstring(view.nodes.size() - !root.IsFile()) +
                   L" entries, " + std::to_wstring(root.disk) + L" allocated bytes, " +
                   std::to_wstring(root.size) + L" logical bytes.");
     if (request.exportName.empty()) return true;
@@ -115,7 +115,7 @@ bool RunRequest(const Request& request, const AppConfig& config, const Console& 
         return false;
     }
     console.Write(L"[INFO] Exporting " + request.exportName + L": " + request.exportPath);
-    if (!ExportRun(tree, tree.root, *match, config.classes, request.exportPath, nullptr).ok) {
+    if (!ExportRun(view, view.root, *match, config.classes, request.exportPath, nullptr).ok) {
         console.Write(L"[ERROR] Could not write report: " + request.exportPath, true);
         return false;
     }

@@ -6,44 +6,6 @@
 namespace ss {
 namespace {
 
-// Stream UTF-8 beside the destination and replace it only after writing succeeds.
-class ReportFile {
-public:
-    explicit ReportFile(const std::wstring& path) : file(path), valid(file.Good()) {}
-
-    bool Good() const { return valid; }
-
-    void Append(std::wstring_view text)
-    {
-        if (!valid || text.empty()) return;
-        const int count = static_cast<int>(text.size());
-        const int bytes = WideCharToMultiByte(CP_UTF8, 0, text.data(), count, nullptr, 0, nullptr, nullptr);
-        if (bytes <= 0) { valid = false; return; }
-        const auto start = buffer.size();
-        buffer.resize(start + bytes);
-        valid = WideCharToMultiByte(CP_UTF8, 0, text.data(), count, buffer.data() + start,
-                                    bytes, nullptr, nullptr) == bytes;
-        if (valid && buffer.size() >= 32768) Flush();
-    }
-
-    bool Commit()
-    {
-        if (valid) Flush();
-        return valid && file.Commit();
-    }
-
-private:
-    void Flush()
-    {
-        valid = file.Write(buffer);
-        buffer.clear();
-    }
-
-    AtomicOutputFile file;
-    std::string buffer;
-    bool valid;
-};
-
 void Quote(std::wstring& row, std::wstring_view value, bool json)
 {
     constexpr wchar_t hex[] = L"0123456789abcdef";
@@ -86,10 +48,10 @@ const wchar_t* ReportExtension(ReportFormat format)
     return L"csv";
 }
 
-bool WriteReport(const Tree& tree, const ReportOptions& options, const std::wstring& path)
+bool WriteReport(const TreeView& tree, const ReportOptions& options, const std::wstring& path)
 {
     if (!tree.Valid(tree.root) || path.empty()) return false;
-    ReportFile file(path);
+    Utf8OutputFile file(path);
     if (!file.Good()) return false;
 
     const bool json = options.format == ReportFormat::Json;
@@ -121,11 +83,13 @@ bool WriteReport(const Tree& tree, const ReportOptions& options, const std::wstr
     }
 
     const auto less = [&](uint32_t a, uint32_t b) {
-        const auto& lhs = tree.nodes[a];
-        const auto& rhs = tree.nodes[b];
-        if (options.sort == ReportSort::Size && lhs.disk != rhs.disk) return lhs.disk > rhs.disk;
+        if (options.sort == ReportSort::Size) {
+            const auto left = tree.Disk(a), right = tree.Disk(b);
+            if (left != right) return left > right;
+        }
         if (options.sort == ReportSort::Modified) {
-            const LONG order = CompareFileTime(&lhs.modified, &rhs.modified);
+            const auto lhs = tree.nodes[a].modified, rhs = tree.nodes[b].modified;
+            const LONG order = CompareFileTime(&lhs, &rhs);
             if (order != 0) return order > 0;
         }
         const auto left = tree.NameView(a);

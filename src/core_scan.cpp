@@ -1,4 +1,4 @@
-// Volume info, tree helpers, formatting, parallel directory scanner and NTFS $MFT reader.
+// Volume info, formatting, parallel directory scanner and NTFS $MFT reader.
 #include "core.h"
 #include <algorithm>
 #include <atomic>
@@ -10,7 +10,6 @@
 #include <new>
 #include <span>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace ss {
@@ -138,222 +137,6 @@ std::wstring AttrFlags(DWORD attrs)
     if (attrs & FILE_ATTRIBUTE_SPARSE_FILE) s += L'P';
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) s += L'L';
     return s;
-}
-
-bool WildcardMatch(const std::wstring& text, const std::wstring& pattern)
-{
-    size_t ti = 0, pi = 0, starT = std::wstring::npos, starP = std::wstring::npos;
-    while (ti < text.size())
-    {
-        if (pi < pattern.size() && (pattern[pi] == L'?' || towlower(pattern[pi]) == towlower(text[ti])))
-        {
-            ti++; pi++;
-        }
-        else if (pi < pattern.size() && pattern[pi] == L'*')
-        {
-            starP = pi++; starT = ti;
-        }
-        else if (starP != std::wstring::npos)
-        {
-            pi = starP + 1; ti = ++starT;
-        }
-        else return false;
-    }
-    while (pi < pattern.size() && pattern[pi] == L'*') pi++;
-    return pi == pattern.size();
-}
-
-// ============================================================ tree helpers
-std::wstring Tree::Path(uint32_t i) const
-{
-    std::vector<std::wstring> parts;
-    uint32_t cur = i;
-    for (int guard = 0; guard < 512 && Valid(cur); ++guard)
-    {
-        const Node& n = nodes[cur];
-        if (n.parent == kNone || n.parent == cur) { parts.push_back(Name(cur)); break; }
-        parts.push_back(Name(cur));
-        cur = n.parent;
-    }
-    std::wstring out;
-    for (size_t k = parts.size(); k-- > 0;)
-    {
-        if (!out.empty())
-        {
-            if (out.back() != L'\\') out += L'\\';
-        }
-        out += parts[k];
-    }
-    return out;
-}
-
-int Tree::Depth(uint32_t i) const
-{
-    int d = 0;
-    uint32_t cur = i;
-    while (Valid(cur) && nodes[cur].parent != kNone) { d++; cur = nodes[cur].parent; if (d > 512) break; }
-    return d;
-}
-
-uint32_t Tree::FindChild(uint32_t parent, const std::wstring& name) const
-{
-    if (!Valid(parent)) return kNone;
-    std::wstring low = Lowercase(name);
-    for (uint32_t c = nodes[parent].firstChild; c != kNone; c = nodes[c].nextSibling)
-        if (Lowercase(Name(c)) == low) return c;
-    return kNone;
-}
-
-void Tree::Aggregate()
-{
-    // iterative post-order
-    struct Frame { uint32_t idx; uint32_t child; };
-    std::vector<Frame> stack;
-    if (!Valid(root)) return;
-    std::unordered_map<uint32_t, uint32_t> linkOwners;
-    for (const auto& [node, link] : hardLinks)
-    {
-        if (!Attached(node)) continue;
-        nodes[node].disk = 0;
-        auto [owner, inserted] = linkOwners.try_emplace(link.group, node);
-        if (!inserted && Path(node) < Path(owner->second)) owner->second = node;
-    }
-    for (const auto& [group, owner] : linkOwners)
-        nodes[owner].disk = hardLinks.at(owner).bytes;
-    stack.push_back({ root, nodes[root].firstChild });
-    const auto addBytes = [](int64_t total, int64_t bytes) {
-        return total + std::clamp(bytes, int64_t{0}, INT64_MAX - total);
-    };
-
-    while (!stack.empty())
-    {
-        Frame& f = stack.back();
-        if (f.child != kNone && Valid(f.child) && stack.size() < 1024)
-        {
-            uint32_t c = f.child;
-            f.child = nodes[c].nextSibling;
-            stack.push_back({ c, nodes[c].firstChild });
-            continue;
-        }
-        uint32_t idx = f.idx;
-        stack.pop_back();
-        Node& n = nodes[idx];
-        if (n.IsFolder())
-        {
-            int64_t size = 0, disk = 0;
-            for (uint32_t c = n.firstChild; c != kNone && Valid(c); c = nodes[c].nextSibling)
-            {
-                if (nodes[c].IsVirtual()) continue;
-                size = addBytes(size, nodes[c].size);
-                disk = addBytes(disk, nodes[c].disk);
-            }
-            n.size = size;
-            n.disk = disk;
-        }
-    }
-}
-
-void Tree::ApplyGroups(const FileClasses& fc)
-{
-    for (auto& n : nodes)
-    {
-        if (!n.IsFile()) continue;
-        std::wstring_view nm = NameView(static_cast<uint32_t>(&n - nodes.data()));
-        size_t dot = nm.find_last_of(L'.');
-        if (dot == std::wstring_view::npos || dot == 0 || dot + 1 >= nm.size()) { n.group = -1; continue; }
-        n.group = (int16_t)fc.IndexOf(nm.substr(dot + 1));
-    }
-}
-
-bool Tree::Attached(uint32_t node) const
-{
-    while (Valid(node) && nodes[node].kind != (uint8_t)Kind::Detached)
-    {
-        if (node == root) return true;
-        node = nodes[node].parent;
-    }
-    return false;
-}
-
-Tree::Removed Tree::Prune(const std::vector<std::wstring>& relativePaths, bool dropEmptyFolders)
-{
-    struct Changes
-    {
-        bool removed = false;
-        std::map<std::wstring_view, Changes> children;
-    } changes;
-    for (std::wstring_view path : relativePaths)
-    {
-        if (path.empty()) continue;
-        auto* branch = &changes;
-        for (;;)
-        {
-            const size_t sep = path.find(L'\\');
-            branch = &branch->children[path.substr(0, sep)];
-            if (branch->removed || sep == path.npos) break;
-            path.remove_prefix(sep + 1);
-        }
-        branch->removed = true;
-        branch->children.clear();
-    }
-
-    Removed removed;
-    bool transferAllocation = false;
-    const auto count = [&](uint32_t index)
-    {
-        for (uint32_t n = index;;)
-        {
-            const Node& child = nodes[n];
-            removed.files += child.IsFile();
-            removed.folders += child.IsFolder();
-            if (child.IsFile() && hardLinks.erase(n) && child.disk > 0) transferAllocation = true;
-            if (Valid(child.firstChild)) { n = child.firstChild; continue; }
-            while (n != index && !Valid(nodes[n].nextSibling))
-                n = nodes[n].parent;
-            if (n == index) break;
-            n = nodes[n].nextSibling;
-        }
-    };
-    const auto visit = [&](auto&& self, uint32_t index, const Changes& branches) -> void
-    {
-        Node& node = nodes[index];
-        int64_t size = 0, disk = 0;
-        for (uint32_t* link = &node.firstChild; Valid(*link);)
-        {
-            const uint32_t child = *link;
-            Node& entry = nodes[child];
-            if (!entry.IsVirtual())
-            {
-                const auto target = branches.children.find(
-                    std::wstring_view(names.data() + entry.nameOff, entry.nameLen));
-                if (target != branches.children.end())
-                {
-                    if (!target->second.removed && entry.IsFolder())
-                        self(self, child, target->second);
-                    if (target->second.removed ||
-                        (dropEmptyFolders && entry.IsFolder() && !Valid(entry.firstChild)))
-                    {
-                        count(child);
-                        *link = entry.nextSibling;
-                        entry.kind = (uint8_t)Kind::Detached;
-                        entry.nextSibling = kNone;
-                        continue;
-                    }
-                }
-                size += std::clamp(entry.size, int64_t{0}, INT64_MAX - size);
-                disk += std::clamp(entry.disk, int64_t{0}, INT64_MAX - disk);
-            }
-            link = &entry.nextSibling;
-        }
-        node.size = size;
-        node.disk = disk;
-    };
-    if (Valid(root) && !changes.children.empty())
-    {
-        visit(visit, root, changes);
-        if (transferAllocation && !hardLinks.empty()) Aggregate();
-    }
-    return removed;
 }
 
 // ============================================================ path helpers
@@ -553,50 +336,20 @@ struct ScopedSrwLock
     ScopedSrwLock& operator=(const ScopedSrwLock&) = delete;
 };
 
-uint32_t AddNodeLocked(Tree& t, SrwLock& mtx, uint32_t parent, const std::wstring& name, Kind kind)
-{
-    ScopedSrwLock lock(mtx);
-    Node n;
-    n.kind = (uint8_t)kind;
-    n.parent = parent;
-    t.SetName(n, name);
-    t.nodes.push_back(n);
-    uint32_t idx = (uint32_t)t.nodes.size() - 1;
-    if (t.Valid(parent))
-    {
-        Node& p = t.nodes[parent];
-        t.nodes[idx].nextSibling = p.firstChild;
-        p.firstChild = idx;
-    }
-    return idx;
-}
-
-// Adds the node and fills all fields under the same lock, so another thread can never
-// reallocate t.nodes while we still hold a Node reference.
+// Keep arena insertion, parent links and metadata publication under one lock.
 uint32_t AddNodeFilled(Tree& t, SrwLock& mtx, uint32_t parent, const std::wstring& name, Kind kind, const NodeInit& init)
 {
     ScopedSrwLock lock(mtx);
-    Node n;
-    n.kind = (uint8_t)kind;
-    n.parent = parent;
+    const uint32_t idx = t.AddNode(parent, name, kind);
+    Node& n = t.nodes.edit(idx);
     n.attrs = init.attrs;
     n.size = init.size;
     n.disk = init.disk;
     n.created = init.created;
     n.modified = init.modified;
     n.accessed = init.accessed;
-    t.SetName(n, name);
-    t.nodes.push_back(n);
-    uint32_t idx = (uint32_t)t.nodes.size() - 1;
-    if (t.Valid(parent))
-    {
-        Node& p = t.nodes[parent];
-        t.nodes[idx].nextSibling = p.firstChild;
-        p.firstChild = idx;
-    }
     return idx;
 }
-
 
 bool ScanNtfsDirectory(const std::wstring& path, std::vector<Entry>& out,
                        std::vector<uint8_t>& buffer, ScanProgress* progress, bool explicitRoot)
@@ -649,7 +402,7 @@ int64_t NtfsDiskBytes(int64_t allocation, int cluster)
     return allocation < cluster ? 0 : allocation;
 }
 
-int64_t NamedStreamDiskBytes(const std::wstring& path, std::vector<uint8_t>& buffer, int cluster)
+int64_t NamedStreamDiskBytes(const std::wstring& path, std::vector<uint8_t>& buffer, int cluster, DWORD& attrs)
 {
     HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -674,7 +427,10 @@ int64_t NamedStreamDiskBytes(const std::wstring& path, std::vector<uint8_t>& buf
             const auto& s = *reinterpret_cast<const FILE_STREAM_INFO*>(buffer.data() + off);
             std::wstring_view name(s.StreamName, s.StreamNameLength / sizeof(wchar_t));
             if (name != L"::$DATA" && name.ends_with(L":$DATA"))
+            {
+                attrs |= kHasNamedStream; // Resident streams can occupy zero clusters.
                 bytes += std::min(NtfsDiskBytes(s.StreamAllocationSize.QuadPart, cluster), INT64_MAX - bytes);
+            }
             if (!s.NextEntryOffset) break;
             off += s.NextEntryOffset;
         }
@@ -731,14 +487,14 @@ void AddPseudoNodes(Tree& t)
     t.volumeTotal = vi.total;
     t.volumeFree = vi.free;
     uint32_t freeNode = t.AddNode(t.root, kFreeSpaceName, Kind::FreeSpace);
-    t.nodes[freeNode].size = vi.free;
-    t.nodes[freeNode].disk = vi.free;
+    t.nodes.edit(freeNode).size = vi.free;
+    t.nodes.edit(freeNode).disk = vi.free;
     int64_t unknown = std::max<int64_t>(0, vi.total - vi.free) - t.nodes[t.root].disk;
     if (unknown > 1024 * 1024)
     {
         uint32_t un = t.AddNode(t.root, kUnknownSpaceName, Kind::Unknown);
-        t.nodes[un].size = unknown;
-        t.nodes[un].disk = unknown;
+        t.nodes.edit(un).size = unknown;
+        t.nodes.edit(un).disk = unknown;
     }
 }
 
@@ -760,11 +516,10 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, const VolumeInfo
     t.volumeFs = vi.fs;
 
     t.nodes.reserve(1 << 16);
-    t.names.reserve(1 << 20);
     SrwLock treeMutex;
-    t.root = AddNodeLocked(t, treeMutex, kNone, path, Kind::Drive);
+    t.root = t.AddNode(kNone, path, Kind::Drive);
     if (!IsWholeVolumePath(path))
-        t.nodes[t.root].kind = (uint8_t)Kind::Folder;
+        t.nodes.edit(t.root).kind = (uint8_t)Kind::Folder;
 
     // Keep the machine responsive: one thread per physical core is plenty for an
     // SSD/NVMe walk, and more threads mostly adds scheduler pressure.
@@ -827,7 +582,6 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, const VolumeInfo
                     prog->firstIncompleteDirectory = item.path;
                     prog->firstDirectoryError = dirErr;
                 }
-                t.nodes[item.node].attrs |= 0x80000000u;
             }
 
             subdirs.clear();
@@ -873,7 +627,7 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, const VolumeInfo
                             }
                         }
                         if (namedStreams)
-                            init.disk += std::min(NamedStreamDiskBytes(longFull, streamBuffer, vi.bytesPerCluster),
+                            init.disk += std::min(NamedStreamDiskBytes(longFull, streamBuffer, vi.bytesPerCluster, init.attrs),
                                                   INT64_MAX - init.disk);
                     }
                     if (prog)
@@ -957,12 +711,12 @@ bool ScanFast(const std::wstring& path, const ScanOptions& opt, const VolumeInfo
             for (size_t i = first; i < end; ++i)
                 bytes = std::max(bytes, t.nodes[fileLocations[i].second].disk);
             for (size_t i = first; i < end; ++i)
-                t.hardLinks.emplace(fileLocations[i].second, Tree::HardLink{group, bytes});
+                t.RegisterLink(fileLocations[i].second, Tree::HardLink{group, bytes});
         }
         first = end;
     }
     decltype(fileLocations){}.swap(fileLocations);
-    t.Aggregate();
+    if (!t.Aggregate(prog)) return false;
     if (opt.includePseudo) AddPseudoNodes(t);
     return true;
 }
@@ -991,24 +745,50 @@ struct DataExtent
 
 struct MftName
 {
-    std::wstring name;
     uint64_t parentRef = 0;
+    uint32_t offset = 0;
+    uint16_t length = 0;
     uint8_t priority = 0;
+
+    std::wstring_view Text(const NamePool& pool) const { return pool.View(offset, length); }
 };
 
 struct MftEntry
 {
     MftName primary;
     std::unique_ptr<std::vector<MftName>> aliases;
-    bool isDir = false;
-    bool hasStdInfo = false;
-    bool hasAttrList = false;
-    bool compressed = false;
-    bool sparse = false;
+    bool isDir : 1 = false;
+    bool hasStdInfo : 1 = false;
+    bool hasAttrList : 1 = false;
+    bool compressed : 1 = false;
+    bool sparse : 1 = false;
+    DWORD attrs = 0;
     int64_t alloc = 0;
     int64_t real = 0;
-    DWORD attrs = 0;
     FILETIME created{}, modified{}, accessed{};
+};
+
+// Random access is required until extension records and parents are resolved.
+// Free a block at a time during sequential emission without moving live entries.
+class MftEntries
+{
+    static constexpr size_t kBlock = 16384;
+    std::vector<std::unique_ptr<MftEntry[]>> blocks_;
+    size_t size_ = 0;
+
+public:
+    size_t size() const { return size_; }
+    size_t capacity() const { return blocks_.size() * kBlock; }
+    MftEntry& operator[](size_t i) { return blocks_[i / kBlock][i % kBlock]; }
+    void push_back(MftEntry&& e)
+    {
+        if (size_ == capacity()) blocks_.push_back(std::make_unique<MftEntry[]>(kBlock));
+        (*this)[size_++] = std::move(e);
+    }
+    void ReleaseBefore(size_t i)
+    {
+        if (i && i % kBlock == 0) blocks_[i / kBlock - 1].reset();
+    }
 };
 
 struct AttrListRef
@@ -1196,7 +976,7 @@ uint8_t FileNamePriority(uint8_t ns)
     return 1;                           // DOS 8.3
 }
 
-MftName ReadMftName(const uint8_t* rec, DWORD attrLen)
+const uint8_t* MftNameValue(const uint8_t* rec, DWORD attrLen)
 {
     if (attrLen < 0x18) return {};
     WORD off = *(const WORD*)(rec + 0x14);
@@ -1204,23 +984,29 @@ MftName ReadMftName(const uint8_t* rec, DWORD attrLen)
     const uint8_t* value = rec + off;
     uint8_t count = value[0x40], ns = value[0x41];
     if (!count || ns > 3 || off + 0x42u + count * 2u > attrLen) return {};
-    return {std::wstring((const wchar_t*)(value + 0x42), count),
-            *(const uint64_t*)value, FileNamePriority(ns)};
+    return value;
 }
 
-void AddMftName(MftEntry& entry, MftName name)
+MftName StoreName(const uint8_t* value, NamePool& pool)
 {
-    if (name.name.empty()) return;
+    const auto count = value[0x40], ns = value[0x41];
+    const auto offset = pool.Append({(const wchar_t*)(value + 0x42), count});
+    return {*(const uint64_t*)value, offset, count, FileNamePriority(ns)};
+}
+
+void AddMftName(MftEntry& entry, MftName name, const NamePool& pool)
+{
+    if (!name.length) return;
     if (name.priority > entry.primary.priority) std::swap(name, entry.primary);
-    if (entry.isDir || name.priority <= 1 || (name.name == entry.primary.name &&
+    if (entry.isDir || name.priority <= 1 || (name.Text(pool) == entry.primary.Text(pool) &&
         name.parentRef == entry.primary.parentRef)) return;
     if (!entry.aliases) entry.aliases = std::make_unique<std::vector<MftName>>();
     for (const auto& alias : *entry.aliases)
-        if (alias.parentRef == name.parentRef && alias.name == name.name) return;
+        if (alias.parentRef == name.parentRef && alias.Text(pool) == name.Text(pool)) return;
     entry.aliases->push_back(std::move(name));
 }
 
-bool IsNtfsMetadataName(const std::wstring& name)
+bool IsNtfsMetadataName(std::wstring_view name)
 {
     if (name.empty() || name[0] != L'$') return false;
     static const wchar_t* const kMeta[] = {
@@ -1230,7 +1016,7 @@ bool IsNtfsMetadataName(const std::wstring& name)
         L"$Tops", L"$Repair", L"$Verify", L"$Config", L"$Map", L"$Bad"
     };
     for (const wchar_t* m : kMeta)
-        if (_wcsicmp(name.c_str(), m) == 0) return true;
+        if (name.size() == wcslen(m) && _wcsnicmp(name.data(), m, name.size()) == 0) return true;
     return false;
 }
 
@@ -1480,6 +1266,7 @@ void FinalizeMftEntrySizes(MftEntry& e, std::vector<DataExtent>& exts, int clust
         while (end < exts.size() && exts[end].stream == exts[pos].stream) ++end;
         auto size = MeasureMftStream(std::span(exts).subspan(pos, end - pos), cluster);
         const auto& name = exts[pos].stream;
+        if (scanAds && !name.empty()) e.attrs |= kHasNamedStream;
         if (name.empty())
         {
             e.real = size.real;
@@ -1626,7 +1413,7 @@ bool ReadMftRuns(HANDLE h, int64_t mftStartLcn, int cluster, DWORD recSize, std:
 
 // Parses a single extension record's attributes into ExtRecordInfo.
 void ParseMftAttributes(const uint8_t* rec, DWORD recSize, int cluster,
-                               uint64_t extRecNo, uint64_t baseRecNo, ExtRecordInfo& ext, bool scanAds)
+                               uint64_t extRecNo, uint64_t baseRecNo, ExtRecordInfo& ext, bool scanAds, NamePool& pool)
 {
     ext.hasStdInfo = false;
     ext.hasAttrList = false;
@@ -1634,6 +1421,7 @@ void ParseMftAttributes(const uint8_t* rec, DWORD recSize, int cluster,
     ext.dataExtents.clear();
     ext.extRecNo = extRecNo;
     ext.baseRecNo = baseRecNo;
+    const uint8_t* dosName = nullptr;
 
     ParseAttributes(rec, recSize, 0, [&](DWORD type, bool nonRes, DWORD aoff, DWORD attrLen)
     {
@@ -1652,8 +1440,13 @@ void ParseMftAttributes(const uint8_t* rec, DWORD recSize, int cluster,
         }
         else if (type == ATTR_FILE_NAME && !nonRes)
         {
-            auto name = ReadMftName(rec + aoff, attrLen);
-            if (!name.name.empty()) ext.names.push_back(std::move(name));
+            // Keep an 8.3 name only as a fallback. A record buffer is valid
+            // until this function returns, so defer copying the short name.
+            if (const auto* value = MftNameValue(rec + aoff, attrLen))
+            {
+                if (value[0x41] != 2) ext.names.push_back(StoreName(value, pool));
+                else if (!dosName) dosName = value;
+            }
         }
         else if (type == ATTR_ATTRIBUTE_LIST)
             ext.hasAttrList = true;
@@ -1664,9 +1457,10 @@ void ParseMftAttributes(const uint8_t* rec, DWORD recSize, int cluster,
                 ext.dataExtents.push_back(std::move(d));
         }
     });
+    if (dosName && ext.names.empty()) ext.names.push_back(StoreName(dosName, pool));
 }
 
-void ApplyMftAttributes(MftEntry& e, ExtRecordInfo& attrs)
+void ApplyMftAttributes(MftEntry& e, ExtRecordInfo& attrs, const NamePool& pool)
 {
     if (!e.hasStdInfo && attrs.hasStdInfo)
     {
@@ -1676,11 +1470,11 @@ void ApplyMftAttributes(MftEntry& e, ExtRecordInfo& attrs)
         e.attrs = attrs.attrs;
         e.hasStdInfo = true;
     }
-    for (auto& name : attrs.names) AddMftName(e, std::move(name));
+    for (auto& name : attrs.names) AddMftName(e, name, pool);
 }
 
 #ifdef SS_TEST_HOOKS
-bool ParseMftRecord(uint8_t* rec, DWORD recSize, int cluster, MftEntry& e, bool scanAds)
+bool ParseMftRecord(uint8_t* rec, DWORD recSize, int cluster, MftEntry& e, bool scanAds, NamePool& pool)
 {
     if (recSize < 0x38 || !ApplyFixup(rec, recSize)) return false;
     WORD flags = *(const WORD*)(rec + 0x16);
@@ -1688,9 +1482,9 @@ bool ParseMftRecord(uint8_t* rec, DWORD recSize, int cluster, MftEntry& e, bool 
     e.isDir = (flags & 0x2) != 0;
     e.attrs = FILE_ATTRIBUTE_NORMAL;
     ExtRecordInfo attrs;
-    ParseMftAttributes(rec, recSize, cluster, 0, 0, attrs, scanAds);
-    ApplyMftAttributes(e, attrs);
-    if (e.primary.name.empty() || IsNtfsMetadataName(e.primary.name)) return false;
+    ParseMftAttributes(rec, recSize, cluster, 0, 0, attrs, scanAds, pool);
+    ApplyMftAttributes(e, attrs, pool);
+    if (!e.primary.length || IsNtfsMetadataName(e.primary.Text(pool))) return false;
     FinalizeMftEntrySizes(e, attrs.dataExtents, cluster, scanAds);
     return true;
 }
@@ -1765,8 +1559,12 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
 
     constexpr uint64_t mask = 0xFFFFFFFFFFFFull;
     const size_t estRecords = (size_t)std::min<int64_t>(mftBytes / recSize, 256LL * 1024);
-    std::vector<MftEntry> entries;
-    entries.reserve(estRecords);
+    // The final tree can take ownership of whole-volume names. Scoped scans
+    // copy only names that survive ancestry resolution into the result.
+    const bool wholeVolume = IsWholeVolumePath(path);
+    NamePool temporaryNames;
+    NamePool& pool = wholeVolume ? t.names : temporaryNames;
+    MftEntries entries;
     std::vector<uint64_t> refs;
     refs.reserve(estRecords);
 
@@ -1818,7 +1616,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
             // Collect its attributes so we can merge them back into its base record.
             if (baseRecNo < 16 && baseRecNo != 5) return;
             ExtRecordInfo ext;
-            ParseMftAttributes(rec, recSize, cluster, recNo, baseRef, ext, opt.scanAds);
+            ParseMftAttributes(rec, recSize, cluster, recNo, baseRef, ext, opt.scanAds, pool);
             if (ext.hasStdInfo || !ext.names.empty() || !ext.dataExtents.empty())
                 extRecords.push_back(std::move(ext));
             return;
@@ -1830,8 +1628,8 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
         MftEntry e;
         e.isDir = (flags & 0x2) != 0;
         e.attrs = FILE_ATTRIBUTE_NORMAL;
-        ParseMftAttributes(rec, recSize, cluster, recNo, 0, localAttrs, opt.scanAds);
-        ApplyMftAttributes(e, localAttrs);
+        ParseMftAttributes(rec, recSize, cluster, recNo, 0, localAttrs, opt.scanAds, pool);
+        ApplyMftAttributes(e, localAttrs, pool);
 
         e.hasAttrList = localAttrs.hasAttrList;
         if (e.hasAttrList) ParseAttributes(rec, recSize, 0, [&](DWORD type, bool nonRes, DWORD aoff, DWORD attrLen)
@@ -1847,8 +1645,8 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
             }
         });
 
-        if (recNo != 5 && e.primary.name.empty() && !e.hasAttrList) return;
-        if (recNo != 5 && IsNtfsMetadataName(e.primary.name)) return;
+        if (recNo != 5 && !e.primary.length && !e.hasAttrList) return;
+        if (recNo != 5 && IsNtfsMetadataName(e.primary.Text(pool))) return;
 
         if (e.hasAttrList)
         {
@@ -1936,14 +1734,27 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
         }
     }
 
-    if (incomplete || left != 0 || entries.empty()) { CloseHandle(h); return fail(ScanIssue::MftCoverage); }
+    if (incomplete || left != 0 || !entries.size()) { CloseHandle(h); return fail(ScanIssue::MftCoverage); }
     chunk.reset();
     if (prog) prog->SetStage(ScanProgress::Stage::BuildingTree);
 
-    // The linear pass keeps refs in record number order.
+    // Dense volumes benefit from direct parent lookup. On sparse volumes
+    // bound the extra space and fall back to the already sorted references.
+    const auto recordCount = static_cast<size_t>(mftBytes / recSize);
+    std::vector<uint32_t> byRecord;
+    if (recordCount <= refs.size() * 2)
+    {
+        byRecord.resize(recordCount, kNone);
+        for (uint32_t i = 0; i < refs.size(); ++i) byRecord[refs[i] & mask] = i;
+    }
     auto lookupBase = [&](uint64_t ref) -> uint32_t
     {
         uint64_t key = ref & mask;
+        if (!byRecord.empty())
+        {
+            const auto i = key < byRecord.size() ? byRecord[key] : kNone;
+            return i != kNone && (ref == key || refs[i] == ref) ? i : kNone;
+        }
         auto it = std::lower_bound(refs.begin(), refs.end(), key,
             [](uint64_t candidate, uint64_t record) { return (candidate & 0xFFFFFFFFFFFFull) < record; });
         if (it != refs.end() && (*it & mask) == key && (ref == key || ref == *it))
@@ -1984,13 +1795,14 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
             bool addedAny = false;
             for (uint64_t extRecNo : missingExts)
             {
+                if (prog && prog->CancellationRequested()) { CloseHandle(h); return false; }
                 if (!ReadMftRecordByNumber(h, runs, cluster, recSize, extRecNo, tmpRec)) continue;
                 WORD flags = *(const WORD*)(tmpRec.data() + 0x16);
                 if (!(flags & 0x1)) continue;
                 uint64_t baseRef = *(const uint64_t*)(tmpRec.data() + 0x20);
                 if ((baseRef & mask) == 0) continue;
                 ExtRecordInfo ext;
-                ParseMftAttributes(tmpRec.data(), recSize, cluster, extRecNo, baseRef, ext, opt.scanAds);
+                ParseMftAttributes(tmpRec.data(), recSize, cluster, extRecNo, baseRef, ext, opt.scanAds, pool);
                 if (ext.hasStdInfo || !ext.names.empty() || !ext.dataExtents.empty())
                 {
                     extRecords.push_back(std::move(ext));
@@ -2021,7 +1833,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
         extMerged[extIdx] = 1;
 
         MftEntry& base = entries[baseIdx];
-        ApplyMftAttributes(base, ext);
+        ApplyMftAttributes(base, ext, pool);
 
         if (!ext.dataExtents.empty())
         {
@@ -2084,6 +1896,9 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
         }
     }
 
+    decltype(extMap){}.swap(extMap);
+    decltype(extMerged){}.swap(extMerged);
+    decltype(attrListRefs){}.swap(attrListRefs);
     decltype(extRecords){}.swap(extRecords);
     decltype(baseMultiExtents){}.swap(baseMultiExtents);
     decltype(alPayload){}.swap(alPayload);
@@ -2094,7 +1909,7 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
     // Find the scope from directory records before allocating any display nodes.
     uint32_t focus = volumeRoot;
     std::wstring rootName = std::wstring(1, drv) + L":\\";
-    if (!IsWholeVolumePath(path))
+    if (!wholeVolume)
     {
         const std::wstring inputPath = ToLongPath(path);
         std::wstring cleanPath = StripLongPrefix(inputPath);
@@ -2127,13 +1942,15 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
         focus = kNone;
         for (uint32_t i = 0; i < entries.size(); ++i)
         {
+            if (prog && !(i % 4096) && prog->CancellationRequested()) return false;
             uint32_t cur = i;
             for (size_t remaining = parts.size(); remaining > 0; --remaining)
             {
                 if (cur == kNone || cur == volumeRoot) break;
                 const auto& e = entries[cur];
                 if (!e.isDir || (e.attrs & FILE_ATTRIBUTE_REPARSE_POINT) ||
-                    _wcsicmp(e.primary.name.c_str(), parts[remaining - 1].c_str()) != 0) break;
+                    e.primary.length != parts[remaining - 1].size() ||
+                    _wcsnicmp(e.primary.Text(pool).data(), parts[remaining - 1].data(), e.primary.length) != 0) break;
                 cur = lookupBase(e.primary.parentRef);
                 if (remaining == 1 && cur == volumeRoot) focus = i;
             }
@@ -2149,24 +1966,10 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
     reach[focus] = 2;
     std::vector<uint32_t> chain;
     size_t scopeDirs = 1;
-    const bool wholeVolume = focus == volumeRoot;
-    // Include aliases and virtual nodes in the whole-volume reservation. A
-    // shortfall at the end would otherwise double the node or name storage.
-    size_t volumeNodes = entries.size() + (opt.includePseudo ? 2 : 0);
-    size_t volumeNameUnits = rootName.size();
-    if (opt.includePseudo) volumeNameUnits += std::size(kFreeSpaceName) + std::size(kUnknownSpaceName) - 2;
     for (uint32_t i = 0; i < entries.size(); ++i)
     {
+        if (prog && !(i % 4096) && prog->CancellationRequested()) return false;
         const auto& entry = entries[i];
-        if (wholeVolume)
-        {
-            volumeNameUnits += entry.primary.name.size();
-            if (entry.aliases)
-            {
-                volumeNodes += entry.aliases->size();
-                for (const auto& alias : *entry.aliases) volumeNameUnits += alias.name.size();
-            }
-        }
         if (reach[i] || !entry.isDir) continue;
         chain.clear();
         uint32_t cur = i;
@@ -2175,8 +1978,8 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
         {
             if (reach[cur] == 2) { result = 2; break; }
             const auto& e = entries[cur];
-            if (reach[cur] != 0 || cur == volumeRoot || !e.isDir || e.primary.name.empty() ||
-                IsNtfsMetadataName(e.primary.name)) break;
+            if (reach[cur] != 0 || cur == volumeRoot || !e.isDir || !e.primary.length ||
+                IsNtfsMetadataName(e.primary.Text(pool))) break;
             reach[cur] = 1;
             chain.push_back(cur);
             cur = lookupBase(e.primary.parentRef);
@@ -2190,21 +1993,28 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
     t.volumeFs = vi.fs;
     t.volumeTotal = vi.total;
     t.volumeFree = vi.free;
-    if (wholeVolume)
+    t.nodes.reserve(wholeVolume ? entries.size() : scopeDirs);
+    const auto addName = [&](uint32_t parent, const MftName& name, Kind kind)
     {
-        t.nodes.reserve(volumeNodes);
-        t.names.reserve(volumeNameUnits);
-    }
-    else
-        t.nodes.reserve(scopeDirs);
+        if (!wholeVolume) return t.AddNode(parent, name.Text(pool), kind);
+        const auto id = t.AddNode(parent, {}, kind);
+        auto& n = t.nodes.edit(id);
+        n.nameOff = name.offset;
+        n.nameLen = name.length;
+        return id;
+    };
     t.root = t.AddNode(kNone, rootName, focus == volumeRoot ? Kind::Drive : Kind::Folder);
     std::vector<uint32_t> nodeOf(entries.size(), kNone);
     nodeOf[focus] = t.root;
     for (uint32_t i = 0; i < entries.size(); ++i)
         if (reach[i] == 2 && i != focus)
-            nodeOf[i] = t.AddNode(kNone, entries[i].primary.name, Kind::Folder);
+            nodeOf[i] = addName(kNone, entries[i].primary, Kind::Folder);
+    decltype(reach){}.swap(reach);
+    // Parent lookups need only the record references and nodeOf now.
+    // Retire intermediate records as final nodes are emitted.
     for (uint32_t i = 0; i < entries.size(); ++i)
     {
+        entries.ReleaseBefore(i);
         if (prog && (i % 4096) == 0 && prog->CancellationRequested()) return false;
         if (i == focus) continue;
         const auto& e = entries[i];
@@ -2212,10 +2022,10 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
         {
             if (nodeOf[i] == kNone) continue;
             uint32_t parent = nodeOf[lookupBase(e.primary.parentRef)];
-            Node& n = t.nodes[nodeOf[i]];
+            Node& n = t.nodes.edit(nodeOf[i]);
             n.parent = parent;
             n.nextSibling = t.nodes[parent].firstChild;
-            t.nodes[parent].firstChild = nodeOf[i];
+            t.nodes.edit(parent).firstChild = nodeOf[i];
             n.attrs = e.attrs;
             n.created = e.created;
             n.modified = e.modified;
@@ -2227,11 +2037,11 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
         uint32_t first = kNone;
         auto addFileName = [&](const MftName& name)
         {
-            if (name.name.empty() || IsNtfsMetadataName(name.name)) return;
+            if (!name.length || IsNtfsMetadataName(name.Text(pool))) return;
             uint32_t parent = lookupBase(name.parentRef);
             if (parent == kNone || nodeOf[parent] == kNone) return;
-            uint32_t idx = t.AddNode(nodeOf[parent], name.name, Kind::File);
-            Node& n = t.nodes[idx];
+            uint32_t idx = addName(nodeOf[parent], name, Kind::File);
+            Node& n = t.nodes.edit(idx);
             n.size = e.real;
             n.disk = e.alloc;
             n.attrs = e.attrs;
@@ -2241,8 +2051,8 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
             if (first == kNone) first = idx;
             else
             {
-                t.hardLinks.try_emplace(first, Tree::HardLink{first, e.alloc});
-                t.hardLinks.emplace(idx, Tree::HardLink{first, e.alloc});
+                t.RegisterLink(first, Tree::HardLink{first, e.alloc});
+                t.RegisterLink(idx, Tree::HardLink{first, e.alloc});
             }
             if (prog)
             {
@@ -2255,7 +2065,12 @@ bool ScanMftEx(const std::wstring& path, const ScanOptions& opt, const VolumeInf
             for (const auto& name : *e.aliases) addFileName(name);
     }
 
-    t.Aggregate();
+    entries = {};
+    decltype(byRecord){}.swap(byRecord);
+    decltype(refs){}.swap(refs);
+    decltype(nodeOf){}.swap(nodeOf);
+    temporaryNames.clear();
+    if (!t.Aggregate(prog)) return false;
     if (opt.includePseudo) AddPseudoNodes(t);
     return true;
 }
@@ -2321,13 +2136,14 @@ bool MftParseRecordForTest(void* record, unsigned recSize, int cluster,
 {
     if (!record || recSize < 0x38) return false;
     MftEntry e;
-    if (!ParseMftRecord((uint8_t*)record, recSize, cluster, e, scanAds)) return false;
+    NamePool pool;
+    if (!ParseMftRecord((uint8_t*)record, recSize, cluster, e, scanAds, pool)) return false;
     if (pathCount) *pathCount = 1 + (e.aliases ? e.aliases->size() : 0);
     if (nameOut && nameCap > 0)
     {
-        int n = (int)e.primary.name.size();
+        int n = (int)e.primary.length;
         if (n > nameCap - 1) n = nameCap - 1;
-        for (int i = 0; i < n; ++i) nameOut[i] = e.primary.name[i];
+        for (int i = 0; i < n; ++i) nameOut[i] = e.primary.Text(pool)[i];
         nameOut[n] = 0;
     }
     if (isDir) *isDir = e.isDir ? 1 : 0;

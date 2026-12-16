@@ -15,6 +15,6 @@ struct ReportOptions {
 };
 
 const wchar_t* ReportExtension(ReportFormat format);
-bool WriteReport(const Tree& tree, const ReportOptions& options, const std::wstring& path);
+bool WriteReport(const TreeView& tree, const ReportOptions& options, const std::wstring& path);
 
 } // namespace ss

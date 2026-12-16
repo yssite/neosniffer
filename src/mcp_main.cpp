@@ -287,7 +287,7 @@ static std::wstring NormalizePathForMatch(std::wstring p)
     return p;
 }
 
-static bool GetTree(const std::wstring& pathIn, std::shared_ptr<Tree>& out, std::wstring& error, bool refresh = false)
+static bool GetTree(const std::wstring& pathIn, std::shared_ptr<Tree>& out, std::wstring& error, ScanProgress* progress = nullptr, bool* usedMft = nullptr)
 {
     std::wstring path = Trim(pathIn);
     if (path.empty()) { error = L"path is required"; return false; }
@@ -301,7 +301,7 @@ static bool GetTree(const std::wstring& pathIn, std::shared_ptr<Tree>& out, std:
         return _wcsicmp(entry.path.c_str(), normKey.c_str()) == 0;
     });
     if (cached != g_cache.end()) {
-        if (!refresh) {
+        if (!progress) {
             g_cache.splice(g_cache.begin(), g_cache, cached);
             out = g_cache.front().tree;
             return true;
@@ -314,7 +314,7 @@ static bool GetTree(const std::wstring& pathIn, std::shared_ptr<Tree>& out, std:
         ? ScanOptions::Auto : ScanOptions::Fast;
     opt.includePseudo = false;
     opt.scanAds = g_cfg.scanAds;
-    if (!ScanPath(path, opt, *tree, nullptr, nullptr))
+    if (!ScanPath(path, opt, *tree, progress, usedMft))
     {
         error = L"scan failed: " + path;
         return false;
@@ -323,7 +323,7 @@ static bool GetTree(const std::wstring& pathIn, std::shared_ptr<Tree>& out, std:
     const size_t bytes = sizeof(CacheEntry) + sizeof(Tree) +
         tree->nodes.capacity() * sizeof(Node) + tree->names.capacity() * sizeof(wchar_t) +
         (normKey.capacity() + tree->rootPath.capacity() + tree->volumeFs.capacity()) * sizeof(wchar_t) +
-        tree->hardLinks.size() * (sizeof(decltype(tree->hardLinks)::value_type) + 5 * sizeof(void*));
+        tree->HardLinks().size() * (sizeof(Tree::LinkMap::value_type) + 5 * sizeof(void*));
     if (bytes <= kCacheBudget)
     {
         size_t retained = 0;
@@ -434,21 +434,17 @@ static std::string ToolScan(const json::Value& args)
     if (path.empty()) return ToolResult("path is required", true);
     std::shared_ptr<Tree> t;
     std::wstring err;
-    if (!GetTree(path, t, err, true)) return ToolResult(json::W2U(err), true);
-
-    int64_t files = 0, dirs = 0;
-    std::vector<uint32_t> all;
-    CollectAll(*t, t->root, all);
-    for (uint32_t n : all) {
-        if (t->nodes[n].IsFile()) ++files;
-        else if (t->nodes[n].IsFolder()) ++dirs;
-    }
+    ScanProgress progress;
+    bool usedMft = false;
+    if (!GetTree(path, t, err, &progress, &usedMft)) return ToolResult(json::W2U(err), true);
 
     VolumeInfo vi = QueryVolume(path);
     std::string o = "{";
     o += "\"root\":" + json::Esc(t->Path(t->root));
-    o += ",\"files\":" + std::to_string(files);
-    o += ",\"folders\":" + std::to_string(dirs);
+    o += ",\"scan_mode\":" + json::Escape(usedMft ? "mft" : "fast");
+    o += ",\"incomplete_directories\":" + std::to_string(progress.incompleteDirectories);
+    o += ",\"files\":" + std::to_string(t->files);
+    o += ",\"folders\":" + std::to_string(t->folders);
     o += ",\"total_size\":" + std::to_string(t->nodes[t->root].size);
     o += ",\"total_disk_size\":" + std::to_string(t->nodes[t->root].disk);
     o += ",\"total_human\":" + json::Esc(FmtSize(t->nodes[t->root].disk));
@@ -487,6 +483,34 @@ static std::string ToolListChildren(const json::Value& args)
     return JsonResult(o);
 }
 
+// MCP trees are immutable and contain no detached entries. Visit the arena
+// once and keep only the best limit matches, with the smallest at the front.
+static std::vector<uint32_t> LargestNodes(const Tree& tree, int limit, bool files, const FilterExpr* filter = nullptr)
+{
+    std::vector<uint32_t> hits;
+    if (limit <= 0) return hits;
+    hits.reserve(limit);
+    auto larger = [&](uint32_t a, uint32_t b) {
+        return tree.nodes[a].disk > tree.nodes[b].disk;
+    };
+    for (uint32_t i = 0; i < tree.nodes.size(); ++i)
+    {
+        const Node& node = tree.nodes[i];
+        if (i == tree.root || !(files ? node.IsFile() : node.IsFolder())) continue;
+        if ((int)hits.size() == limit && !larger(i, hits.front())) continue;
+        if (filter && !filter->Matches(tree, i, g_cfg.classes)) continue;
+        if ((int)hits.size() == limit)
+        {
+            std::pop_heap(hits.begin(), hits.end(), larger);
+            hits.pop_back();
+        }
+        hits.push_back(i);
+        std::push_heap(hits.begin(), hits.end(), larger);
+    }
+    std::sort_heap(hits.begin(), hits.end(), larger);
+    return hits;
+}
+
 static std::string ToolLargest(const json::Value& args, bool files)
 {
     std::wstring path = json::U2W(args["path"].AsString());
@@ -495,19 +519,7 @@ static std::string ToolLargest(const json::Value& args, bool files)
     std::wstring err;
     if (!GetTree(path, t, err)) return ToolResult(json::W2U(err), true);
 
-    std::vector<uint32_t> all;
-    CollectAll(*t, t->root, all);
-    std::vector<uint32_t> hits;
-    for (uint32_t n : all)
-    {
-        if (n == t->root) continue;
-        if (files && !t->nodes[n].IsFile()) continue;
-        if (!files && !t->nodes[n].IsFolder()) continue;
-        hits.push_back(n);
-    }
-    std::sort(hits.begin(), hits.end(), [&](uint32_t a, uint32_t b) { return t->nodes[a].disk > t->nodes[b].disk; });
-    if ((int)hits.size() > limit) hits.resize((size_t)std::max(0, limit));
-
+    const auto hits = LargestNodes(*t, limit, files);
     std::string o = "{\"items\":[";
     for (size_t i = 0; i < hits.size(); ++i)
     {
@@ -529,17 +541,7 @@ static std::string ToolSearch(const json::Value& args)
     FilterExpr fx = FilterExpr::Parse(expr);
     if (fx.empty()) return ToolResult("filter is required", true);
 
-    std::vector<uint32_t> all;
-    CollectAll(*t, t->root, all);
-    std::vector<uint32_t> hits;
-    for (uint32_t n : all)
-    {
-        if (!t->nodes[n].IsFile()) continue;
-        if (fx.Matches(*t, n, g_cfg.classes)) hits.push_back(n);
-        if ((int)hits.size() > limit * 20) break;
-    }
-    std::sort(hits.begin(), hits.end(), [&](uint32_t a, uint32_t b) { return t->nodes[a].disk > t->nodes[b].disk; });
-    if ((int)hits.size() > limit) hits.resize((size_t)std::max(0, limit));
+    const auto hits = LargestNodes(*t, limit, true, &fx);
     int64_t sum = 0;
     for (uint32_t n : hits) sum += t->nodes[n].disk;
 
@@ -636,6 +638,10 @@ static std::string ToolDuplicates(const json::Value& args)
     for (uint32_t n : all)
     {
         if (!t->nodes[n].IsFile() || t->nodes[n].size < minSize) continue;
+        // Keep just the allocation owner for known aliases. For a resident
+        // file with no allocated clusters the group ID is the first path.
+        if (auto link = t->HardLinks().find(n); link != t->HardLinks().end() &&
+            !t->nodes[n].disk && (link->second.bytes > 0 || n != link->second.group)) continue;
         groups[{ Lowercase(t->Name(n)), t->nodes[n].size }].push_back(n);
     }
     struct Group { int64_t size; std::vector<uint32_t> nodes; };
@@ -803,7 +809,7 @@ static std::string Dispatch(const std::string& method, const json::Value& params
  "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"number","default":50}},"required":["path"]}},
 {"name":"largest_folders","description":"列出占用最大的目录。",
  "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"number","default":50}},"required":["path"]}},
-{"name":"search","description":"用 NeoSniffer 过滤器语法（兼容 SpaceSniffer 1.3.0.2）搜索文件，例如 *.iso;>1gb;>1month。",
+{"name":"search","description":"用 NeoSniffer 过滤器语法（兼容 SpaceSniffer 1.3.0.2）搜索文件，例如 *.iso;>1gb;>1month。按占用降序返回，合计只包含返回项。",
  "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"filter":{"type":"string"},"limit":{"type":"number","default":100}},"required":["path","filter"]}},
 {"name":"tree","description":"以缩进文本打印目录树（限制深度与节点数）。",
  "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"depth":{"type":"number","default":2},"max_nodes":{"type":"number","default":500}},"required":["path"]}},

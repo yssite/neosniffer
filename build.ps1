@@ -83,7 +83,7 @@ function Build-Binary {
     New-Item -ItemType Directory -Force -Path $objDir | Out-Null
     $objs = @()
     $i = 0
-    $hotNames = @("core_scan", "core_features", "ui_treemap")
+    $hotNames = @("core_scan", "core_tree", "core_filter", "core_export", "core_snapshot", "ui_treemap", "ui_treemap_layout")
     foreach ($s in $Sources) {
         if (-not (Test-Path $s)) { throw "missing source file: $s" }
         $baseName = [IO.Path]::GetFileNameWithoutExtension($s)
@@ -104,15 +104,29 @@ function Build-Binary {
     return $exe
 }
 
-$guiSources = @(
+$coreSources = @(
+    (Join-Path $srcDir "core_scan.cpp"),
+    (Join-Path $srcDir "core_tree.cpp"),
+    (Join-Path $srcDir "core_filter.cpp"),
+    (Join-Path $srcDir "core_config.cpp"),
+    (Join-Path $srcDir "core_export.cpp"),
+    (Join-Path $srcDir "core_output.cpp")
+)
+
+$snapshotSources = @(
+    (Join-Path $srcDir "core_snapshot.cpp"),
+    (Join-Path $srcDir "snapshot_codec.cpp")
+)
+
+$guiSources = $coreSources + $snapshotSources + @(
     (Join-Path $srcDir "main.cpp"),
     (Join-Path $srcDir "app_cli.cpp"),
-    (Join-Path $srcDir "core_scan.cpp"),
-    (Join-Path $srcDir "core_features.cpp"),
     (Join-Path $srcDir "core_report.cpp"),
-    (Join-Path $srcDir "snapshot_codec.cpp"),
     (Join-Path $srcDir "ui_treemap.cpp"),
+    (Join-Path $srcDir "ui_treemap_layout.cpp"),
     (Join-Path $srcDir "ui_live.cpp"),
+    (Join-Path $srcDir "ui_view.cpp"),
+    (Join-Path $srcDir "ui_drives.cpp"),
     (Join-Path $srcDir "ui_config.cpp"),
     (Join-Path $srcDir "ui_help.cpp"),
     (Join-Path $srcDir "ui_commands.cpp"),
@@ -120,10 +134,7 @@ $guiSources = @(
     (Join-Path $srcDir "i18n.cpp")
 )
 
-$mcpSources = @(
-    (Join-Path $srcDir "core_scan.cpp"),
-    (Join-Path $srcDir "core_features.cpp"),
-    (Join-Path $srcDir "snapshot_codec.cpp"),
+$mcpSources = $coreSources + @(
     (Join-Path $srcDir "mcp_main.cpp")
 )
 
@@ -162,13 +173,8 @@ if ($Test) {
     $mftTestSrc = Join-Path $testDir "mfttest.cpp"
     if (-not (Test-Path $mftTestSrc)) { throw "missing test file: $mftTestSrc" }
     Write-Host "Building unit tests ($Target)..."
-    $testSources = @(
-        (Join-Path $srcDir "core_scan.cpp"),
-        (Join-Path $srcDir "core_features.cpp"),
-        (Join-Path $srcDir "snapshot_codec.cpp"),
-        $mftTestSrc
-    )
-    $testExe = Build-Binary -Name "mfttest" -Subsystem "console" -Sources $testSources -Libs $consoleLibs -ExtraFlags @("-DSS_TEST_HOOKS")
+    $testSources = $coreSources + $snapshotSources + @((Join-Path $srcDir "ui_treemap_layout.cpp"), $mftTestSrc)
+    $testExe = Build-Binary -Name "mfttest" -Subsystem "console" -Sources $testSources -Libs ($consoleLibs + "-luser32") -ExtraFlags @("-DSS_TEST_HOOKS")
     if ($Target -eq "x64" -or $env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
         Write-Host "Running mfttest..."
         & $testExe

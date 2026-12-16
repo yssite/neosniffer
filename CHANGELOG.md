@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-15
+
+### Added
+
+- Show incomplete directory counts in the status bar with a link to the log. MCP scans report the scan method and incomplete directory count.
+- List all open tabs from the tab strip when space runs out.
+
+### Changed
+
+- Share scan metadata with filtered views and copy only edited pages while background readers are active.
+- Pool NTFS names and release intermediate records as the tree is built. Reuse repeated extension lookups during classification.
+- Keep folder and snapshot actions above the drive list. Refresh capacities with F5 on Start.
+- Restore the nearest remaining folder on rescan and warn before discarding color tags.
+- Reuse file classifications and counts when applying unrelated settings. Stream template exports and DU snapshots through a shared atomic writer.
+
+### Fixed
+
+- Use allocated bytes consistently for treemap areas, including sparse files and hard links.
+- Reapply the submitted filter on refresh, update class filters after settings changes and re-evaluate disk filters when hard links transfer allocation.
+- Export valid zero-match reports and report failures to GUI autoclose callers.
+- Keep the active tab and keyboard-selected drive visible.
+- Recognize named streams in attribute filters when stream scanning is enabled.
+- Return the largest matching files across the whole MCP search scope and exclude known hard-link aliases from duplicate estimates.
+
 ## [1.4.1] - 2026-12-11
 
 ### Added

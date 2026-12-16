@@ -1,5 +1,6 @@
 #pragma once
 #include "core.h"
+#include <algorithm>
 
 namespace ss {
 
@@ -30,18 +31,24 @@ public:
 
     bool Write(std::string_view data)
     {
-        if (data.empty()) return Good();
-        DWORD written = 0;
-        return Good() && WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
-               written == data.size();
+        if (!Good()) return false;
+        while (!data.empty())
+        {
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(data.size(), 16u * 1024 * 1024));
+            DWORD written = 0;
+            if (!WriteFile(file, data.data(), chunk, &written, nullptr) || !written) return false;
+            data.remove_prefix(written);
+        }
+        return true;
     }
 
-    bool Commit()
+    bool Commit(bool durable = false)
     {
-        if (!Good()) return false;
+        if (!Good() || (durable && !FlushFileBuffers(file))) return false;
         const bool closed = CloseHandle(file) != FALSE;
         file = INVALID_HANDLE_VALUE;
-        if (!closed || !MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING))
+        if (!closed || !MoveFileExW(temporary.c_str(), destination.c_str(),
+                                    MOVEFILE_REPLACE_EXISTING | (durable ? MOVEFILE_WRITE_THROUGH : 0)))
             return false;
         temporary.clear();
         return true;
@@ -50,6 +57,25 @@ public:
 private:
     std::wstring destination, temporary;
     HANDLE file = INVALID_HANDLE_VALUE;
+};
+
+// Buffer UTF-16 rows so large exports need neither a second full copy nor
+// a conversion call for every field. Config saves also request durable commit.
+class Utf8OutputFile {
+public:
+    explicit Utf8OutputFile(const std::wstring& path) : file(path), valid(file.Good()) {}
+    bool Good() const { return valid; }
+    int64_t BytesWritten() const { return written; }
+    void Append(std::wstring_view text);
+    bool Commit(bool durable = false);
+
+private:
+    void Flush();
+    AtomicOutputFile file;
+    std::wstring buffer;
+    std::string encoded;
+    int64_t written = 0;
+    bool valid;
 };
 
 } // namespace ss

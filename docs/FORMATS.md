@@ -14,7 +14,7 @@ Filters are shared by the GUI filter bar (`Ctrl+F`), CLI `filter`, and MCP `sear
 | **Filename** | `*.jpg`, `?abc*` | Case-insensitive wildcard (`*`, `?`) matching `Kind::File` node names. |
 | **Folder name** | `\temp`, `\progr*` | Leading `\`; matches any ancestor folder name along the path (up to 512 levels). |
 | **Size** | `[prefix]<\|>N[unit]` | Default compares **allocated disk size** (`disk`). Prefixes `s`, `size`, `filesize`, `logicalsize`, `logical` compare **logical size** (`size`). Units (base 1024): empty/`b`/`byte`/`bytes`, `k`/`kb`, `m`/`mb`, `g`/`gb`, `t`/`tb`. |
-| **Age** | `[prefix]<\|>N[unit]` | Default or `m*` compares modified time; `c*` created time; `a*` accessed time. Units: `s`/`sec`/`second(s)`, `m`/`min`/`minute(s)`, `h`/`hr`/`hour(s)`, `d`/`day(s)`, `w`/`week(s)`, `mo`/`month(s)` (30 d), `y`/`year(s)` (365 d). |
+| **Age** | `[prefix]<\|>N[unit]` | Default or `m*` compares modified time; `c*` created time; `a*` accessed time. Units: `s`/`sec`/`second(s)`, `min`/`minute(s)`, `h`/`hr`/`hour(s)`, `d`/`day(s)`, `w`/`week(s)`, `mo`/`month(s)` (30 d), `y`/`year(s)` (365 d). |
 | **Tag** | `:red`, `:tag:r+y`, `:tag:all` | Matches direct or inherited ancestor tag (`r`/`red`, `y`/`yellow`, `g`/`green`, `b`/`blue`, or `all`). Separators: `+`, `,`, space. |
 | **Attributes** | `:attr:a+h-s`, `:attr:a,h,-s` | Positive flags must all be set; `-`-prefixed flags must all be absent. Flags: `a`/`archive`, `s`/`system`, `r`/`readonly`, `h`/`hidden`, `c`/`compressed`, `e`/`encrypted`, `o`/`offline`, `t`/`temporary`, `ni`/`notindexed`, `sp`/`sparse`, `ads` (`0x80000000u`). |
 | **File class** | `:class:Audio/Music` | Case-insensitive match against configured `FileClasses` names (optional surrounding quotes). |
@@ -92,6 +92,8 @@ All integers are little-endian; max tree depth is `512`. Truncated records or tr
   - `tag: uint8`, `group: int16`
   - `childCount: uint32` (must be `0` for non-folders), followed by `childCount` child nodes.
 
+SSX stores each path’s recorded allocation without hard-link group identity. Re-filtering a snapshot cannot transfer allocation to a different alias.
+
 ### Compressed `.ssx` (`SSZ1`)
 
 A four-byte `SSZ1` signature is followed by blocks. Each block has a little-endian `uint32` decoded length, a `uint32` stored length, and the stored bytes. Each decoded block is 1 MiB except for the last one, which can be shorter. Equal lengths indicate an uncompressed block. Smaller stored blocks use Windows XPRESS Huffman in buffer mode. Concatenating the decoded blocks yields a complete `SSX1` stream. The loader checks framing and the 512 MiB decoded limit before allocating the output buffer.
@@ -117,7 +119,7 @@ A four-byte `SSZ1` signature is followed by blocks. Each block has a little-endi
 - **Settings → General:** Import and Restore Defaults replace the dialog's draft. Restore Defaults preserves the Explorer context-menu selection. Press OK to apply the draft to the active portable configuration. Export writes the current draft to the selected XML file.
 - **Structure:** Root `<SpaceSnifferConfig>` with scalar settings, `<colors>` (`#AARRGGBB` hex colors plus `levelContrast`/`borderContrast`), and `<fileGroups><fileGroup><name/><extensions/><color/></fileGroup></fileGroups>`.
 - **Default file groups:** Pre-1.2.0 stock groups upgrade to the current defaults. Previous stock Video and Archive swatches and the stock ordinary file color upgrade by value. Custom swatches and file-type lists are preserved, and the default Video list includes MXF. An explicitly empty group list stays empty.
-- **Named NTFS streams:** Set `<scanADS>true</scanADS>` to include named file streams in allocated bytes in both scan modes. Logical file size remains the unnamed stream length. In directory mode this adds a metadata query per accessible non-reparse file, so the option is off by default.
+- **Named NTFS streams:** Set `<scanADS>true</scanADS>` to include named file streams in allocated bytes in both scan modes. This also enables `:attr:ads` on files with detected named streams, including resident streams. With stream scanning off, absence of this flag does not establish that a file has no streams. Logical file size remains the unnamed stream length. In directory mode this adds a metadata query per accessible non-reparse file, so the option is off by default.
 - **Compatibility-only keys:** `refreshDelayMs`, `useRealZoom`, `mouseHover`, `logPopup`, `logIssue`, `logWarning` are preserved on load/save for SpaceSniffer XML compatibility even though they are not shown in Settings UI.
 
 ## 5. Command-Line Interface
@@ -137,7 +139,7 @@ Command tokens are case-insensitive. Multiple `scan`/`load` requests open separa
 | `load <file>` | Loads a snapshot (`.ssx`, `.sns`, `.du`). |
 | `filter <expr>` | Attaches a filter expression to the preceding `scan`/`load` request. |
 | `export <name> <outPath>` | Exports the preceding `scan`/`load` result using a named template. |
-| `autoclose` | Closes the GUI after the queued work finishes. Optional with `nogui`. |
+| `autoclose` | Closes the GUI after queued work finishes. Returns 1 on task failure. Filters matching no files produce a valid empty report. Optional with `nogui`. |
 | `help` / `/?` / `-h` / `--help` | Prints English help in the terminal and exits. |
 | `<bare path>` | Existing files are loaded as snapshots. Other paths are scanned. |
 

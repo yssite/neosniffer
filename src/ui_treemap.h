@@ -52,7 +52,7 @@ struct TreemapLayoutOptions
 };
 
 // Lay out nested squarified containers with a top header and padded child area.
-void LayoutTreemap(const ss::Tree& tree, uint32_t focusNode,
+void LayoutTreemap(const ss::TreeView& tree, uint32_t focusNode,
                    double x, double y, double w, double h,
                    const TreemapLayoutOptions& opt,
                    std::vector<TreemapBox>& outBoxes);
@@ -70,7 +70,7 @@ struct TreemapOverlay
     int64_t viewTotalDisk = 0;
 };
 
-void DrawTreemapFrame(HDC dc, HWND view, const RECT& area, const ss::Tree& tree,
+void DrawTreemapFrame(HDC dc, HWND view, const RECT& area, const ss::TreeView& tree,
                       const std::vector<TreemapBox>& boxes, const TreemapStyle& style,
                       const TreemapOverlay& overlay);
 
@@ -85,7 +85,7 @@ public:
     TreemapRenderer& operator=(const TreemapRenderer&) = delete;
 
     TreemapPresent Draw(HWND canvas, HDC metrics, HWND view, const RECT& area,
-                         const ss::Tree& tree, const std::vector<TreemapBox>& boxes,
+                         const ss::TreeView& tree, const std::vector<TreemapBox>& boxes,
                          const TreemapStyle& style, const TreemapOverlay& overlay);
     void Reset();
 
@@ -100,7 +100,7 @@ private:
 // ----------------------------------------------------------------------------
 
 // Start a focus transition, returning false when animation is skipped.
-bool TreemapAnimStart(HWND hwnd, const ss::Tree& tree,
+bool TreemapAnimStart(HWND hwnd, const ss::TreeView& tree,
                       uint32_t oldFocus, uint32_t newFocus,
                       const RECT& layoutArea,
                       const std::vector<TreemapBox>& oldBoxes,

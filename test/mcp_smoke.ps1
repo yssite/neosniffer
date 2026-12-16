@@ -11,6 +11,7 @@ $blockedExport = Join-Path $root 'should-not-exist.txt'
 $isolatedExe = Join-Path $root 'NeoSniffer.Mcp.exe'
 $process = New-Object Diagnostics.Process
 $started = $false
+$ranked = @()
 
 function Exchange([string]$line) {
     $process.StandardInput.WriteLine($line)
@@ -57,6 +58,10 @@ try {
     if ($scan.result.isError -or ($scan.result.content[0].text | ConvertFrom-Json).files -ne 1) {
         throw 'Could not scan the isolated Unicode path'
     }
+    $summary = $scan.result.content[0].text | ConvertFrom-Json
+    if ($summary.scan_mode -ne 'fast' -or $summary.incomplete_directories -ne 0) {
+        throw 'Missing scan method or directory completeness'
+    }
     $added = Join-Path $sample 'added.bin'
     [IO.File]::WriteAllBytes($added, [byte[]](4,5))
     $cached = CallTool 5 'tree' @{ path = $sample }
@@ -69,6 +74,17 @@ try {
     if (!$export.result.isError -or (Test-Path -LiteralPath $blockedExport) -or (Get-Item -LiteralPath $file).Length -ne 3) {
         throw 'MCP export did not preserve the read-only boundary'
     }
+    foreach ($i in 1..32) {
+        $path = Join-Path $sample ('item-{0:D2}.dat' -f $i)
+        $ranked += $path
+        [IO.File]::WriteAllBytes($path, (New-Object byte[] ($i * 4096)))
+    }
+    $null = CallTool 8 'scan' @{ path = $sample }
+    $search = CallTool 9 'search' @{ path = $sample; filter = '*.dat'; limit = 1 }
+    $result = $search.result.content[0].text | ConvertFrom-Json
+    if ($result.count -ne 1 -or $result.items[0].name -ne 'item-32.dat') {
+        throw 'Search did not consider all matching files before applying the limit'
+    }
     Write-Host 'MCP smoke passed (handshake, 11 tools, request errors and recovery, Unicode, cache refresh, read-only export).'
 } finally {
     if ($started -and !$process.HasExited) {
@@ -76,6 +92,7 @@ try {
         if (!$process.WaitForExit(2000)) { $process.Kill(); $process.WaitForExit() }
     }
     $process.Dispose()
+    foreach ($path in $ranked) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path } }
     foreach ($path in @($blockedExport, $added, $file, $isolatedExe, $sample, $root)) {
         if ($path -and (Test-Path -LiteralPath $path)) { Remove-Item -LiteralPath $path }
     }

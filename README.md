@@ -41,6 +41,8 @@ Choose **x64** for most PCs, or **ARM64** for Windows on Arm devices such as tho
 .\NeoSniffer.exe help | Out-Host
 ```
 
+On Start, press `F5` to refresh drive capacity. In a live scan, `F5` rescans with the last applied filter and returns to the closest surviving folder. Files with zero allocated bytes remain in counts and reports but occupy no treemap area. Use the tab strip’s `…` button to reach hidden tabs.
+
 Press `F1` to open the built-in help for detailed usage instructions.
 
 Use **Settings → General → Shortcuts** to create a Start menu or desktop shortcut for this copy. The shortcut takes effect immediately. If an item with the same name exists, move or rename it before creating a new shortcut.

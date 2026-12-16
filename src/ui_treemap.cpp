@@ -8,9 +8,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <type_traits>
+#include "ui_treemap_geometry.h"
 
 namespace ss::ui {
+using namespace geometry;
 namespace {
 
 struct ReleaseCom
@@ -41,11 +42,6 @@ inline int FloorInt(double v)
     return (v < static_cast<double>(i)) ? (i - 1) : i;
 }
 
-inline int RoundInt(double v)
-{
-    return (v >= 0.0) ? static_cast<int>(v + 0.5) : static_cast<int>(v - 0.5);
-}
-
 inline BYTE ClampByte(int v)
 {
     return static_cast<BYTE>(ClampVal(v, 0, 255));
@@ -61,11 +57,6 @@ inline double SqrtD(double x)
     return g;
 }
 
-inline int ScalePx(int px, int dpi)
-{
-    return MulDiv(px, (dpi > 0) ? dpi : 96, 96);
-}
-
 inline int RectW(const RECT& r) { return r.right - r.left; }
 inline int RectH(const RECT& r) { return r.bottom - r.top; }
 
@@ -73,130 +64,6 @@ inline bool RectIntersects(const RECT& a, const RECT& b)
 {
     return a.left < b.right && a.right > b.left &&
            a.top < b.bottom && a.bottom > b.top;
-}
-
-// ============================================================================
-// Tree node, path, and time helpers. Node names are accessed without heap allocation.
-// ============================================================================
-
-struct WStrSpan
-{
-    const wchar_t* data = nullptr;
-    size_t         len  = 0;
-};
-
-inline WStrSpan GetNodeNameSpan(const ss::Tree& tree, uint32_t node)
-{
-    if (!tree.Valid(node)) return {};
-    const ss::Node& n = tree.nodes[node];
-    size_t off = static_cast<size_t>(n.nameOff);
-    size_t len = static_cast<size_t>(n.nameLen);
-    if (off + len > tree.names.size()) return {};
-    return { tree.names.data() + off, len };
-}
-
-template <typename TStr>
-inline std::wstring ToWString(const TStr& s)
-{
-    if constexpr (requires { std::wstring(s); }) {
-        return std::wstring(s);
-    } else if constexpr (requires { s.data(); s.size(); }) {
-        return std::wstring(s.data(), s.size());
-    } else {
-        return std::wstring();
-    }
-}
-
-template <typename K>
-inline bool IsKindDrive(K k)
-{
-    if constexpr (std::is_integral_v<K>) return static_cast<ss::Kind>(k) == ss::Kind::Drive;
-    else if constexpr (requires { K::Drive; }) return k == K::Drive;
-    else return false;
-}
-
-template <typename K>
-inline bool IsKindFolder(K k)
-{
-    if constexpr (std::is_integral_v<K>) return static_cast<ss::Kind>(k) == ss::Kind::Folder;
-    else if constexpr (requires { K::Folder; }) return k == K::Folder;
-    else return false;
-}
-
-template <typename K>
-inline bool IsKindFree(K k)
-{
-    if constexpr (std::is_integral_v<K>) return static_cast<ss::Kind>(k) == ss::Kind::FreeSpace;
-    else if constexpr (requires { K::FreeSpace; }) return k == K::FreeSpace;
-    else return false;
-}
-
-template <typename K>
-inline bool IsKindUnknown(K k)
-{
-    if constexpr (std::is_integral_v<K>) {
-        auto sk = static_cast<ss::Kind>(k);
-        return sk == ss::Kind::Unknown || sk == ss::Kind::Missing;
-    } else if constexpr (requires { K::Unknown; }) {
-        return k == K::Unknown;
-    } else {
-        return false;
-    }
-}
-
-inline std::wstring GetNodeFullPath(const ss::Tree& tree, uint32_t node)
-{
-    return ToWString(tree.Path(node));
-}
-
-template <typename F>
-inline uint64_t ToFileTimeU64(const F& ft)
-{
-    if constexpr (requires { ft.dwLowDateTime; ft.dwHighDateTime; }) {
-        return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) |
-               static_cast<uint64_t>(ft.dwLowDateTime);
-    } else if constexpr (requires { static_cast<int64_t>(ft); }) {
-        int64_t s = static_cast<int64_t>(ft);
-        if (s <= 0) return 0;
-        uint64_t raw = static_cast<uint64_t>(s);
-        if (raw >= 10000000000000000ULL) return raw;
-        if (raw >= 100000000000ULL)      return raw * 10000ULL + 116444736000000000ULL;
-        return raw * 10000000ULL + 116444736000000000ULL;
-    } else {
-        return 0;
-    }
-}
-
-template <typename TNode>
-inline uint64_t GetNodeModTime(const TNode& n)
-{
-    if constexpr (requires { n.modified; }) return ToFileTimeU64(n.modified);
-    else if constexpr (requires { n.mtime; }) return ToFileTimeU64(n.mtime);
-    else return 0;
-}
-
-// ============================================================================
-// Container geometry shared by layout and rendering.
-// ============================================================================
-
-// Header height by depth
-//   - depth == 1: S(19) for top-level containers.
-//   - depth == 2: S(18) for second-level containers.
-//   - depth >= 3: S(17) to save vertical space in nested containers.
-//   Scale with DPI, keeping at least 14 px for 7 pt header text.
-inline int ContainerHeaderHeight(int depth, int dpi)
-{
-    int basePx = (depth <= 1) ? 19 : ((depth == 2) ? 18 : 17);
-    return MaxVal(14, ScalePx(basePx, dpi));
-}
-
-// Colored rim width, excluding the outer 1 px border.
-//   - depth <= 2: S(2) to distinguish the outer levels.
-//   - depth >= 3: 1 px to leave room for nested children.
-inline int ContainerRimPad(int depth, int dpi)
-{
-    if (depth <= 2) return MaxVal(2, ScalePx(2, dpi));
-    return MaxVal(1, ScalePx(1, dpi));
 }
 
 struct ContainerGeometry
@@ -226,177 +93,6 @@ inline ContainerGeometry ComputeContainerGeometry(const RECT& outer, int depth, 
         outer.bottom - sideIn
     };
     return { hdr, well };
-}
-
-// ============================================================================
-// Nested squarified layout
-// ============================================================================
-
-struct RectD
-{
-    double x = 0.0;
-    double y = 0.0;
-    double w = 0.0;
-    double h = 0.0;
-};
-
-inline double NodeWeight(const ss::Tree& t, uint32_t n)
-{
-    const ss::Node& nd = t.nodes[n];
-    return static_cast<double>(nd.disk > 0 ? nd.disk : nd.size);
-}
-
-void SquarifyLayout(const ss::Tree& t, const std::vector<uint32_t>& items, double total,
-                    double ax, double ay, double aw, double ah, int proportions,
-                    std::vector<RectD>& out)
-{
-    const size_t n = items.size();
-    out.clear();
-    if (n == 0 || aw <= 0.0 || ah <= 0.0 || total <= 0.0) return;
-
-    // Warp aspect ratio inside virtual layout coordinates and map back linearly so
-    // every box stays strictly within [ax, ax+aw] x [ay, ay+ah] with zero overflow/clipping.
-    int propClamped = ClampVal(proportions, -60, 60);
-    double warp = (propClamped == 0) ? 1.0 : std::pow(2.0, static_cast<double>(propClamped) / 100.0);
-    double vw = aw / warp;
-    double vh = ah * warp;
-    const double area = vw * vh;
-    std::vector<double> a(n);
-    for (size_t i = 0; i < n; ++i) {
-        a[i] = NodeWeight(t, items[i]) / total * area;
-    }
-
-    size_t idx = 0;
-    double x = 0.0, y = 0.0, w = vw, h = vh;
-    while (idx < n) {
-        double side = MinVal(w, h);
-        if (side <= 0.001) break;
-
-        size_t rowEnd = idx;
-        double rowSum = 0.0;
-        double worstNow = 1e300;
-        double curMx = 0.0;
-        double curMn = 1e300;
-
-        while (rowEnd < n) {
-            double s = rowSum + a[rowEnd];
-            double mx = MaxVal(curMx, a[rowEnd]);
-            double mn = MinVal(curMn, a[rowEnd]);
-            double worst = (mn <= 0.0 || s <= 0.0)
-                ? 1e300
-                : MaxVal(side * side * mx / (s * s), (s * s) / (side * side * mn));
-            if (rowEnd > idx && worst > worstNow) break;
-            rowSum = s;
-            curMx = mx;
-            curMn = mn;
-            worstNow = worst;
-            ++rowEnd;
-        }
-        if (rowEnd == idx) rowEnd = idx + 1;
-        if (rowSum <= 0.0) break;
-
-        bool vertical = (w >= h);
-        double strip = vertical ? (rowSum / h) : (rowSum / w);
-        if (strip < 0.0) strip = 0.0;
-        double cursor = vertical ? y : x;
-        for (size_t k = idx; k < rowEnd; ++k) {
-            double extent = (strip > 0.0) ? (a[k] / strip) : 0.0;
-            if (vertical) out.push_back({ ax + x * warp, ay + cursor / warp, strip * warp, extent / warp });
-            else          out.push_back({ ax + cursor * warp, ay + y / warp, extent * warp, strip / warp });
-            cursor += extent;
-        }
-        if (vertical) { x += strip; w -= strip; }
-        else          { y += strip; h -= strip; }
-        idx = rowEnd;
-        if (w <= 0.5 || h <= 0.5) break;
-    }
-    while (out.size() < n) out.push_back({ 0.0, 0.0, 0.0, 0.0 });
-}
-
-void CollectNestedBoxes(const ss::Tree& t, uint32_t node, int depth,
-                        double x, double y, double w, double h,
-                        const TreemapLayoutOptions& opt,
-                        std::vector<TreemapBox>& outBoxes)
-{
-    if (!t.Valid(node) || depth >= opt.maxDepth) return;
-    if (static_cast<int>(outBoxes.size()) >= opt.maxBoxes) return;
-
-    const int dpi = (opt.dpi > 0) ? opt.dpi : 96;
-    const double minSz = MaxVal(1.0, opt.minElementSizePx);
-
-    // At positive depth this node has a container box.
-    // Reserve its header and rim before subdividing the remaining area.
-    double cx = x, cy = y, cw = w, ch = h;
-    if (depth > 0) {
-        bool beyondBudget = (depth >= opt.detailLevel);
-        if (beyondBudget) {
-            if (!opt.autoDrill) return;
-            if (w < static_cast<double>(ScalePx(88, dpi)) ||
-                h < static_cast<double>(ScalePx(58, dpi))) {
-                return;
-            }
-        }
-        int headerH = ContainerHeaderHeight(depth, dpi);
-        int rimPad  = ContainerRimPad(depth, dpi);
-        double sideIn = static_cast<double>(1 + rimPad);
-        double topIn  = static_cast<double>(1 + headerH + 1);
-        cx = x + sideIn;
-        cy = y + topIn;
-        cw = w - sideIn * 2.0;
-        ch = h - topIn - sideIn;
-
-        double minChildW = MaxVal(minSz * 2.0, static_cast<double>(ScalePx(22, dpi)));
-        double minChildH = MaxVal(minSz * 2.0, static_cast<double>(ScalePx(16, dpi)));
-        if (cw < minChildW || ch < minChildH) return;
-    } else {
-        if (cw < minSz * 2.0 || ch < minSz * 2.0) return;
-    }
-
-    std::vector<uint32_t> kids;
-    double total = 0.0;
-    size_t guard = 0;
-    const size_t maxNodes = t.nodes.size();
-    for (uint32_t c = t.nodes[node].firstChild;
-         c != ss::Node::kNone && t.Valid(c) && guard++ < maxNodes;
-         c = t.nodes[c].nextSibling) {
-        uint8_t k = t.nodes[c].kind;
-        if (IsKindFree(k) && !opt.showFree) continue;
-        if (IsKindUnknown(k) && !opt.showUnknown) continue;
-        double wgt = NodeWeight(t, c);
-        if (wgt <= 0.0) continue;
-        kids.push_back(c);
-        total += wgt;
-    }
-    if (kids.empty() || total <= 0.0) return;
-
-    if (opt.sortBySize) {
-        std::sort(kids.begin(), kids.end(), [&](uint32_t a, uint32_t b) {
-            return NodeWeight(t, a) > NodeWeight(t, b);
-        });
-    }
-
-    std::vector<RectD> rects;
-    SquarifyLayout(t, kids, total, cx, cy, cw, ch, opt.proportions, rects);
-
-    for (size_t i = 0; i < kids.size() && i < rects.size(); ++i) {
-        if (static_cast<int>(outBoxes.size()) >= opt.maxBoxes) break;
-        const RectD& r = rects[i];
-        if (r.w < minSz || r.h < minSz) continue;
-
-        TreemapBox box{};
-        box.node  = kids[i];
-        box.x     = r.x;
-        box.y     = r.y;
-        box.w     = r.w;
-        box.h     = r.h;
-        box.depth = depth + 1;
-        outBoxes.push_back(box);
-
-        // Only directories subdivide. A directory without visible children is drawn as a leaf.
-        if (t.nodes[kids[i]].IsFolder() && t.nodes[kids[i]].firstChild != ss::Node::kNone) {
-            CollectNestedBoxes(t, kids[i], depth + 1, r.x, r.y, r.w, r.h, opt, outBoxes);
-        }
-    }
 }
 
 // ============================================================================
@@ -550,10 +246,10 @@ inline COLORREF FitTileContrast(COLORREF fill, bool dark)
 
 inline COLORREF ComputeBoxColor(const ss::Node& node, int depth, const TreemapStyle& style)
 {
-    bool isDrive   = IsKindDrive(node.kind);
-    bool isFolder  = IsKindFolder(node.kind);
-    bool isFree    = IsKindFree(node.kind);
-    bool isUnknown = IsKindUnknown(node.kind);
+    bool isDrive   = node.kind == (uint8_t)Kind::Drive;
+    bool isFolder  = node.kind == (uint8_t)Kind::Folder;
+    bool isFree    = node.kind == (uint8_t)Kind::FreeSpace;
+    bool isUnknown = node.IsUnknownSpace();
 
     COLORREF base = style.fileColor;
     bool usedClassColor = false;
@@ -1417,16 +1113,6 @@ inline void UpdateAnimCurrentBoxes(AnimSession& sess, double easeT)
 // Public layout and rendering functions
 // ============================================================================
 
-void LayoutTreemap(const ss::Tree& tree, uint32_t focusNode,
-                   double x, double y, double w, double h,
-                   const TreemapLayoutOptions& opt,
-                   std::vector<TreemapBox>& outBoxes)
-{
-    outBoxes.clear();
-    if (!tree.Valid(focusNode) || w <= 0.0 || h <= 0.0) return;
-    CollectNestedBoxes(tree, focusNode, 0, x, y, w, h, opt, outBoxes);
-}
-
 namespace {
 
 D2D1_RECT_F FloatRect(const RECT& r)
@@ -1585,12 +1271,7 @@ struct TreemapPaint
     }
 };
 
-RECT TreemapPixelRect(const TreemapBox& box)
-{
-    return { RoundInt(box.x), RoundInt(box.y), RoundInt(box.x + box.w), RoundInt(box.y + box.h) };
-}
-
-void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
+void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::TreeView& tree,
                  const std::vector<TreemapBox>& boxes, const TreemapStyle& style,
                  uint32_t hoverNode, uint32_t selectedNode)
 {
@@ -1737,7 +1418,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
         int h = RectH(sb.rc);
         int tag = static_cast<int>(n.tag);
 
-        WStrSpan nameSpan = GetNodeNameSpan(tree, sb.node);
+        const auto nameSpan = tree.NameView(sb.node);
 
         if (sb.hasDrawnChildren) {
             // Container labels and the tag badge are confined to the header.
@@ -1759,14 +1440,14 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
 
             int leftEdge = hdr.left + hdrPadL;
             int availW = rightEdge - leftEdge;
-            if (availW < cache.min3FloorW[kFontTierCount - 1] || nameSpan.len == 0) continue;
+            if (availW < cache.min3FloorW[kFontTierCount - 1] || nameSpan.size() == 0) continue;
 
             // Try the largest header font that fits, including 10 pt on top-level boxes.
             int minTier = (sb.depth <= 1 && hdrH >= cache.fontH[0]) ? 0 : 1;
-            int nameTier = SelectLabelFontTier(cache, true, nameSpan.data, nameSpan.len,
+            int nameTier = SelectLabelFontTier(cache, true, nameSpan.data(), nameSpan.size(),
                                                availW, hdrH, minTier);
             if (nameTier < 0 && minTier > 0) {
-                nameTier = SelectLabelFontTier(cache, true, nameSpan.data, nameSpan.len,
+                nameTier = SelectLabelFontTier(cache, true, nameSpan.data(), nameSpan.size(),
                                                availW, hdrH, 0);
             }
             if (nameTier < 0) continue;
@@ -1780,7 +1461,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
                 std::wstring szText = ss::FmtSize(n.disk);
                 int szW = EstimateTextWidthPx(cache, sizeTier, false, szText.c_str(), szText.size());
                 int szBoxW = szW + ScalePx(4, dpi); // Allow for ClearType overhang at the left edge.
-                int fullNameW = EstimateTextWidthPx(cache, nameTier, true, nameSpan.data, nameSpan.len);
+                int fullNameW = EstimateTextWidthPx(cache, nameTier, true, nameSpan.data(), nameSpan.size());
 
                 bool enoughSpare =
                     (availW >= szBoxW + hdrSizeGap + hdrSizeMinSpare) ||
@@ -1801,7 +1482,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
             // Re-fit the name after reserving room for the size.
             int nameAvailW = nameRight - leftEdge;
             if (nameAvailW < availW) {
-                int refitTier = SelectLabelFontTier(cache, true, nameSpan.data, nameSpan.len,
+                int refitTier = SelectLabelFontTier(cache, true, nameSpan.data(), nameSpan.size(),
                                                     nameAvailW, hdrH, minTier);
                 if (refitTier >= 0) nameTier = refitTier;
             }
@@ -1810,7 +1491,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
                 RECT nameRc{ leftEdge, hdr.top, nameRight, hdr.bottom };
                 paint.Font(cache.semiFont[nameTier]);
                 paint.TextColor(primaryCol);
-                paint.Text(nameSpan.data, static_cast<int>(nameSpan.len), nameRc,
+                paint.Text(nameSpan.data(), static_cast<int>(nameSpan.size()), nameRc,
                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             }
             continue;
@@ -1837,12 +1518,12 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
         int innerB = sb.rc.bottom - padY;
         int availW = innerR - innerL;
         int availH = innerB - innerT;
-        if (availH < 9 || availW < cache.min3FloorW[kFontTierCount - 1] || nameSpan.len == 0) {
+        if (availH < 9 || availW < cache.min3FloorW[kFontTierCount - 1] || nameSpan.size() == 0) {
             continue;
         }
 
-        bool isFolderLeaf = IsKindFolder(n.kind) || IsKindDrive(n.kind);
-        int nameTier = SelectLabelFontTier(cache, isFolderLeaf, nameSpan.data, nameSpan.len,
+        bool isFolderLeaf = n.IsFolder();
+        int nameTier = SelectLabelFontTier(cache, isFolderLeaf, nameSpan.data(), nameSpan.size(),
                                            availW, availH, 0);
         if (nameTier < 0) continue;
 
@@ -1880,7 +1561,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
             RECT r1{ innerL, startY, innerR, startY + nameH };
             paint.Font(nameFont);
             paint.TextColor(primaryCol);
-            paint.Text(nameSpan.data, static_cast<int>(nameSpan.len), r1,
+            paint.Text(nameSpan.data(), static_cast<int>(nameSpan.size()), r1,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
             RECT r2{ innerL, startY + nameH + lineGap, innerR, startY + totalH };
@@ -1894,7 +1575,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
             RECT r1{ innerL, innerT, innerR, innerB };
             paint.Font(nameFont);
             paint.TextColor(primaryCol);
-            paint.Text(nameSpan.data, static_cast<int>(nameSpan.len), r1,
+            paint.Text(nameSpan.data(), static_cast<int>(nameSpan.size()), r1,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
     }
@@ -1925,7 +1606,7 @@ void DrawTreemap(TreemapPaint& paint, const RECT& area, const ss::Tree& tree,
 
 }
 
-void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::Tree& tree, uint32_t node,
+void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::TreeView& tree, uint32_t node,
                         int mouseX, int mouseY, const TreemapStyle& style,
                         bool showDateTime, bool showAge, int64_t viewTotalDisk)
 {
@@ -1936,15 +1617,15 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::Tree& t
     GdiCache& cache = GetGdiCache();
 
     const ss::Node& n = tree.nodes[node];
-    const bool isFree = IsKindFree(n.kind);
-    const bool isUnknown = IsKindUnknown(n.kind);
+    const bool isFree = n.kind == (uint8_t)Kind::FreeSpace;
+    const bool isUnknown = n.IsUnknownSpace();
     const bool isVirtual = isFree || isUnknown;
 
     using ss::i18n::T;
-    std::wstring line1 = ToWString(tree.Name(node));
+    std::wstring line1 = tree.Name(node);
     std::wstring line2 = isFree    ? std::wstring(T(L"tip.free_desc"))
                        : isUnknown ? std::wstring(T(L"tip.unknown_desc"))
-                                   : GetNodeFullPath(tree, node);
+                                   : tree.Path(node);
 
     uint32_t childCount = 0;
     if (!isVirtual) {
@@ -1965,18 +1646,18 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::Tree& t
 
     std::wstring line3;
     if (isVirtual) {
-        line3 = std::wstring(T(L"tip.space_size")) + ToWString(ss::FmtSize(n.disk)) + pctPart;
+        line3 = std::wstring(T(L"tip.space_size")) + ss::FmtSize(n.disk) + pctPart;
     } else {
-        line3 = std::wstring(T(L"tip.disk_size")) + ToWString(ss::FmtSize(n.disk)) + pctPart +
-                T(L"tip.logical_size") + ToWString(ss::FmtSize(n.size));
-        if (IsKindFolder(n.kind) || IsKindDrive(n.kind) || childCount > 0) {
+        line3 = std::wstring(T(L"tip.disk_size")) + ss::FmtSize(n.disk) + pctPart +
+                T(L"tip.logical_size") + ss::FmtSize(n.size);
+        if (n.IsFolder() || childCount > 0) {
             line3 += L" · " + std::to_wstring(childCount) + T(L"tip.children_suffix");
         }
     }
 
     std::wstring line4;
     if (!isVirtual && (showDateTime || showAge)) {
-        uint64_t mtime = GetNodeModTime(n);
+        const uint64_t mtime = (uint64_t(n.modified.dwHighDateTime) << 32) | n.modified.dwLowDateTime;
         if (mtime != 0) {
             std::wstring dtStr  = showDateTime ? FormatFileTimeDate(mtime) : std::wstring();
             std::wstring ageStr = showAge      ? FormatFileTimeAge(mtime)  : std::wstring();
@@ -2107,7 +1788,7 @@ void DrawTreemapTooltip(TreemapPaint& paint, const RECT& area, const ss::Tree& t
 // Public focus animation functions
 // ============================================================================
 
-bool TreemapAnimStart(HWND hwnd, const ss::Tree& tree,
+bool TreemapAnimStart(HWND hwnd, const ss::TreeView& tree,
                       uint32_t oldFocus, uint32_t newFocus,
                       const RECT& layoutArea,
                       const std::vector<TreemapBox>& oldBoxes,
@@ -2290,26 +1971,10 @@ const std::vector<TreemapBox>* TreemapAnimCurrentBoxes(HWND hwnd)
     return sess ? &sess->currentBoxes : nullptr;
 }
 
-uint32_t HitTestTreemap(const std::vector<TreemapBox>& boxes, POINT point)
-{
-    uint32_t hit = ss::Node::kNone;
-    int depth = 0;
-    for (const auto& box : boxes) {
-        const int paintedDepth = MaxVal(1, box.depth);
-        if (paintedDepth < depth) continue;
-        const RECT rc = TreemapPixelRect(box);
-        if (PtInRect(&rc, point)) {
-            hit = box.node;
-            depth = paintedDepth;
-        }
-    }
-    return hit;
-}
-
 namespace {
 
 void DrawTreemapAnimExiting(TreemapPaint& paint, HWND hwnd, const RECT& area,
-                            const ss::Tree& tree, const TreemapStyle& style)
+                            const ss::TreeView& tree, const TreemapStyle& style)
 {
     AnimSession* sess = FindAnimSession(hwnd);
     if (!sess || sess->exitTracks.empty()) return;
@@ -2343,7 +2008,7 @@ void DrawTreemapAnimExiting(TreemapPaint& paint, HWND hwnd, const RECT& area,
     }
 }
 
-void PaintFrame(TreemapPaint& paint, HWND view, const RECT& area, const ss::Tree& tree,
+void PaintFrame(TreemapPaint& paint, HWND view, const RECT& area, const ss::TreeView& tree,
                 const std::vector<TreemapBox>& boxes, const TreemapStyle& style,
                 const TreemapOverlay& overlay)
 {
@@ -2360,7 +2025,7 @@ void PaintFrame(TreemapPaint& paint, HWND view, const RECT& area, const ss::Tree
 
 } // namespace
 
-void DrawTreemapFrame(HDC dc, HWND view, const RECT& area, const ss::Tree& tree,
+void DrawTreemapFrame(HDC dc, HWND view, const RECT& area, const ss::TreeView& tree,
                       const std::vector<TreemapBox>& boxes, const TreemapStyle& style,
                       const TreemapOverlay& overlay)
 {
@@ -2389,7 +2054,7 @@ void TreemapRenderer::Reset()
 }
 
 TreemapPresent TreemapRenderer::Draw(HWND canvas, HDC metrics, HWND view, const RECT& area,
-                                    const ss::Tree& tree, const std::vector<TreemapBox>& boxes,
+                                    const ss::TreeView& tree, const std::vector<TreemapBox>& boxes,
                                     const TreemapStyle& style, const TreemapOverlay& overlay)
 {
     if (!metrics || RectW(area) <= 0 || RectH(area) <= 0)

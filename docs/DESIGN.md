@@ -19,9 +19,9 @@ NeoSniffer enforces strict separation across five space concepts:
 | Concept | Source | Behavior |
 |---|---|---|
 | **Logical size** (`Node::size`) | Length of the unnamed data stream | Uncompressed byte length of file content; aggregated bottom-up for folders. |
-| **Allocated / Disk size** (`Node::disk`) | Fast uses reported allocation and sparse/compressed size when available, with a cluster-aligned estimate as fallback. MFT uses the per-stream allocation and data runs. NTFS resident data occupies no separate data clusters. | Primary weight for treemap area, sorting, percentage shares, and default size filters. |
+| **Allocated / Disk size** (`Node::disk`) | Fast uses reported allocation and sparse/compressed size when available, with a cluster-aligned estimate as fallback. MFT uses the per-stream allocation and data runs. NTFS resident data occupies no separate data clusters. | Weight for treemap area, sorting, percentage shares, and default size filters. Zero allocation occupies no area, even with nonzero logical size. |
 | **Volume capacity / free / used** | `GetDiskFreeSpaceExW` via `QueryVolume()` (`Tree::volumeTotal`, `Tree::volumeFree`) | Reported independently of scanned file totals on the Start page, status bar, and MCP `scan` / `volume_info`. |
-| **Free Space** (`Kind::FreeSpace`) | Virtual child on whole-volume roots (`disk = size = volumeFree`) | Shown in the treemap only when `showFreeSpace` (`Ctrl+F`) is enabled (default `false`). Excluded from `Tree::Aggregate()`, file/folder counts, filter projection, path copy, and Explorer context menus. |
+| **Free Space** (`Kind::FreeSpace`) | Virtual child on whole-volume roots (`disk = size = volumeFree`) | Shown in the treemap only when `showFreeSpace` (`Ctrl+Shift+F`) is enabled (default `false`). Excluded from `Tree::Aggregate()`, file/folder counts, filter projection, path copy, and Explorer context menus. |
 | **Unknown Space** (`Kind::Unknown`) | Virtual child on whole-volume roots when `(volumeTotal - volumeFree) - root.disk > 1 MiB` | Represents unmeasured, inaccessible, or system-reserved space (e.g. `$MFT`, shadow copies, protected folders in non-admin mode). Shown by default (`showUnknownSpace = true`, `Ctrl+U`) and excluded from scanned aggregates and counts. |
 
 Each hard-link path contributes its logical size. The shared allocated bytes are charged once to the first path in lexical order within the scan or filtered tree. When that path disappears, the next surviving path carries the charge. Directory enumeration requires usable file IDs for this accounting.
@@ -42,8 +42,8 @@ Each hard-link path contributes its logical size. The shared allocated bytes are
 
 ### Filtering and Tagging Semantics
 
-- **Filter projection (`ProjectFilter`):** Builds a projected tree containing only matching files and their ancestor folders, always stripping virtual nodes (`FreeSpace`, `Unknown`, `Missing`). If zero files match, the projected tree retains an empty root and the UI shows a dedicated no-match state rather than silently falling back to the unfiltered tree. Exports run against `ActiveTree(v)`, respecting the active filter.
-- **Color tags (`Ctrl+1..4`, `Ctrl+0`):** Toggling a tag on a filtered view propagates back to the underlying source node (`filterSources`) so tags survive filter changes, and re-projects immediately if the active filter contains a `:tag:` term.
+- **Filter projection (`ProjectFilter`)** keeps an index of matching files and ancestor folders. Virtual space is excluded. Zero matches retain an empty root for reports and show a dedicated no-match state. Reports use the visible projection. Snapshot saves retain the whole scan.
+- **Color tags (`Ctrl+1..4`, `Ctrl+0`)** are stored once on the source node. Toggling a tag through a projected ID resolves the source first. Filters with a `:tag:` term run again after tag changes.
 - **Tag inheritance rule:** Descendants inherit ancestor tags during `:tag:` filter evaluation, while treemap rendering draws tag dots only on directly tagged nodes to avoid visual noise.
 - **Live removals:** Only confirmed missing paths are removed. Existing files stay visible after a partial or failed delete. Source and filtered usage update together, and an open folder that is removed returns to the nearest remaining ancestor. For whole-volume views, free space is queried from Windows to account for Recycle Bin and same-volume moves.
 - A notification overflow or an inaccessible watch retains the last known entries and offers an F5 rescan. New files, new locations of renamed items, and in-place changes are included on rescan. Snapshot tabs stay static.
@@ -58,8 +58,9 @@ Every view tab transitions cleanly through explicit states rendered either on th
 | **Cancelled** | Scan stopped before completion | Centered **Scan cancelled** panel with **Rescan** button; cancelled workers never publish partial treemap results. |
 | **Failed** | Inaccessible scan target or invalid/truncated snapshot | Centered **Scan failed** / **Could not open snapshot** panel with diagnostic detail and **Rescan** button (scans only). |
 | **Empty Filter Match** | Active filter yields no matching nodes | Centered **No files match the current filter** panel showing the filter expression and a **Clear Filter** button. |
+| **Zero allocation** | The folder has children but no allocation and no visible tiles | Explains that items use no additional space. Counts and reports retain these items. |
 | **Tiles Too Small** | Focus has children and `disk > 0`, but all boxes fall below `minElementSizePx` | Distinct **Items are too small to display in this view** message (not conflated with empty filter or empty folder). |
-| **Empty Folder** | Focus has no children or zero bytes | Centered **This folder is empty or contains no displayable items** message. |
+| **Empty Folder** | Focus has no children | Centered **This folder is empty or contains no displayable items** message. |
 | **Treemap Active** | Layout produced `>= 1` visible box | Interactive `NeoSnifferTreemapCanvas` showing nested squarified containers. |
 
 ## Visual Hierarchy, DPI, and Theme Rules
@@ -93,7 +94,11 @@ Every view tab transitions cleanly through explicit states rendered either on th
 | Explorer menu & Drag-Drop | Right-click non-virtual tile for native Shell context menu; drop folders or `.ssx`/`.sns`/`.du` snapshots onto window |
 | Start page keyboard | `Up` / `Down` select drive, `Enter` scan selected ready drive |
 
-The Start page refreshes drive data in the background after Windows reports a volume arrival or removal. It labels detected USB and mapped network volumes beside the file system. The caption identifies elevated sessions. Windows can hide mapped network drives in an elevated session. Run without administrator access to use those mappings.
+The Start page places folder and snapshot actions above the drive list. Arrow keys scroll the selected row into view. Drive data refreshes in the background on volume arrival or removal, on F5 and when returning to Start at least three seconds after a full update.
+
+The tab strip keeps the active tab visible and offers a list of all paths when tabs overflow. In a live scan, F5 uses the last submitted filter, leaves unsubmitted edits alone, and restores the nearest surviving folder. Rescanning discards tags after confirmation. A directory enumeration warning on the status bar opens the log.
+
+The Start page displays drive capacity and free space. It labels detected USB and mapped network volumes beside the file system. The caption identifies elevated sessions. Windows can hide mapped network drives in an elevated session. Run without administrator access to use those mappings.
 
 ## Settings Scope vs. Legacy XML Compatibility
 
