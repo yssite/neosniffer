@@ -253,7 +253,7 @@ constexpr Entry kTable[] = {
     { L"type.other", L"未分类", L"Unclassified" },
     { L"type.video", L"视频", L"Video" },
     { L"type.audio", L"音频", L"Audio" },
-    { L"type.image", L"图片", L"Images" },
+    { L"type.image", L"图片", L"Pictures" },
     { L"type.docs", L"文档", L"Documents" },
     { L"type.archive", L"压缩包与镜像", L"Archives & images" },
     { L"type.apps", L"程序与系统", L"Apps & system" },
